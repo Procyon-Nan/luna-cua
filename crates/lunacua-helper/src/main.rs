@@ -9,9 +9,9 @@
 //!
 //! 线程模型：
 //!
-//! - 主线程：读帧、分发、写帧。所有业务状态归主线程独占，不需要锁。
+//! - stdin 线程读帧；主线程等待帧或回合到期，持有租约、分发请求并写响应。
 //! - UIA 线程：由 `Uia` 内部管理，主线程只做 `recv_timeout`。
-//! - 父进程监视线程：只在一个退出的分支上调用 `process::exit`。
+//! - 父进程监视线程：通知主线程停止接收动作并释放租约。
 
 mod framing;
 mod protocol;
@@ -55,8 +55,9 @@ fn main() {
         }
     }
 
+    let (tx, frames) = std::sync::mpsc::sync_channel(0);
     if let Some(pid) = parent_pid {
-        watch_parent(pid);
+        watch_parent(pid, tx.clone());
     }
 
     let mut server = match Server::new() {
@@ -72,17 +73,47 @@ fn main() {
         }
     };
 
-    let stdin = std::io::stdin();
-    let mut input = stdin.lock();
+    // stdin 可能无限期阻塞；读半帧或空闲客户端都不能阻止主线程按时释放桌面。
+    std::thread::spawn(move || {
+        let mut input = std::io::stdin().lock();
+        loop {
+            let frame = framing::read_frame(&mut input);
+            let ended = !matches!(frame, Ok(Some(_)));
+            if tx.send(Message::Frame(frame)).is_err() || ended {
+                break;
+            }
+        }
+    });
     let stdout = std::io::stdout();
     let mut output = stdout.lock();
 
+    let mut status = 0;
     loop {
-        let frame = match framing::read_frame(&mut input) {
-            Ok(Some(frame)) => frame,
+        use std::sync::mpsc::RecvTimeoutError::{Disconnected, Timeout};
+        let next = match server.idle_remaining() {
+            Some(time) if time.is_zero() => Err(Timeout),
+            Some(time) => frames.recv_timeout(time),
+            None => frames.recv().map_err(|_| Disconnected),
+        };
+        let message = match next {
+            Ok(message) => message,
+            Err(Disconnected) => break,
+            Err(Timeout) => {
+                if let Some(event) = server.expire_turn() {
+                    if write_value(&mut output, &event).is_err() { break; }
+                }
+                continue;
+            }
+        };
+        let frame = match message {
+            Message::ParentExited => {
+                status = 1;
+                break;
+            }
+            Message::Frame(Ok(Some(frame))) => frame,
             // EOF：正常结束。
-            Ok(None) => break,
-            Err(e) => {
+            Message::Frame(Ok(None)) => break,
+            Message::Frame(Err(e)) => {
                 emit_error(Value::Null, -32700, &e.message());
                 break;
             }
@@ -156,7 +187,7 @@ fn main() {
         if method == "shutdown" {
             break;
         }
-        if method == "interrupt" {
+        if method == "interrupt" && response.get("result").is_some() {
             let _ = write_value(
                 &mut output,
                 &json!({
@@ -165,12 +196,17 @@ fn main() {
                     "params": { "phase": "interrupted" }
                 }),
             );
-            lunacua_native::win::input::exit_releasing_buttons(130);
+            status = 130;
+            break;
         }
     }
+    drop(server);
+    std::process::exit(status);
+}
 
-    // 退出前释放物理状态：可能还按着的鼠标键必须抬起，否则用户桌面会卡在拖拽。
-    lunacua_native::win::action::release_all();
+enum Message {
+    Frame(lunacua_native::Result<Option<Vec<u8>>>),
+    ParentExited,
 }
 
 fn write_value<W: Write>(writer: &mut W, value: &Value) -> Result<(), lunacua_native::error::Error> {
@@ -198,7 +234,9 @@ fn error_kind(error: &lunacua_native::error::Error) -> &'static str {
         Error::WindowNotUsable { .. } => "window_not_usable",
         Error::WindowBoundsChanged => "window_bounds_changed",
         Error::WindowIdentityChanged => "window_identity_changed",
+        Error::ForegroundChanged => "foreground_changed",
         Error::DesktopLocked { .. } => "desktop_locked",
+        Error::DesktopBusy => "desktop_busy",
         Error::ElementNotObserved { .. } => "element_not_observed",
         Error::ElementStale { .. } => "element_stale",
         Error::ElementHasNoBounds { .. } => "element_has_no_bounds",
@@ -223,9 +261,8 @@ fn error_kind(error: &lunacua_native::error::Error) -> &'static str {
 /// 父进程消失时立即退出。
 ///
 /// 用一个句柄 + 等待线程而不是轮询 PID：句柄在父进程退出时变成 signaled，
-/// 轮询 PID 会因为 PID 复用而失效。`OpenProcess` 失败时按「父进程已不可监视」
-/// 处理，不阻止 helper 启动——手工调试时没有父进程是正常情况。
-fn watch_parent(pid: u32) {
+/// 调用方显式指定的父进程必须可监视；手工启动可省略 --parent-pid。
+fn watch_parent(pid: u32, tx: std::sync::mpsc::SyncSender<Message>) {
     use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
     use windows::Win32::System::Threading::{
         OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
@@ -237,14 +274,21 @@ fn watch_parent(pid: u32) {
     unsafe {
         let handle = match OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
             Ok(handle) => handle.0 as isize,
-            Err(_) => return,
+            Err(e) => {
+                eprintln!("lunacua-helper: cannot watch parent process {pid}: {e}");
+                std::process::exit(1);
+            }
         };
         std::thread::spawn(move || {
             let handle = windows::Win32::Foundation::HANDLE(handle as *mut _);
             let result = WaitForSingleObject(handle, u32::MAX);
             let _ = CloseHandle(handle);
             if result == WAIT_OBJECT_0 {
-                lunacua_native::win::input::exit_releasing_buttons(1);
+                // 主线程在等帧时由它完整收尾；若它阻塞在系统调用或管道写入中，
+                // 立即抬起本进程持有的按键并退出，由内核回收租约。
+                if tx.try_send(Message::ParentExited).is_err() {
+                    lunacua_native::win::input::exit_releasing_buttons(1);
+                }
             }
         });
     }

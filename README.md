@@ -34,7 +34,7 @@ cd packages/core && npm install && npm run build
 ## 验证
 
 ```bash
-cargo test --workspace                          # 92 个单元测试
+cargo test --workspace
 cd packages/core
 LUNA_HELPER_BIN=../../target/release/lunacua-helper.exe npm run probe        # 协议层
 LUNA_HELPER_BIN=../../target/release/lunacua-helper.exe npm run probe:tools  # 工具层
@@ -53,20 +53,11 @@ ctx.plugin(computerUse, { binaryPath: '/path/to/lunacua-helper.exe' })
 `@chatluna/tool` 与 `@chatluna/schema` 是 optional peer 依赖。只用协议层的
 宿主 `import '@lunacua/core'` 即可，不会加载适配层。
 
-## 十个工具
+## 模型入口
 
-| 工具 | 作用 |
-|---|---|
-| `computer_windows` | 列出窗口与应用，或启动应用（启动前校验版本资源与签名） |
-| `computer_policy` | 读改访问策略，或给应用记一次审批 |
-| `computer_observe` | 读无障碍树（可选截图、文档文本、选区元素；浏览器窗口附带当前 URL） |
-| `computer_act` | 执行一个动作：click / type / key / scroll / setValue / drag / paste |
-| `computer_wait` | 等窗口内容稳定 |
-| `computer_desktop` | 全桌面会话：截图，或按 `screenshotId` 点击 / 移动 / 滚动 / 拖拽 |
-| `computer_pointer` | 隐藏或复原系统光标 |
-| `computer_overlay` | 控制自绘光标与状态条覆盖层 |
-| `computer_audio` | 录制系统音频（WASAPI loopback） |
-| `computer_done` | 释放物理状态（鼠标键、覆盖层、系统光标） |
+ChatLuna 注册一个 `computer_run({code})`。同一回合内可在多次调用之间复用窗口、观察和普通 JS 变量。用 `computer.windows()` 枚举，选择窗口后显式 `activate()`；`show(view)` 把这次观察的树和截图发给模型。点击绑定当前观察，随后应重新观察、核对业务结果。其他回合争用桌面立即收到 `desktop_busy`。
+
+当前模型入口支持枚举、切窗、观察、点击；输入文字、按键、滚动、拖动和整桌面操作仍在底层 SDK。管理员在 Windows 的 `%LOCALAPPDATA%/luna-cua/policy.json` 配置允许操作的应用。旧 helper 缺少 `desktopLease` 时，新入口会拒绝启动。见 [SDK 使用说明](packages/core/README.md)。
 
 ## 文档
 

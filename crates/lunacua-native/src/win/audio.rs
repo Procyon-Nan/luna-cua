@@ -102,22 +102,22 @@ impl Recorder {
 
     /// 停止并返回 24 kHz / 16 位 / 双声道 WAV 字节。
     pub fn stop(mut self) -> Vec<u8> {
-        self.signal_stop();
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
-        }
+        self.finish();
         let samples = self.samples.lock().map(|s| s.clone()).unwrap_or_default();
         encode_wav(&samples)
     }
 
-    fn signal_stop(&self) {
+    fn finish(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
     }
 }
 
 impl Drop for Recorder {
     fn drop(&mut self) {
-        self.signal_stop();
+        self.finish();
     }
 }
 

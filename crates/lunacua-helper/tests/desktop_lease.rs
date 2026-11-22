@@ -1,0 +1,105 @@
+#![cfg(windows)]
+
+use serde_json::{json, Value};
+use std::io::{Read, Write};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{channel, Receiver};
+use std::time::Duration;
+
+struct Helper {
+    child: Child,
+    frames: Receiver<Value>,
+}
+
+impl Helper {
+    fn spawn() -> Self {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_lunacua-helper"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdout = child.stdout.take().unwrap();
+        let (tx, frames) = channel();
+        std::thread::spawn(move || {
+            let mut len = [0; 4];
+            while stdout.read_exact(&mut len).is_ok() {
+                let mut body = vec![0; u32::from_le_bytes(len) as usize];
+                stdout.read_exact(&mut body).unwrap();
+                if tx.send(serde_json::from_slice(&body).unwrap()).is_err() {
+                    break;
+                }
+            }
+        });
+        Self { child, frames }
+    }
+
+    fn rpc(&mut self, method: &str) -> Value {
+        let body = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0", "id": 1, "method": method, "params": {}
+        }))
+        .unwrap();
+        let stdin = self.child.stdin.as_mut().unwrap();
+        stdin.write_all(&(body.len() as u32).to_le_bytes()).unwrap();
+        stdin.write_all(&body).unwrap();
+        stdin.flush().unwrap();
+        self.frames
+            .recv_timeout(Duration::from_secs(5))
+            .expect("helper did not respond")
+    }
+
+    fn ok(&mut self, method: &str) -> Value {
+        let frame = self.rpc(method);
+        frame
+            .get("result")
+            .unwrap_or_else(|| panic!("{method}: {frame}"))
+            .clone()
+    }
+
+    fn busy(&mut self, method: &str) {
+        let frame = self.rpc(method);
+        assert_eq!(frame["error"]["code"], -32013, "{frame}");
+        assert_eq!(frame["error"]["data"]["kind"], "desktop_busy", "{frame}");
+    }
+}
+
+impl Drop for Helper {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[test]
+fn independent_helpers_transfer_desktop_ownership() {
+    let mut a = Helper::spawn();
+    let mut b = Helper::spawn();
+    assert_eq!(a.ok("capabilities")["desktopLease"], true);
+    a.ok("session.start");
+    b.busy("session.start");
+    // All three methods need parameters even in an active turn: this test cannot send input.
+    for method in ["launch_app", "desktop_press_key", "activate_window"] {
+        let frame = b.rpc(method);
+        assert_eq!(
+            frame["error"]["message"],
+            "invalid params: desktop control requires an active turn"
+        );
+    }
+    a.ok("turn.end");
+    b.ok("session.start");
+    a.busy("turn.start");
+    b.ok("desktop_cancel");
+    a.ok("turn.start");
+    b.busy("turn.start");
+    a.ok("session.end");
+    b.ok("turn.start");
+    // Abrupt owner death must release the OS lease even without another protocol message.
+    b.child.kill().unwrap();
+    b.child.wait().unwrap();
+    a.ok("session.start");
+    a.ok("shutdown");
+    assert!(a.child.wait().unwrap().success());
+    let mut c = Helper::spawn();
+    c.ok("session.start");
+    c.ok("desktop_close");
+    assert_eq!(c.ok("turn.end")["wasActive"], false);
+}

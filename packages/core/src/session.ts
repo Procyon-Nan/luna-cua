@@ -61,6 +61,7 @@ export class Session {
 
   constructor(options: SessionOptions) {
     this.transport = new Transport(options)
+    this.onState(phase => { if (phase === 'expired') this.generation++ })
   }
 
   /** helper 的进程世代。每次重启都变。 */
@@ -248,8 +249,8 @@ export class Session {
     return this.request('turn.end')
   }
 
-  async activateWindow(windowId: string): Promise<void> {
-    await this.input('activate_window', { windowId })
+  async activateWindow(windowId: string, expectedForeground?: string): Promise<void> {
+    await this.input('activate_window', { windowId, expectedForeground })
   }
 
   // ---------------------------------------------------------------- observe

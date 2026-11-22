@@ -3,10 +3,17 @@ import { readFileSync } from 'node:fs'
 import { isDeepStrictEqual } from 'node:util'
 const wire = JSON.parse(readFileSync(new URL('./window-wire.json', import.meta.url), 'utf8'))
 const windows = ['sheet', 'mail'].map(windowId => ({ windowId, title: windowId, app: 'fixture' }))
+const focusError = { error: { code: -32001, message: 'foreground changed', data: { kind: 'foreground_changed', dispatched: 'not_sent' } } }
 let buffered = Buffer.alloc(0)
 let count = 0
 let foreground = 'sheet'
 let observedWindow
+function write(message) {
+  const frame = Buffer.from(JSON.stringify({ jsonrpc: '2.0', ...message }))
+  const header = Buffer.alloc(4)
+  header.writeUInt32LE(frame.length)
+  process.stdout.write(Buffer.concat([header, frame]))
+}
 for await (const chunk of process.stdin) {
   buffered = Buffer.concat([buffered, chunk])
   while (buffered.length >= 4) {
@@ -17,7 +24,7 @@ for await (const chunk of process.stdin) {
     let body
     if (method === 'click' && params.observationId === 'v') {
       if (foreground !== observedWindow) {
-        body = { error: { code: -32001, message: 'fixture lost focus', data: { dispatched: 'not_sent' } } }
+        body = focusError
       } else if (!isDeepStrictEqual(params, wire.element) && !isDeepStrictEqual(params, wire.pixel)) {
         body = { error: { code: -32602, message: 'SDK click does not match protocol fixture' } }
       } else {
@@ -51,26 +58,32 @@ for await (const chunk of process.stdin) {
           body = { result: { dispatched: 'sent', route: 'send_input', elapsedMs: 1 } }
       }
     } else if (method === 'capabilities') {
-      body = { result: { ...wire.capabilities, protocolVersion: Number(process.env.FIXTURE_PROTOCOL ?? wire.capabilities.protocolVersion) } }
+      body = { result: { ...wire.capabilities, desktopLease: process.env.FIXTURE_NO_LEASE !== '1', protocolVersion: Number(process.env.FIXTURE_PROTOCOL ?? wire.capabilities.protocolVersion) } }
     } else if (method === 'activate_window') {
-      foreground = params.windowId
-      body = { result: {} }
+      if (params.expectedForeground && params.expectedForeground !== foreground) {
+        body = focusError
+      } else {
+        foreground = params.windowId
+        body = { result: {} }
+      }
     } else if (method === 'list_windows') {
-      body = { result: { windows } }
+      body = { result: { windows: windows.map(w => ({ ...w, focused: w.windowId === foreground })) } }
+    } else if (method === 'observe' && params.includeScreenshot && params.windowId !== foreground) {
+      body = focusError
     } else if (method === 'observe') {
       observedWindow = params.windowId
       body = { result: {
         window: windows.find(w => w.windowId === params.windowId),
         observationId: 'v', documentText: String(count), elements: { entry: {} },
-        screenshots: [{ id: 'frame', width: 10, height: 5 }],
+        screenshots: [{ id: 'frame', width: 10, height: 5, mediaType: 'image/png', data: 'Y3Vh', bytes: 3 }],
       } }
     } else {
       body = { result: {} }
     }
-    const frame = Buffer.from(JSON.stringify({ jsonrpc: '2.0', id, ...body }))
-    const header = Buffer.alloc(4)
-    header.writeUInt32LE(frame.length)
-    process.stdout.write(Buffer.concat([header, frame]))
+    write({ id, ...body })
+    if (method === 'observe' && process.env.FIXTURE_EXPIRE_AFTER_OBSERVE) {
+      write({ method:'event.state', params:{phase:'expired'} })
+    }
     if (method === 'shutdown') process.stdin.destroy()
   }
 }

@@ -105,6 +105,7 @@ export interface Audio {
 
 export interface Capabilities {
   protocolVersion: number
+  desktopLease?: boolean
   epoch: number
   platform: string
   screenshot: boolean
@@ -176,7 +177,7 @@ export interface DispatchEvent {
   point: { x: number; y: number } | null
 }
 
-export type StatePhase = 'observing' | 'acting' | 'idle' | 'interrupted'
+export type StatePhase = 'observing' | 'acting' | 'idle' | 'interrupted' | 'expired'
 
 // ---------------------------------------------------------------- policy
 

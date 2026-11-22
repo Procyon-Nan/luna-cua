@@ -1,77 +1,65 @@
-/**
- * Cordis 插件入口：把 luna-cua 的 computer use 能力注册成 ChatLuna 工具。
- *
- * 形态与 `@lunacua/core` 分开：这里只有「定义哪 10 个工具、给它们什么生命周期」
- * 这一层，进程管理与协议都在 core 里。宿主（LivingFairy）可以用这个入口直接
- * `ctx.plugin(...)`，也可以按自己的配置读法手工 `ctx.tools.define`。
- */
-
+import type {} from '@chatluna/agent'
+import { Schema as ToolSchema } from '@chatluna/schema'
+import { defineTool } from '@chatluna/tool'
 import type { Context } from 'cordis'
 import Schema from 'schemastery'
 
 import type { DispatchEvent } from '../types.js'
-import { ComputerUseService, type ComputerUseServiceOptions } from '../service.js'
-import { createTools, type ToolContext } from '../tools.js'
-import { createChatlunaTools } from './tools.js'
+import { DesktopCell, type ChatlunaConfig } from './desktop-cell.js'
+import { DesktopTurns } from './turns.js'
 
 export const name = 'lunacua-chatluna'
+export const inject = ['tools'] as const
 
 declare module 'cordis' {
   interface Events {
-    /** 每次向桌面派发输入时触发。桌宠据此渲染光标动作。 */
     'lunacua/dispatch'(event: DispatchEvent): void
   }
 }
 
-/**
- * 注册工具需要 ChatLuna 的工具服务。声明成 `inject` 而不是直接读 `ctx.tools`：
- * Cordis 在服务缺失时会把插件挂起，等 `tools` 出现再执行；直接读会在服务未就绪
- * 时立刻抛错。
- */
-export const inject = ['tools'] as const
-
-export interface ChatlunaConfig extends ComputerUseServiceOptions {
-  /** 关掉时不注册向桌面派发输入的工具，只留列举、观察与策略这一组。 */
-  enableWrites?: boolean
-}
+export type { ChatlunaConfig }
 
 export const Config: Schema<ChatlunaConfig> = Schema.object({
-  binaryPath: Schema.string().description('lunacua-helper.exe 的路径；省略时按内置规则查找。'),
-  enableWrites: Schema.boolean()
-    .default(true)
-    .description('是否注册会向桌面派发输入的工具（点击、输入、拖拽、录屏等）。'),
-  requestTimeoutMs: Schema.natural()
-    .description('单个协议请求的超时，单位毫秒。'),
+  binaryPath: Schema.string().description('本机 lunacua-helper 可执行文件的路径。'),
+  enableWrites: Schema.boolean().default(true).description('允许激活窗口及向桌面发送输入。'),
+  requestTimeoutMs: Schema.natural().description('单次 helper 协议请求的超时，单位毫秒。'),
 })
 
-/**
- * 不向桌面派发输入的一组：列出窗口与应用、观察界面、读写访问策略。
- * 它们是决定「做什么」和「能不能做」的工具，不产生输入，因此在
- * `enableWrites: false` 时保留。
- */
-const NON_INPUT = new Set(['computer_windows', 'computer_observe', 'computer_policy'])
+type CellResult = Awaited<ReturnType<DesktopCell['run']>>
 
 export function apply(ctx: Context, config: ChatlunaConfig = {}) {
-  const service = new ComputerUseService({
-    binaryPath: config.binaryPath,
-    requestTimeoutMs: config.requestTimeoutMs,
-    onDispatch: (event) => {
-      // 桌宠可以在这里接；不接时只是一个空回调。
-      ctx.emit('lunacua/dispatch', event)
-    },
-  })
-
-  const context: ToolContext = {}
-  const tools = createTools(service).filter(
-    (tool) => config.enableWrites !== false || NON_INPUT.has(tool.name),
+  const report = (error: unknown) => ctx.logger.warn('Desktop cleanup failed: %s', error)
+  const turns = new DesktopTurns(
+    (key, signal, onExpired) => DesktopCell.open({
+      ...config,
+      onExpired,
+      onDispatch: event => ctx.emit('lunacua/dispatch', event),
+    }, key, signal),
+    report,
   )
 
-  for (const definition of createChatlunaTools(tools, context)) {
-    ctx.tools.define(definition)
-  }
+  ctx.on('agent/before-turn', ({ agent, turn, signal }) => turns.begin(agent, `${agent.id}:${turn}`, signal))
+  ctx.on('agent/turn-failed', ({ agent, turn }) => turns.end(agent, `${agent.id}:${turn}`))
+  ctx.on('chatluna/agent-turn', ({ agent }) => { turns.end(agent)?.catch(report) })
+  ctx.on('chatluna/session-end', ({ agent }) => turns.end(agent))
+  ctx.effect(() => () => turns.dispose(), 'lunacua:dispose')
 
-  // helper 是独立进程。插件卸载时必须回收，否则孤儿 helper 会继续持有输入能力。
-  ctx.effect(() => () => {
-    void service.dispose()
-  }, 'lunacua:dispose')
+  const traits = { effect: 'exec', parallel: false, background: false, cancel: 'settle' } as const
+  ctx.tools.define(defineTool({
+    name: 'computer_run',
+    description: [
+      'Run JavaScript on the local desktop. Top-level variables persist across calls within this agent turn.',
+      'Start with var wins = await computer.windows(); show(wins). Select a window from that result.',
+      'Save it as win. Use await win.activate(); var view = await win.observe({tree:true,screenshot:true}); show(view).',
+      'show() returns text and screenshots to your next model step. Inspect them before choosing a target.',
+      'Call await view.click({element:id}) using a string ID from that tree, or pass {x,y} in screenshot pixels. Observe again after input.',
+    ].join(' '),
+    args: ToolSchema.args({ code: ToolSchema.string().required().description('JavaScript desktop cell') }),
+    traits,
+    permission: () => ({ name: 'tool:computer_run', risk: 'dangerous' }),
+    run: ({ code }, call) => turns.run(call, code),
+    render: {
+      result: (_args, value) => ({ kind: 'generic', content: (value as CellResult).content }),
+    },
+  }))
 }

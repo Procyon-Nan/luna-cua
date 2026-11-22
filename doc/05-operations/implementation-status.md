@@ -2,6 +2,8 @@
 
 最后核对：2026-11-22
 
+当前 ChatLuna 工具为 `computer_run`。Windows 的独占、持久 JS 和点击链路见[改造清单](../02-design/luna-cua-rework.md)；下列记录保留当时版本与探针的验证条件。
+
 ## 构建
 
 ```

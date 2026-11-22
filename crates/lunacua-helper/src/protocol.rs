@@ -92,9 +92,7 @@ pub struct Server {
     pub registry: Registry,
     pub capturer: Capturer,
     /// 已开始但未结束的会话。
-    session: Option<String>,
-    /// 收到 interrupt 后置位。
-    pub interrupted: bool,
+    session_open: bool,
     /// 正在进行的音频录制。同一时刻最多一个。
     recorder: Option<audio::Recorder>,
     /// 系统光标管理器。首次抑制时光标才启动子进程。
@@ -109,6 +107,12 @@ pub struct Server {
     turn: Turn,
     /// 本次请求里产生的派发事件。分发结束时由调用方取出写回。
     pending: Vec<Value>,
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.finish_turn();
+    }
 }
 
 impl Server {
@@ -127,8 +131,7 @@ impl Server {
             uia,
             registry: Registry::new(epoch),
             capturer: Capturer::new(),
-            session: None,
-            interrupted: false,
+            session_open: false,
             recorder: None,
             cursor: None,
             overlay: None,
@@ -161,61 +164,64 @@ impl Server {
 
     /// 分发一个方法。`Ok(value)` 是 result，`Err` 会变成 error。
     pub fn dispatch(&mut self, method: &str, params: &Value) -> Result<Value> {
-        match method {
-            "capabilities" => Ok(self.capabilities()),
-            "session.start" => self.session_start(params),
-            "session.end" => self.session_end(),
-            "list_windows" => self.list_windows(),
-            "list_apps" => Ok(self.list_apps()),
-            "get_window" => self.get_window(params),
-            "launch_app" => self.launch_app(params),
-            "activate_window" => self.activate_window(params),
-            "observe" => self.observe(params),
-            "wait_for_stable" => self.wait_for_stable(params),
-            "click" => self.click(params),
-            "type_text" => self.type_text(params),
-            "press_key" => self.press_key(params),
-            "scroll" => self.scroll(params),
-            "set_value" => self.set_value(params),
-            "drag" => self.drag(params),
-            "perform_secondary_action" => self.secondary_action(params),
-            "paste" => self.paste(params),
-            "start_audio_recording" => self.start_audio_recording(params),
-            "stop_audio_recording" => self.stop_audio_recording(),
-            "suppress_system_cursor" => self.suppress_system_cursor(),
-            "start_overlay" => self.start_overlay(params),
-            "stop_overlay" => self.stop_overlay(),
-            "overlay_cursor" => self.overlay_cursor(params),
-            "overlay_pill" => self.overlay_pill(params),
-            "restore_system_cursor" => self.restore_system_cursor(),
-            "capture_desktop" => self.capture_desktop(params),
-            "desktop_click" => self.desktop_click(params),
-            "desktop_move" => self.desktop_move(params),
-            "desktop_scroll" => self.desktop_scroll(params),
-            "desktop_drag" => self.desktop_drag(params),
-            "desktop_mouse_down" => self.desktop_mouse_down(params),
-            "desktop_mouse_up" => self.desktop_mouse_up(params),
-            "desktop_type_text" => self.desktop_type_text(params),
-            "desktop_press_key" => self.desktop_press_key(params),
-            "desktop_paste" => self.desktop_paste(params),
-            "desktop_cancel" => self.desktop_cancel(params),
-            "desktop_close" => self.desktop_close(),
-            "interrupt" => self.interrupt(),
-            "policy.get" => Ok(self.policy_get()),
-            "policy.set" => self.policy_set(params),
-            "policy.approve" => self.policy_approve(params),
-            "turn.start" => self.turn_start(params),
-            "turn.end" => self.turn_end(),
-            "shutdown" => Ok(json!({"ok": true})),
-            other => Err(Error::UnknownMethod {
-                method: other.to_string(),
-            }),
+        let action: fn(&mut Self, &Value) -> Result<Value> = match method {
+            "capabilities" => return Ok(self.capabilities()),
+            "session.start" => return self.session_start(params),
+            "session.end" | "shutdown" => return self.session_end(),
+            "list_windows" => return self.list_windows(),
+            "list_apps" => return Ok(self.list_apps()),
+            "get_window" => return self.get_window(params),
+            "launch_app" => Self::launch_app,
+            "activate_window" => Self::activate_window,
+            "observe" => Self::observe,
+            "wait_for_stable" => Self::wait_for_stable,
+            "click" => Self::click,
+            "type_text" => Self::type_text,
+            "press_key" => Self::press_key,
+            "scroll" => Self::scroll,
+            "set_value" => Self::set_value,
+            "drag" => Self::drag,
+            "perform_secondary_action" => Self::secondary_action,
+            "paste" => Self::paste,
+            "start_audio_recording" => Self::start_audio_recording,
+            "stop_audio_recording" => |s, _| s.stop_audio_recording(),
+            "suppress_system_cursor" => |s, _| s.suppress_system_cursor(),
+            "start_overlay" => Self::start_overlay,
+            "stop_overlay" => |s, _| s.stop_overlay(),
+            "overlay_cursor" => Self::overlay_cursor,
+            "overlay_pill" => Self::overlay_pill,
+            "restore_system_cursor" => |s, _| s.restore_system_cursor(),
+            "capture_desktop" => Self::capture_desktop,
+            "desktop_click" => Self::desktop_click,
+            "desktop_move" => Self::desktop_move,
+            "desktop_scroll" => Self::desktop_scroll,
+            "desktop_drag" => Self::desktop_drag,
+            "desktop_mouse_down" => Self::desktop_mouse_down,
+            "desktop_mouse_up" => Self::desktop_mouse_up,
+            "desktop_type_text" => Self::desktop_type_text,
+            "desktop_press_key" => Self::desktop_press_key,
+            "desktop_paste" => Self::desktop_paste,
+            "desktop_cancel" => Self::desktop_cancel,
+            "desktop_close" => |s, _| s.desktop_close(),
+            "interrupt" => |s, _| s.interrupt(),
+            "policy.get" => return Ok(self.policy_get()),
+            "policy.set" => return self.policy_set(params),
+            "policy.approve" => return self.policy_approve(params),
+            "turn.start" => return self.turn_start(params),
+            "turn.end" => return self.turn_end(),
+            other => return Err(Error::UnknownMethod { method: other.to_string() }),
+        };
+        if !self.turn.touch() {
+            if let Some(event) = self.expire_turn() { self.pending.push(event); }
+            return Err(Error::InvalidParams { detail: "desktop control requires an active turn".into() });
         }
+        action(self, params)
     }
 
     fn capabilities(&self) -> Value {
         json!({
             "protocolVersion": VERSION,
+            "desktopLease": true,
             "epoch": self.epoch(),
             "platform": "windows",
             "screenshot": lunacua_native::win::capture::capture_supported(),
@@ -245,21 +251,20 @@ impl Server {
         let id = params
             .get("sessionId")
             .and_then(Value::as_str)
-            .unwrap_or("default")
-            .to_string();
-        if self.session.is_some() {
+            .unwrap_or("default");
+        if self.session_open {
             return Err(Error::InvalidParams { detail: "end the active session before starting another".into() });
         }
-        self.session = Some(id.clone());
-        self.turn.start(&id);
+        self.turn.start(id)?;
+        self.session_open = true;
         Ok(json!({ "sessionId": id, "epoch": self.epoch() }))
     }
 
     fn session_end(&mut self) -> Result<Value> {
         // 释放跨调用物理状态。过期观察一并作废——新会话不该复用旧元素句柄。
-        self.release_turn_state();
-        self.session = None;
-        self.turn.end();
+        self.finish_turn();
+        self.guard.clear_approvals();
+        self.session_open = false;
         Ok(json!({ "ok": true }))
     }
 
@@ -314,32 +319,40 @@ impl Server {
 
     /// 开始一个新回合。旧回合的物理状态先释放。
     fn turn_start(&mut self, params: &Value) -> Result<Value> {
-        if self.session.is_none() {
+        if !self.session_open {
             return Err(Error::InvalidParams { detail: "start a session before starting a turn".into() });
         }
         let id = params
             .get("turnId")
             .and_then(Value::as_str)
-            .unwrap_or("turn")
-            .to_string();
-        self.release_turn_state();
-        self.turn.start(&id);
+            .unwrap_or("turn");
+        if self.turn.is_active() {
+            self.release_turn_state();
+        }
+        self.turn.start(id)?;
         Ok(json!({ "turnId": id, "epoch": self.epoch() }))
     }
 
     /// 结束当前回合。
     fn turn_end(&mut self) -> Result<Value> {
-        let was_active = self.turn.end();
-        self.release_turn_state();
-        Ok(json!({ "ok": true, "wasActive": was_active }))
+        Ok(json!({ "ok": true, "wasActive": self.finish_turn() }))
     }
 
-    fn require_window_turn(&mut self) -> Result<()> {
-        if self.turn.touch() {
-            return Ok(());
+    pub fn idle_remaining(&self) -> Option<std::time::Duration> {
+        self.turn.idle_remaining()
+    }
+
+    pub fn expire_turn(&mut self) -> Option<Value> {
+        self.finish_turn().then(|| json!({
+            "jsonrpc": "2.0", "method": "event.state", "params": { "phase": "expired" }
+        }))
+    }
+
+    pub fn finish_turn(&mut self) -> bool {
+        if self.turn.is_active() {
+            self.release_turn_state();
         }
-        self.release_turn_state();
-        Err(Error::InvalidParams { detail: "window control requires an active turn".into() })
+        self.turn.end()
     }
 
     /// 释放回合级物理状态。
@@ -347,21 +360,17 @@ impl Server {
     /// 三件事必须做，否则下一个回合会接手一个脏桌面：按住未放的鼠标键、
     /// 覆盖层窗口、被抑制的系统光标。
     fn release_turn_state(&mut self) {
-        self.registry.clear();
         action::release_all();
-        if let Some(mut overlay) = self.overlay.take() {
-            overlay.shutdown();
-        }
-        if let Some(manager) = self.cursor.as_ref() {
-            if manager.is_suppressed() {
-                let _ = manager.restore();
-            }
-        }
+        self.registry.clear();
+        self.shots.clear();
+        self.recorder = None;
+        self.overlay = None;
+        self.cursor = None;
     }
 
     fn interrupt(&mut self) -> Result<Value> {
-        self.interrupted = true;
         let _ = input::send_escape();
+        self.finish_turn();
         Ok(json!({ "ok": true }))
     }
 
@@ -529,8 +538,6 @@ impl Server {
             Verdict::NeedsApproval(request) => {
                 // 审批走错误路径而不是「静默放行等调用方处理」：动作没有发生，
                 // 调用方必须显式批准后再重发。
-                let identifier = request.app.clone();
-                self.turn.note_denied(&identifier);
                 return Err(Error::ApprovalRequired { request: *request });
             }
         }
@@ -538,7 +545,6 @@ impl Server {
     }
 
     fn activate_window(&mut self, params: &Value) -> Result<Value> {
-        self.require_window_turn()?;
         let id = self.window_id(params)?;
         // 窗口可能已最小化。resolve 会把它报成 WindowMinimized，但
         // activate_window 恰恰是把它叫回来的入口，所以这里先恢复再解析。
@@ -549,6 +555,10 @@ impl Server {
         }
         self.authorize_window(hwnd)?;
         input::ensure_input_allowed(id.pid)?;
+        if let Some(expected) = params.get("expectedForeground").and_then(Value::as_str) {
+            let expected = window::resolve(decode_window_id(expected)?)?;
+            action::ensure_foreground(HWND(expected.id.hwnd as *mut _))?;
+        }
         self.registry.clear();
         window::restore(hwnd)?;
         window::resolve(id)?;
@@ -559,7 +569,6 @@ impl Server {
     // ---------------------------------------------------------------- observe
 
     fn observe(&mut self, params: &Value) -> Result<Value> {
-        self.require_window_turn()?;
         let id = self.window_id(params)?;
         let info = window::resolve(id)?;
         let hwnd = HWND(info.id.hwnd as *mut _);
@@ -1121,22 +1130,18 @@ impl Server {
 
     /// 取消一次进行中的桌面操作。
     ///
-    /// 客户端在请求超时或收到 Escape 时调用它。这里做的是「把可能还按着的
-    /// 鼠标键松开」——除此之外没有别的状态需要回滚。
+    /// 请求超时或取消时结束回合，释放桌面租约。
     fn desktop_cancel(&mut self, _params: &Value) -> Result<Value> {
-        action::release_all();
+        self.finish_turn();
         Ok(json!({ "ok": true }))
     }
 
     /// 关闭桌面会话：释放输入状态，回复 `stopped` 表示是否因 Escape 中断。
     fn desktop_close(&mut self) -> Result<Value> {
-        action::release_all();
-        if let Some(mut overlay) = self.overlay.take() {
-            overlay.shutdown();
-        }
+        self.finish_turn();
         Ok(json!({
             "ok": true,
-            "stopped": std::mem::take(&mut self.interrupted),
+            "stopped": false, // interrupt 成功时 helper 已退出，不会再处理 close。
         }))
     }
 
@@ -1176,9 +1181,7 @@ impl Server {
 
     /// 拉起覆盖层进程并按当前虚拟桌面尺寸铺满。
     fn start_overlay(&mut self, _params: &Value) -> Result<Value> {
-        if let Some(mut overlay) = self.overlay.take() {
-            overlay.shutdown();
-        }
+        self.overlay = None;
         let mut overlay = Overlay::spawn(None).map_err(|e| Error::Internal { detail: e })?;
         let (origin_x, origin_y, width, height) = virtual_desktop()?;
         overlay
@@ -1197,9 +1200,7 @@ impl Server {
     }
 
     fn stop_overlay(&mut self) -> Result<Value> {
-        if let Some(mut overlay) = self.overlay.take() {
-            overlay.shutdown();
-        }
+        self.overlay = None;
         Ok(json!({ "overlay": false }))
     }
 
@@ -1305,7 +1306,6 @@ impl Server {
     }
 
     fn prepare_target(&mut self, params: &Value) -> Result<action::Target> {
-        self.require_window_turn()?;
         let observation_raw = params
             .get("observationId")
             .and_then(Value::as_str)

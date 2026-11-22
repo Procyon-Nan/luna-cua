@@ -9,6 +9,7 @@ use serde::{Serialize, Serializer};
 pub enum Error {
     /// 目标窗口当前不存在。可以重新枚举。
     WindowNotFound { id: i64 },
+    ForegroundChanged,
     /// 目标窗口最小化。需要先恢复。
     WindowMinimized { id: i64 },
     /// 目标窗口不可作为操作对象（系统窗口、无内容窗口）。
@@ -19,6 +20,8 @@ pub enum Error {
     WindowIdentityChanged,
     /// 桌面被锁定，当前输入桌面不是可交互桌面。
     DesktopLocked { desktop: String },
+    /// 当前 Windows 会话已有其他 helper 持有桌面。
+    DesktopBusy,
     /// 元素不在最近一次观察记录里。
     ElementNotObserved { element: u64 },
     /// 元素已被销毁或不属于缓存的祖先。
@@ -80,6 +83,7 @@ impl Error {
                 | Error::ElementStale { .. }
                 | Error::ElementNotObserved { .. }
                 | Error::ObservationInvalidated { .. }
+                | Error::ForegroundChanged
                 | Error::WindowNotUsable { .. }
                 | Error::WindowMinimized { .. }
                 | Error::WindowNotFound { .. }
@@ -107,9 +111,10 @@ impl Error {
             Error::InvalidParams { .. } => -32602,
             Error::UnknownMethod { .. } => -32601,
             Error::DesktopLocked { .. } => -32010,
+            Error::DesktopBusy => -32013,
             Error::PolicyDenied { .. } => -32011,
             Error::ApprovalRequired { .. } => -32012,
-            Error::ObservationInvalidated { .. }
+            Error::ForegroundChanged | Error::ObservationInvalidated { .. }
             | Error::WindowBoundsChanged
             | Error::WindowIdentityChanged => -32001,
             Error::ElementStale { .. } | Error::ElementNotObserved { .. } => -32002,
@@ -131,6 +136,7 @@ impl Error {
             Error::WindowNotFound { id } => {
                 format!("window id {id} was not found; discover the window again")
             }
+            Error::ForegroundChanged => "foreground changed; stop desktop input for this turn".into(),
             Error::WindowMinimized { id } => format!(
                 "window {id} is minimized; call activate_window to restore it, then observe again"
             ),
@@ -143,6 +149,7 @@ impl Error {
             Error::WindowIdentityChanged => {
                 "window changed; observe the window again before using this window".into()
             }
+            Error::DesktopBusy => "another computer-use turn owns this Windows desktop".into(),
             Error::DesktopLocked { desktop } => format!(
                 "Windows desktop is locked (input desktop is {desktop}); \
                  unlock before using computer-use"

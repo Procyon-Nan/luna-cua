@@ -188,7 +188,7 @@ fn ensure_point_belongs(target: &Target, screen_x: i32, screen_y: i32) -> Result
 pub fn ensure_foreground(hwnd: HWND) -> Result<()> {
     let foreground = input::foreground_window();
     if foreground.is_invalid() || root_of(foreground) != root_of(hwnd) {
-        return Err(Error::ObservationInvalidated { reason: "the target is no longer the foreground window" });
+        return Err(Error::ForegroundChanged);
     }
     Ok(())
 }

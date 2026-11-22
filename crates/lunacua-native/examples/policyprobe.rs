@@ -106,7 +106,7 @@ fn main() {
     println!("=== 回合");
     let mut turn = Turn::default();
     println!("  initial active={}", turn.is_active());
-    turn.start("t-1");
+    turn.start("t-1").expect("desktop lease");
     let active = turn.is_active();
     let id = turn.id().map(str::to_string);
     let touch = turn.touch();

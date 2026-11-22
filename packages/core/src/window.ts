@@ -5,13 +5,14 @@ import { ClickFailure } from './click-failure.js'
 export interface ViewOptions {
   tree?: boolean
   screenshot?: boolean
+  documentText?: boolean
   maxWidth?: number
 }
 
 export type ViewClick = { element: string } | { x: number; y: number }
 
 export interface DesktopWindow extends WindowSummary {
-  activate(): Promise<void>
+  activate(expectedForeground?: string): Promise<void>
   observe(options?: ViewOptions): Promise<WindowView>
 }
 
@@ -30,16 +31,16 @@ export function bindWindow(
   const { windowId } = summary
   return {
     ...summary,
-    async activate() {
+    async activate(expectedForeground) {
       assertCurrent()
-      await session.activateWindow(windowId)
+      await session.activateWindow(windowId, expectedForeground)
     },
-    async observe({ tree = false, screenshot = true, maxWidth }: ViewOptions = {}) {
+    async observe({ tree = false, screenshot = true, documentText, maxWidth }: ViewOptions = {}) {
       assertCurrent()
       if (!tree && !screenshot) throw new Error('select a screenshot, a tree, or both')
       const version = revision()
       const observation = await session.observe({
-        windowId, includeTree: tree, includeScreenshot: screenshot, maxWidth,
+        windowId, includeTree: tree, includeScreenshot: screenshot, includeDocumentText: documentText, maxWidth,
       })
       assertCurrent()
       if (windowId !== observation.window.windowId) throw new Error('helper returned a different window')

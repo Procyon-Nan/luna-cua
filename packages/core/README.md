@@ -18,19 +18,25 @@ import * as computerUse from '@lunacua/core/chatluna'
 ctx.plugin(computerUse, { binaryPath: '.../lunacua-helper.exe' })
 ```
 
-`apply` 声明了 `inject: ['tools']`，Cordis 会等 ChatLuna 的工具服务就绪后再
-注册 10 个工具。经 `ctx.plugin` 注册是必须的：直接调用 `apply` 会让 `inject`
-失效，服务未就绪时立刻抛错。
+通过 `ctx.plugin` 加载后，工具服务注册一个 `computer_run({code})`。首次调用取得桌面所有权；同回合的后续调用复用该 QuickJS 环境。示例中的三行可分三次调用：
 
-配置（`computerUse.Config`）：
+```js
+var wins = await computer.windows(); show(wins)
+// 根据实际列表选择目标后：
+var target = wins[0]; await target.activate(); var view = await target.observe({tree:true}); show(view)
+// 根据上一次返回的控件树选择实际 ID；点击后独立读回：
+await view.click({element:"obs-3-12"}); show(await target.observe({tree:true}))
+```
 
-| 字段 | 默认 | 含义 |
+观察选项包括 `tree`、`screenshot`、`documentText`、`maxWidth`。截图默认开启；只取树时传 `{tree:true,screenshot:false}`。JS 可读元数据；图像字节只随 `show(view)` 的工具结果返回。回合结束、失败、取消或插件卸载时回收环境与 helper。另一个使用新版 helper 的进程争用桌面时立即收到 `desktop_busy`。
+
+| 配置 | 默认 | 含义 |
 |---|---|---|
-| `binaryPath` | 按内置规则查找 | helper 可执行文件路径 |
-| `enableWrites` | `true` | 关掉时只注册 `computer_windows` / `computer_observe` / `computer_policy` |
-| `requestTimeoutMs` | 60 秒 | 单个协议请求的超时 |
+| `binaryPath` | 自动查找 | 支持 `desktopLease` 的 helper。开发时可指定当前构建的 `target/debug/lunacua-helper.exe` 的绝对路径。 |
+| `enableWrites` | `true` | 关闭时保留枚举和观察，拒绝激活与点击。 |
+| `requestTimeoutMs` | 60000 | 单个 helper RPC 的超时，单位毫秒。 |
 
-派发事件通过 Cordis 事件 `lunacua/dispatch` 发出，桌宠据此渲染光标动作。
+Windows helper 在启动时读取 `%LOCALAPPDATA%/luna-cua/policy.json`。例如，测试桌面可使用 `{"defaultAppAccess":"deny","aumids":{"allow":["notepad.exe"]}}` 限定写入目标。默认未列出的应用需要审批；JS 无权修改策略或自行批准。派发事件经 Cordis 的 `lunacua/dispatch` 发出。
 
 ## 只使用协议层
 

@@ -23,7 +23,8 @@
     "build": "tsc -p tsconfig.build.json",
     "typecheck": "tsc --noEmit",
     "probe": "tsx src/probe.ts",
-    "test:click": "npm run build && node --test test/click-receipt.test.mjs test/chatluna-window.test.mjs",
+    "test": "npm run build && node --test \"test/*.test.mjs\"",
+    "test:click": "npm run build && node --test test/click-receipt.test.mjs test/desktop-cell.test.mjs",
     "probe:tools": "tsx src/probe-tools.ts"
   },
   "keywords": [
@@ -38,8 +39,8 @@
     "typescript": "^5.7.2"
   },
   "peerDependencies": {
-    "@chatluna/tool": "^2.0.0-alpha.0",
-    "@chatluna/schema": "^2.0.0-alpha.0"
+    "@chatluna/schema": "^2.0.0-alpha.0",
+    "@chatluna/tool": "^2.0.0-alpha.0"
   },
   "peerDependenciesMeta": {
     "@chatluna/tool": {
@@ -50,6 +51,8 @@
     }
   },
   "dependencies": {
+    "@jitl/quickjs-wasmfile-release-sync": "0.32.0",
+    "quickjs-emscripten-core": "0.32.0",
     "schemastery": "^3.18.0"
   }
 }

@@ -101,9 +101,9 @@ JSON-RPC 2.0 三种：
 在解析目标之后、派发之前判定；`launch_app` 在解析启动目标之后判定。判定失败
 时动作**没有发生**，调用方可以改了策略或审批后重发同一个请求。
 
-`turn.start` 与 `turn.end` 释放的是**回合级物理状态**：按住未放的鼠标键、
-覆盖层进程、被抑制的系统光标。`session.end` 也做同样的事，区别是它还会作废
-注册表里的所有观察——回合切换不这么做，同一窗口的观察跨回合仍然有效。
+`session.start` 打开首个回合并取得桌面租约。同一 Windows 登录会话的另一个 helper 争用时立即返回 `-32013`（`data.kind: "desktop_busy"`）。回合结束或切换时，清理执行器按住的鼠标键、覆盖层、光标抑制，以及已登记的观察。观察不能跨回合复用。
+
+原生回合空闲五分钟到期后，helper 清理回合、释放租约，并发送 `event.state`（`phase: "expired"`）。ChatLuna 收到通知即关闭对应 JS 环境；新回合需重新枚举与观察。
 
 ### 会话
 
@@ -421,7 +421,7 @@ JSON-RPC 2.0 三种：
 还有状态事件：
 
 ```jsonc
-{"jsonrpc": "2.0", "method": "event.state", "params": {"phase": "observing" | "acting" | "idle" | "interrupted"}}
+{"jsonrpc": "2.0", "method": "event.state", "params": {"phase": "observing" | "acting" | "idle" | "interrupted" | "expired"}}
 ```
 
 **关键约束**：这些通知在动作投递点产生，不是事后补发。这样任何路径（含重试、未来新 API）都不会绕过展示。

@@ -12,7 +12,7 @@
 //!   Codex，等价物是**显式的回合边界**与**空闲超时**：
 //!
 //!   - `turn.start` / `turn.end` 由调用方发；
-//!   - 超过 `TURN_IDLE_MS` 没有动作时回合自动结束——与 Sky 的传输层「turnKey
+//!   - 超过 `TURN_IDLE` 没有动作时回合自动结束——与 Sky 的传输层「turnKey
 //!     变化时补偿一次 `end_turn`」是同一个兜底。
 
 use std::time::{Duration, Instant};
@@ -20,73 +20,74 @@ use std::time::{Duration, Instant};
 use crate::error::{Error, Result};
 use crate::win::policy::{self, ApprovalRequest, Approvals, Decision, Policy, Target};
 
-/// 没有动作多久之后回合自动结束。
-///
-/// 取 5 分钟：比一个回合内两次动作的间隔长得多，又不会让崩溃的客户端留下的
-/// 按住键一直卡在桌面上。
-const TURN_IDLE_MS: u64 = 5 * 60 * 1000;
-
-/// 一个回合。
-#[derive(Debug, Default)]
-pub struct Turn {
-    id: Option<String>,
-    started: Option<Instant>,
-    last_action: Option<Instant>,
-    /// 本回合被拒绝过的应用。用于避免同一回合里反复请求同一个审批。
-    denied: Vec<String>,
+/// 所有活动回合都持有同一 Windows 登录会话的命名互斥量。
+#[derive(Debug)]
+struct ActiveTurn {
+    id: String,
+    last_action: Instant,
+    mutex: windows::core::Owned<windows::Win32::Foundation::HANDLE>,
 }
 
+impl Drop for ActiveTurn {
+    fn drop(&mut self) {
+        // 主线程获得并释放互斥量，Owned 随后关闭句柄。
+        unsafe { let _ = windows::Win32::System::Threading::ReleaseMutex(*self.mutex); }
+    }
+}
+
+const TURN_IDLE: Duration = Duration::from_secs(5 * 60);
+
+#[derive(Debug, Default)]
+pub struct Turn(Option<ActiveTurn>);
+
 impl Turn {
-    pub fn start(&mut self, id: &str) {
-        self.id = Some(id.to_string());
-        self.started = Some(Instant::now());
-        self.last_action = Some(Instant::now());
-        self.denied.clear();
+    pub fn start(&mut self, id: &str) -> Result<()> {
+        use windows::core::{w, Owned};
+        use windows::Win32::Foundation::{GetLastError, WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT};
+        use windows::Win32::System::Threading::{CreateMutexW, WaitForSingleObject};
+
+        if let Some(active) = &mut self.0 {
+            id.clone_into(&mut active.id);
+            active.last_action = Instant::now();
+            return Ok(());
+        }
+        // Local 命名空间按登录会话隔离。被强制终止的上一持有者产生 WAIT_ABANDONED。
+        unsafe {
+            let mutex = Owned::new(CreateMutexW(None, false, w!(r"Local\LunaCUA.DesktopLease"))
+                .map_err(|e| Error::HResult { call: "CreateMutexW(desktop lease)", hr: e.code().0 })?);
+            match WaitForSingleObject(*mutex, 0) {
+                WAIT_OBJECT_0 | WAIT_ABANDONED => {
+                    self.0 = Some(ActiveTurn { id: id.into(), last_action: Instant::now(), mutex });
+                    Ok(())
+                }
+                WAIT_TIMEOUT => Err(Error::DesktopBusy),
+                _ => Err(Error::Win32 { call: "WaitForSingleObject(desktop lease)", code: GetLastError().0 }),
+            }
+        }
     }
 
-    /// 结束回合，返回「是否需要清理物理状态」。
+    /// 调用方先清理本回合的实际输入状态，再释放租约。
     pub fn end(&mut self) -> bool {
-        let was_active = self.id.is_some();
-        self.id = None;
-        self.started = None;
-        self.last_action = None;
-        self.denied.clear();
-        was_active
+        self.0.take().is_some()
     }
 
     pub fn id(&self) -> Option<&str> {
-        self.id.as_deref()
-    }
-
-    /// 记录一次动作，并检查回合是否已因空闲而结束。
-    ///
-    /// 返回 `false` 表示回合在前一个动作之后已经空闲超时——调用方按「回合已结束」
-    /// 处理，与 Sky 的 `Computer Use is no longer available in this turn because
-    /// the turn has ended` 相同。
-    pub fn touch(&mut self) -> bool {
-        let Some(last) = self.last_action else {
-            return false;
-        };
-        if last.elapsed() > Duration::from_millis(TURN_IDLE_MS) {
-            self.end();
-            return false;
-        }
-        self.last_action = Some(Instant::now());
-        true
+        self.0.as_ref().map(|t| t.id.as_str())
     }
 
     pub fn is_active(&self) -> bool {
-        self.id.is_some()
+        self.0.is_some()
     }
 
-    pub fn note_denied(&mut self, identifier: &str) {
-        if !self.denied.iter().any(|id| id.eq_ignore_ascii_case(identifier)) {
-            self.denied.push(identifier.to_string());
-        }
+    pub fn touch(&mut self) -> bool {
+        let Some(t) = &mut self.0 else { return false };
+        if t.last_action.elapsed() >= TURN_IDLE { return false; }
+        t.last_action = Instant::now();
+        true
     }
 
-    pub fn was_denied(&self, identifier: &str) -> bool {
-        self.denied.iter().any(|id| id.eq_ignore_ascii_case(identifier))
+    pub fn idle_remaining(&self) -> Option<Duration> {
+        self.0.as_ref().map(|t| TURN_IDLE.saturating_sub(t.last_action.elapsed()))
     }
 }
 
@@ -277,10 +278,13 @@ mod tests {
     fn turn_tracks_its_lifecycle() {
         let mut turn = Turn::default();
         assert!(!turn.is_active());
-        turn.start("t1");
+        turn.start("t1").expect("desktop lease");
         assert!(turn.is_active());
         assert_eq!(turn.id(), Some("t1"));
         assert!(turn.touch());
+        turn.0.as_mut().unwrap().last_action -= TURN_IDLE;
+        assert!(!turn.touch());
+        assert_eq!(turn.idle_remaining(), Some(Duration::ZERO));
         assert!(turn.end());
         assert!(!turn.is_active());
     }

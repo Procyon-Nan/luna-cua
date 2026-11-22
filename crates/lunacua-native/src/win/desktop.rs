@@ -78,6 +78,10 @@ impl Shots {
         }
     }
 
+    pub fn clear(&mut self) {
+        self.recent.clear();
+    }
+
     /// 登记一张新的桌面截图，返回它的 id。
     pub fn record(&mut self, area: Rect) -> ShotId {
         let id = ShotId(self.next.fetch_add(1, Ordering::Relaxed));

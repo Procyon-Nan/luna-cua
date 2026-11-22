@@ -23,17 +23,19 @@
 //! 窗口接收 `WM_DISPLAYCHANGE` / `WM_POWERBROADCAST`，收到后重新抑制。
 
 use std::ffi::c_void;
+use std::os::windows::io::AsRawHandle;
+use std::process::Child;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use windows::core::PCWSTR;
+use windows::core::{Owned, PCWSTR};
 use windows::Win32::Foundation::{
     CloseHandle, GetLastError, HANDLE, ERROR_ALREADY_EXISTS, HWND, LPARAM, LRESULT, WAIT_OBJECT_0,
     WAIT_TIMEOUT, WPARAM,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{
-    CreateEventW, CreateMutexW, OpenEventW, OpenProcess, SetEvent, TerminateProcess,
-    WaitForMultipleObjects, WaitForSingleObject, EVENT_MODIFY_STATE, INFINITE,
+    CreateEventW, CreateMutexW, OpenEventW, OpenProcess, SetEvent,
+    WaitForMultipleObjects, EVENT_MODIFY_STATE, INFINITE,
     PROCESS_SYNCHRONIZE, SYNCHRONIZATION_SYNCHRONIZE,
 };
 use windows::Win32::UI::HiDpi::{
@@ -113,11 +115,10 @@ fn internal(detail: impl Into<String>) -> Error {
 
 /// 父进程侧的光标管理器。
 pub struct CursorManager {
-    process: HANDLE,
+    child: Child,
     /// `[suppress, restore, shutdown]`
-    ops: [HANDLE; 3],
-    ack: HANDLE,
-    child_pid: u32,
+    ops: [Owned<HANDLE>; 3],
+    ack: Owned<HANDLE>,
     suppressed: AtomicBool,
 }
 
@@ -133,7 +134,7 @@ impl CursorManager {
         let ready = create_event(pid, "ready")?;
         let ack = create_event(pid, "ack")?;
 
-        let child = std::process::Command::new(&exe)
+        let mut child = std::process::Command::new(&exe)
             .arg("--system-cursor-manager")
             .arg("--parent-pid")
             .arg(pid.to_string())
@@ -142,33 +143,18 @@ impl CursorManager {
             .stderr(std::process::Stdio::null())
             .spawn()
             .map_err(|_| internal("start system cursor manager"))?;
-        let child_pid = child.id();
-        // 丢掉 `Child`：它 drop 时只关句柄，不终止进程。这里另开一个句柄用于
-        // 等待，因为 `Child` 内部的句柄不参与 `WaitForMultipleObjects`。
-        drop(child);
-
-        // SAFETY: 句柄在 Drop 里关闭。
-        let process = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, child_pid) }
-            .map_err(|_| internal("open system cursor manager process"))?;
-
-        let manager = CursorManager {
-            process,
-            ops: [suppress, restore, shutdown],
-            ack,
-            child_pid,
-            suppressed: AtomicBool::new(false),
-        };
-
-        // SAFETY: 句柄有效。
-        if unsafe { WaitForSingleObject(ready, READY_TIMEOUT_MS) } != WAIT_OBJECT_0 {
-            let _ = unsafe { TerminateProcess(process, 1) };
+        // 等 ready 或退出；启动失败时子进程还没有接收过抑制请求。
+        let waits = [*ready, HANDLE(child.as_raw_handle())];
+        if unsafe { WaitForMultipleObjects(&waits, false, READY_TIMEOUT_MS) } != WAIT_OBJECT_0 {
+            let _ = child.kill();
+            let _ = child.wait();
             return Err(internal("system cursor manager did not become ready"));
         }
-        Ok(manager)
+        Ok(Self { child, ops: [suppress, restore, shutdown], ack, suppressed: AtomicBool::new(false) })
     }
 
     pub fn child_pid(&self) -> u32 {
-        self.child_pid
+        self.child.id()
     }
 
     pub fn is_suppressed(&self) -> bool {
@@ -191,11 +177,11 @@ impl CursorManager {
 
     fn request(&self, op: Op) -> Result<()> {
         // SAFETY: 事件句柄由本结构持有。
-        unsafe { SetEvent(self.ops[op.index()]) }
+        unsafe { SetEvent(*self.ops[op.index()]) }
             .map_err(|_| internal("signal system cursor manager"))?;
 
         // 等 ack 或子进程退出，先到者胜。子进程先退出说明它崩了。
-        let handles = [self.ack, self.process];
+        let handles = [*self.ack, HANDLE(self.child.as_raw_handle())];
         // SAFETY: 两个句柄都有效。
         match unsafe { WaitForMultipleObjects(&handles, false, ACK_TIMEOUT_MS) } {
             WAIT_OBJECT_0 => Ok(()),
@@ -210,27 +196,17 @@ impl CursorManager {
 
 impl Drop for CursorManager {
     fn drop(&mut self) {
-        // 顺序固定：复原 → 关闭 → 回收。子进程在这两步各回一次 ack。
-        if self.is_suppressed() {
-            let _ = self.request(Op::Restore);
-        }
-        let _ = self.request(Op::Shutdown);
-        // SAFETY: 句柄由本结构独占。
-        unsafe {
-            let _ = CloseHandle(self.ack);
-            for handle in self.ops {
-                let _ = CloseHandle(handle);
-            }
-            let _ = CloseHandle(self.process);
-        }
+        // Shutdown 在子进程内复原光标。等它退出后才允许下一回合重用单例。
+        let _ = unsafe { SetEvent(*self.ops[Op::Shutdown.index()]) };
+        let _ = self.child.wait();
     }
 }
 
 /// 创建父进程侧的命名事件（自动复位）。
-fn create_event(pid: u32, op: &str) -> Result<HANDLE> {
+fn create_event(pid: u32, op: &str) -> Result<Owned<HANDLE>> {
     let name = wide(&event_name(pid, op));
     // SAFETY: 名称缓冲区在调用期间有效。
-    unsafe { CreateEventW(None, false, false, PCWSTR(name.as_ptr())) }
+    unsafe { CreateEventW(None, false, false, PCWSTR(name.as_ptr())).map(|h| Owned::new(h)) }
         .map_err(|_| internal("create system cursor manager event"))
 }
 
@@ -294,12 +270,13 @@ pub fn run_child(parent_pid: u32) -> Result<()> {
 
         match wake {
             0 => {
+                // 部分系统光标已被替换时也必须走退出复原。
+                suppressed = true;
                 if suppress_cursors().is_err() {
                     // 抑制中途失败：不要 ack，直接退出，让父进程看到
                     // 「exited before acking」而不是假成功。
                     break;
                 }
-                suppressed = true;
                 let _ = unsafe { SetEvent(ack) };
             }
             1 => {
@@ -307,18 +284,8 @@ pub fn run_child(parent_pid: u32) -> Result<()> {
                 suppressed = false;
                 let _ = unsafe { SetEvent(ack) };
             }
-            // 关闭请求与父进程消失：复原 → （关闭时）ack → 退出。
-            // 失败与 `WAIT_FAILED` 走同一条复原路径。
-            _ => {
-                if suppressed {
-                    restore_cursors();
-                    suppressed = false;
-                }
-                if wake == Op::Shutdown.index() {
-                    let _ = unsafe { SetEvent(ack) };
-                }
-                break;
-            }
+            // 关闭、父进程消失和等待失败统一从下方复原后退出。
+            _ => break,
         }
     }
 
