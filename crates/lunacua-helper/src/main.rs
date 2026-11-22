@@ -76,12 +76,21 @@ fn main() {
     // stdin 可能无限期阻塞；读半帧或空闲客户端都不能阻止主线程按时释放桌面。
     std::thread::spawn(move || {
         let mut input = std::io::stdin().lock();
+        let mut epoch = 0;
         loop {
-            let frame = framing::read_frame(&mut input);
-            let ended = !matches!(frame, Ok(Some(_)));
-            if tx.send(Message::Frame(frame)).is_err() || ended {
-                break;
+            let request = match framing::read_frame(&mut input) {
+                Ok(Some(bytes)) => serde_json::from_slice::<Value>(&bytes),
+                end => {
+                    lunacua_native::win::action::stop_observed_input();
+                    let _ = tx.send(Message::End(end.map(|_| ())));
+                    break;
+                }
+            };
+            if matches!(request.as_ref().ok().and_then(|r| r["method"].as_str()),
+                Some("shutdown" | "interrupt" | "turn.end" | "session.end" | "turn.start" | "session.start")) {
+                epoch = lunacua_native::win::action::stop_observed_input();
             }
+            if tx.send(Message::Request(epoch, request)).is_err() { break; }
         }
     });
     let stdout = std::io::stdout();
@@ -105,23 +114,20 @@ fn main() {
                 continue;
             }
         };
-        let frame = match message {
+        let request = match message {
             Message::ParentExited => {
                 status = 1;
                 break;
             }
-            Message::Frame(Ok(Some(frame))) => frame,
-            // EOF：正常结束。
-            Message::Frame(Ok(None)) => break,
-            Message::Frame(Err(e)) => {
-                emit_error(Value::Null, -32700, &e.message());
+            Message::End(end) => {
+                if let Err(e) = end { emit_error(Value::Null, -32700, &e.message()); }
                 break;
             }
-        };
-
-        let request: Value = match serde_json::from_slice(&frame) {
-            Ok(value) => value,
-            Err(e) => {
+            Message::Request(epoch, Ok(request)) => {
+                lunacua_native::win::action::begin_input_frame(epoch);
+                request
+            }
+            Message::Request(_, Err(e)) => {
                 emit_error(Value::Null, -32700, &format!("invalid JSON: {e}"));
                 continue;
             }
@@ -141,9 +147,8 @@ fn main() {
             Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
             Err(e) => {
                 let mut data = json!({ "kind": error_kind(&e) });
-                // click 的输入派发阶段使用 sent / possibly_sent 成功回执；
-                // 所有校验错误都在 SendInput 之前。保留未知结果的独立语义。
-                if method == "click" {
+                // 观察绑定动作的投递后错误必须保留不确定状态。
+                if matches!(method.as_str(), "click" | "view_type" | "view_press" | "view_scroll" | "view_drag") {
                     data["dispatched"] = json!(match e {
                         lunacua_native::Error::InputOutcomeUnknown { .. } => "possibly_sent",
                         _ => "not_sent",
@@ -205,7 +210,8 @@ fn main() {
 }
 
 enum Message {
-    Frame(lunacua_native::Result<Option<Vec<u8>>>),
+    Request(u64, serde_json::Result<Value>),
+    End(lunacua_native::Result<()>),
     ParentExited,
 }
 
@@ -235,6 +241,7 @@ fn error_kind(error: &lunacua_native::error::Error) -> &'static str {
         Error::WindowBoundsChanged => "window_bounds_changed",
         Error::WindowIdentityChanged => "window_identity_changed",
         Error::ForegroundChanged => "foreground_changed",
+        Error::KeyboardFocusChanged => "keyboard_focus_changed",
         Error::DesktopLocked { .. } => "desktop_locked",
         Error::DesktopBusy => "desktop_busy",
         Error::ElementNotObserved { .. } => "element_not_observed",

@@ -185,7 +185,22 @@ fn ensure_point_belongs(target: &Target, screen_x: i32, screen_y: i32) -> Result
     })
 }
 
+// The reader invalidates earlier frames even while the dispatcher is inside a drag or UIA call.
+static INPUT_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+thread_local! { static FRAME_EPOCH: std::cell::Cell<u64> = const { std::cell::Cell::new(0) }; }
+
+pub fn stop_observed_input() -> u64 {
+    INPUT_EPOCH.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1
+}
+
+pub fn begin_input_frame(epoch: u64) {
+    FRAME_EPOCH.set(epoch);
+}
+
 pub fn ensure_foreground(hwnd: HWND) -> Result<()> {
+    if FRAME_EPOCH.get() != INPUT_EPOCH.load(std::sync::atomic::Ordering::Acquire) {
+        return Err(Error::ObservationInvalidated { reason: "desktop session is closing" });
+    }
     let foreground = input::foreground_window();
     if foreground.is_invalid() || root_of(foreground) != root_of(hwnd) {
         return Err(Error::ForegroundChanged);
@@ -245,15 +260,7 @@ pub fn click_point(
     }
     let started = Instant::now();
     let (x, y) = point;
-    window::input_desktop_state()?;
-    input::ensure_input_allowed(target.window.pid)?;
-    let current = window::resolve(target.window)?;
-    if current.bounds != target.bounds { return Err(Error::WindowBoundsChanged); }
-    if !current.bounds.contains(x, y) {
-        return Err(Error::PointOutsideTarget { x, y, actual: "outside target window".into() });
-    }
-    ensure_foreground(target.hwnd)?;
-    ensure_point_belongs(target, x, y)?;
+    guard_pointer(target, point)?;
     observer.dispatch(DispatchInfo {
         kind: "click",
         route: Route::SendInput,
@@ -262,7 +269,201 @@ pub fn click_point(
     finish(started, Route::SendInput, input::click_at(x, y, button, count), None)
 }
 
+fn guard_pointer(target: &Target, (x, y): (i32, i32)) -> Result<()> {
+    window::input_desktop_state()?;
+    input::ensure_input_allowed(target.window.pid)?;
+    let current = window::resolve(target.window)?;
+    if current.bounds != target.bounds { return Err(Error::WindowBoundsChanged); }
+    if !current.bounds.contains(x, y) {
+        return Err(Error::PointOutsideTarget { x, y, actual: "outside target window".into() });
+    }
+    ensure_foreground(target.hwnd)?;
+    ensure_point_belongs(target, x, y)
+}
+
+/// Scroll at the observed image point. Both wheel axes and the move form one SendInput batch.
+pub fn scroll_point(target: &Target, point: (i32, i32), wheel: (i32, i32), observer: &mut dyn Observer) -> Result<Receipt> {
+    let started = Instant::now();
+    guard_pointer(target, point)?;
+    observer.dispatch(DispatchInfo { kind: "scroll", route: Route::SendInput, point: Some(point) });
+    finish(started, Route::SendInput, input::scroll_at(point.0, point.1, wheel.1, wheel.0), None)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DragStep { Down, Move, Up }
+
+/// 起点与整条路径预检通过后才按下；中途终止只松开本执行器持有的按键。
+pub fn drag_path(target: &Target, path: &[(i32, i32)], observer: &mut dyn Observer) -> Result<(Receipt, bool)> {
+    guarded_drag(path, |(x, y)| ensure_point_belongs(target, x, y), |p| guard_pointer(target, p), |step, (x, y)| match step {
+        DragStep::Down => {
+            observer.dispatch(DispatchInfo { kind: "drag", route: Route::SendInput, point: Some((x, y)) });
+            input::mouse_down(x, y, MouseButton::Left)
+        }
+        DragStep::Move => input::move_pointer(x, y),
+        DragStep::Up => input::mouse_up_at(x, y, MouseButton::Left),
+    }, input::release_buttons)
+}
+
+fn guarded_drag(
+    path: &[(i32, i32)],
+    hit_test: impl Fn((i32, i32)) -> Result<()>,
+    mut check: impl FnMut((i32, i32)) -> Result<()>,
+    mut send: impl FnMut(DragStep, (i32, i32)) -> Result<()>,
+    release: impl FnOnce() -> Result<()>,
+) -> Result<(Receipt, bool)> {
+    let started = Instant::now();
+    let [start, middle @ .., end] = path else {
+        return Err(Error::InvalidParams { detail: "drag requires at least two points".into() });
+    };
+    for point in &path[1..] { hit_test(*point)?; }
+    check(*start)?;
+    let result = (|| {
+        send(DragStep::Down, *start)?;
+        for point in middle {
+            check(*point)?;
+            send(DragStep::Move, *point)?;
+        }
+        check(*end)?;
+        send(DragStep::Up, *end)
+    })();
+    let (dispatched, warning, focus_changed) = match result {
+        Ok(()) => (Dispatched::Sent, None, false),
+        Err(err) => {
+            let mut warning = err.message();
+            if let Err(cleanup) = release() {
+                warning.push_str(&format!("; button cleanup failed: {cleanup}"));
+            }
+            (Dispatched::PossiblySent, Some(warning), matches!(err, Error::ForegroundChanged))
+        }
+    };
+    Ok((Receipt { dispatched, route: Route::SendInput, elapsed_ms: started.elapsed().as_millis() as u64, warning }, focus_changed))
+}
+
 // ------------------------------------------------------------------ keyboard
+
+pub enum ViewKeyboard<'a> { Text(&'a str), Press(&'a str) }
+
+fn window_key(spec: &str) -> Result<keys::Keystroke> {
+    use windows::Win32::UI::Input::KeyboardAndMouse::*;
+    let stroke = keys::parse_chord(spec)?;
+    // Only editing/navigation gestures. System shortcuts and application launch keys cannot be window-bound.
+    let nav = [VK_LEFT, VK_RIGHT, VK_UP, VK_DOWN, VK_HOME, VK_END, VK_PRIOR, VK_NEXT];
+    let allowed = match stroke.modifiers.as_slice() {
+        [] => nav.contains(&stroke.key) || [VK_RETURN, VK_ESCAPE, VK_TAB, VK_SPACE, VK_BACK, VK_DELETE].contains(&stroke.key),
+        [m] if [VK_SHIFT, VK_LSHIFT, VK_RSHIFT].contains(m) => nav.contains(&stroke.key) || stroke.key == VK_TAB,
+        [m] if [VK_CONTROL, VK_LCONTROL, VK_RCONTROL].contains(m) =>
+            nav.contains(&stroke.key) || [VK_BACK, VK_DELETE, VIRTUAL_KEY(b'A' as u16)].contains(&stroke.key),
+        _ => false,
+    };
+    if allowed { Ok(stroke) } else { Err(Error::Unsupported { feature: "key is not a window-local navigation or editing key" }) }
+}
+
+fn check_keyboard(target: &Target, uia: &mut Uia, expected: &crate::win::tree::KeyboardFocus,
+    key: Option<windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY>) -> Result<()> {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL, VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN};
+    use windows::Win32::UI::WindowsAndMessaging::{GetGUIThreadInfo, GUITHREADINFO};
+    window::input_desktop_state()?;
+    input::ensure_input_allowed(target.window.pid)?;
+    ensure_foreground(target.hwnd)?;
+    if uia.keyboard_focus(target.hwnd)?.as_ref() != Some(expected) { return Err(Error::KeyboardFocusChanged); }
+    // UIA runs out of process. Recheck native focus/modifiers immediately before SendInput.
+    let mut gui = GUITHREADINFO { cbSize: std::mem::size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+    if unsafe { GetGUIThreadInfo(0, &mut gui) }.is_err() || gui.hwndFocus.is_invalid() || root_of(gui.hwndFocus) != target.hwnd
+        || gui.flags.0 & 0x1e != 0  // menu, popup, system-menu, or move/size loop
+        || [VK_CONTROL, VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN].into_iter().chain(key)
+            .any(|vk| unsafe { GetAsyncKeyState(i32::from(vk.0)) } < 0) { return Err(Error::KeyboardFocusChanged); }
+    ensure_foreground(target.hwnd)
+}
+
+pub fn view_keyboard(target: &Target, uia: &mut Uia, expected: crate::win::tree::KeyboardFocus,
+    action: ViewKeyboard<'_>, observer: &mut dyn Observer) -> Result<Receipt> {
+    let started = Instant::now();
+    let kind = match action { ViewKeyboard::Text(_) => "type", ViewKeyboard::Press(_) => "key" };
+    let mut notify = || observer.dispatch(DispatchInfo { kind, route: Route::SendInput, point: None });
+    let result = match action {
+        ViewKeyboard::Press(spec) => {
+            let stroke = window_key(spec)?;
+            check_keyboard(target, uia, &expected, Some(stroke.key))?;
+            notify();
+            stroke.press()
+        }
+        ViewKeyboard::Text(text) => {
+            if text.is_empty() || text.chars().any(char::is_control) || text.chars().count() > 256 {
+                return Err(Error::InvalidParams { detail: "type accepts 1 to 256 printable characters; use press for control keys".into() });
+            }
+            if !expected.edit.as_ref().is_some_and(|edit| edit.writable) {
+                return Err(Error::Unsupported { feature: "focused element does not expose a writable text selection" });
+            }
+            type_characters(expected, text, |expected, ch, first| {
+                if !first { std::thread::sleep(std::time::Duration::from_millis(input::TYPE_CHAR_GAP_MS)); }
+                check_keyboard(target, uia, expected, None)?;
+                if started.elapsed() >= std::time::Duration::from_secs(10) {
+                    return Err(Error::Timeout { op: "view.type", ms: 10_000 });
+                }
+                if first { notify(); }
+                input::send_character(ch)
+            })
+        }
+    };
+    result?;
+    finish(started, Route::SendInput, Ok(()), None)
+}
+
+/// Advance only the expected caret after each accepted character. Before the next send
+/// the live provider must expose the resulting text and caret, including replacement of a selection.
+fn type_characters(mut expected: crate::win::tree::KeyboardFocus, text: &str,
+    mut send: impl FnMut(&crate::win::tree::KeyboardFocus, char, bool) -> Result<()>) -> Result<()> {
+    for (i, ch) in text.chars().enumerate() {
+        if let Err(error) = send(&expected, ch, i == 0) {
+            if i == 0 { return Err(error); }
+            return Err(Error::InputOutcomeUnknown { detail: format!("{i} characters dispatched before {error}; stop and read back") });
+        }
+        let edit = expected.edit.as_mut().unwrap();
+        edit.before.extend_from_slice(ch.encode_utf16(&mut [0; 2]));
+        edit.selected.clear();
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod keyboard_tests {
+    use super::*;
+    use crate::win::tree::{EditSelection, KeyboardFocus};
+
+    fn edit() -> KeyboardFocus {
+        KeyboardFocus { runtime_id: vec![2, 42], edit: Some(EditSelection {
+            before: vec![65], selected: vec![66], after: vec![67], writable: true,
+        }) }
+    }
+
+    #[test]
+    fn stops_before_input_or_after_an_identifiable_prefix() {
+        let error = type_characters(edit(), "x", |_, _, _| Err(Error::KeyboardFocusChanged));
+        assert!(matches!(error, Err(Error::KeyboardFocusChanged)));
+        let mut sent = Vec::new();
+        let error = type_characters(edit(), "😀xy", |expected, ch, first| {
+            if !first {
+                let selection = expected.edit.as_ref().unwrap();
+                assert_eq!(selection.before, "A😀".encode_utf16().collect::<Vec<_>>());
+                assert!(selection.selected.is_empty());
+                assert_eq!(selection.after, [67]);
+                return Err(Error::KeyboardFocusChanged);
+            }
+            sent.push(ch);
+            Ok(())
+        });
+        assert_eq!(sent, ['😀']);
+        assert!(matches!(error, Err(Error::InputOutcomeUnknown { detail }) if detail.contains("1 characters dispatched")));
+    }
+
+    #[test]
+    fn admits_window_editing_but_not_system_shortcuts() {
+        for key in ["Tab", "Ctrl+A", "Shift+Left", "Return"] { assert!(window_key(key).is_ok(), "{key}"); }
+        for key in ["Alt+Tab", "Super+R", "Ctrl+Escape", "Ctrl+V", "F4"] {
+            assert!(window_key(key).is_err(), "{key}");
+        }
+    }
+}
 
 /// 物理逐字输入的上限（UTF-16 码元）。
 const PHYSICAL_TYPING_LIMIT: usize = 3;
@@ -549,5 +750,37 @@ fn finish(
 
 /// 释放本执行器已按下但尚未抬起的鼠标键。
 pub fn release_all() {
-    let _ = input::release_buttons();
+    if let Err(e) = input::release_buttons() { eprintln!("lunacua-helper: input cleanup failed: {e}"); }
+}
+
+#[cfg(test)]
+mod pointer_tests {
+    use super::*;
+
+    #[test]
+    fn obstruction_rejects_the_whole_drag_before_input() {
+        let result = guarded_drag(&[(0, 0), (1, 1), (2, 2)], |(x, _)| {
+            if x == 1 { Err(Error::ForegroundChanged) } else { Ok(()) }
+        }, |_| panic!("path rejected before dispatch"), |_, _| panic!("unexpected input"), || panic!("nothing to release"));
+        assert!(matches!(result, Err(Error::ForegroundChanged)));
+    }
+
+    #[test]
+    fn takeover_during_drag_releases_owned_button_without_visiting_endpoint() {
+        use std::cell::Cell;
+        let down = Cell::new(false);
+        let (receipt, focus_changed) = guarded_drag(&[(0, 0), (1, 1), (2, 2)], |_| Ok(()), |_| {
+            if down.get() { Err(Error::ForegroundChanged) } else { Ok(()) }
+        }, |step, _| {
+            assert_eq!(step, DragStep::Down);
+            down.set(true);
+            Ok(())
+        }, || {
+            assert!(down.replace(false));
+            Ok(())
+        }).unwrap();
+        assert_eq!(receipt.dispatched, Dispatched::PossiblySent);
+        assert!(focus_changed);
+        assert!(!down.get());
+    }
 }

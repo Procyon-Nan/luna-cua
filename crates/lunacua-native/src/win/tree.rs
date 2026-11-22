@@ -55,6 +55,21 @@ const DOCUMENT_TEXT_LIMIT: i32 = 64 * 1024;
 /// 选中文本的字符上限。选区通常远小于此，上限只用于防御超大选区。
 const SELECTED_TEXT_LIMIT: i32 = 16 * 1024;
 
+/// Host-only evidence: the strings establish both caret position and the text it would replace.
+#[derive(Clone, PartialEq, Eq)]
+pub struct KeyboardFocus {
+    pub runtime_id: Vec<i32>,
+    pub edit: Option<EditSelection>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct EditSelection {
+    pub before: Vec<u16>,
+    pub selected: Vec<u16>,
+    pub after: Vec<u16>,
+    pub writable: bool,
+}
+
 /// 带文本信息的快照。
 pub struct TextSnapshot {
     pub root: Node,
@@ -351,6 +366,57 @@ impl Session {
                 .map(|b| b.to_string())
                 .unwrap_or_default();
             Some((role.to_string(), name))
+        }
+    }
+
+    pub fn keyboard_focus(&self, hwnd: HWND) -> Option<KeyboardFocus> {
+        use windows::Win32::UI::Accessibility::{
+            IUIAutomationTextRange, TextPatternRangeEndpoint_End as End, TextPatternRangeEndpoint_Start as Start,
+            UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId, UIA_HyperlinkControlTypeId,
+            UIA_IsReadOnlyAttributeId, UIA_RadioButtonControlTypeId,
+        };
+        unsafe {
+            let root = self.window_root(hwnd).ok()?;
+            let element = self.automation.GetFocusedElement().ok()?;
+            let walker = self.automation.RawViewWalker().ok()?;
+            let mut node = element.clone();
+            let mut depth = 0;
+            while !self.automation.CompareElements(&node, &root).ok()?.as_bool() {
+                if depth >= DEFAULT_MAX_DEPTH { return None; }
+                node = walker.GetParentElement(&node).ok()?;
+                depth += 1;
+            }
+            if !element.CurrentIsEnabled().ok()?.as_bool() || element.CurrentIsPassword().ok()?.as_bool() {
+                return None;
+            }
+            let runtime_id = element_runtime_id(&element);
+            if runtime_id.is_empty() { return None; }
+            let edit = if let Ok(pattern) = element.GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId) {
+                let ranges = pattern.GetSelection().ok()?;
+                if ranges.Length().ok()? != 1 { return None; }
+                let range = ranges.GetElement(0).ok()?;
+                let before = pattern.DocumentRange().ok()?;
+                before.MoveEndpointByRange(End, &range, Start).ok()?;
+                let after = pattern.DocumentRange().ok()?;
+                after.MoveEndpointByRange(Start, &range, End).ok()?;
+                // Reject truncation: two different carets beyond the limit must never compare equal.
+                let read = |r: IUIAutomationTextRange| {
+                    let text = r.GetText(DOCUMENT_TEXT_LIMIT + 1).ok()?;
+                    (text.len() <= DOCUMENT_TEXT_LIMIT as usize).then(|| text.to_vec())
+                };
+                let writable = range.GetAttributeValue(UIA_IsReadOnlyAttributeId).ok().and_then(|mut value| {
+                    let readonly = variant_bool(&value);
+                    let _ = VariantClear(&mut value);
+                    readonly
+                }) == Some(false);
+                Some(EditSelection { before: read(before)?, after: read(after)?, selected: read(range)?, writable })
+            } else {
+                // These single controls have no editable caret or independent list selection.
+                if ![UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId, UIA_RadioButtonControlTypeId, UIA_HyperlinkControlTypeId]
+                    .contains(&element.CurrentControlType().ok()?) { return None; }
+                None
+            };
+            Some(KeyboardFocus { runtime_id, edit })
         }
     }
 

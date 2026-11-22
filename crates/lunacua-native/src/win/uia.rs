@@ -24,6 +24,7 @@ pub const DEFAULT_OBSERVE_TIMEOUT_MS: u64 = 10_000;
 pub const DEFAULT_ELEMENT_TIMEOUT_MS: u64 = 3_000;
 
 enum Command {
+    KeyboardFocus { hwnd: isize, reply: Sender<Result<Option<tree::KeyboardFocus>>> },
     Observe {
         hwnd: isize,
         max_depth: usize,
@@ -124,6 +125,10 @@ impl Uia {
 
     pub fn epoch(&self) -> u64 {
         self.epoch
+    }
+
+    pub fn keyboard_focus(&mut self, hwnd: HWND) -> Result<Option<tree::KeyboardFocus>> {
+        self.call(DEFAULT_ELEMENT_TIMEOUT_MS, |reply| Command::KeyboardFocus { hwnd: hwnd.0 as isize, reply })
     }
 
     /// 在 worker 线程上遍历窗口树。
@@ -345,6 +350,7 @@ fn spawn_worker(rx: Receiver<Command>) -> Result<()> {
 
 fn run(session: &tree::Session, command: Command) {
     match command {
+        Command::KeyboardFocus { hwnd, reply } => { let _ = reply.send(Ok(session.keyboard_focus(HWND(hwnd as *mut _)))); }
         Command::Observe {
             hwnd,
             max_depth,

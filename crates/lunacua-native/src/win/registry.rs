@@ -38,7 +38,7 @@ pub struct ElementEntry {
 }
 
 /// 一次观察的完整记录。
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Observation {
     pub id: ObservationId,
     pub window: WindowId,
@@ -50,6 +50,7 @@ pub struct Observation {
     pub screenshot: Option<RecordedScreenshot>,
     /// 浏览器窗口在这次观察时的当前 URL。非浏览器窗口为 `None`。
     pub url: Option<String>,
+    pub keyboard: Option<crate::win::tree::KeyboardFocus>,
     invalidated: Option<&'static str>,
 }
 
@@ -111,6 +112,10 @@ impl Registry {
         }
     }
 
+    pub fn record_keyboard(&mut self, observation: ObservationId, focus: crate::win::tree::KeyboardFocus) {
+        if let Some(record) = self.observations.get_mut(&observation) { record.keyboard = Some(focus); }
+    }
+
     /// 记录一次观察产出的截图 id。
     pub fn record_screenshot(&mut self, observation: ObservationId, shot: RecordedScreenshot) {
         if let Some(record) = self.observations.get_mut(&observation) {
@@ -167,6 +172,7 @@ impl Registry {
             invalidated: None,
             screenshot: None,
             url: None,
+            keyboard: None,
         };
         self.observations.insert(id, observation);
         if let Some(previous) = self.latest.insert(window, id) {

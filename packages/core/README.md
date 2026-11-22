@@ -10,6 +10,15 @@ luna-cua 的 TypeScript 侧：协议、会话、服务与 ChatLuna 工具。
 
 在仓库根运行 `node scripts/probe-window-click.mjs --check` 可离线检查测试夹具。专用 Windows 测试桌面上的交互步骤见该脚本的 `--help`。
 
+| 窗口动作 | 参数与目标 |
+|---|---|
+| `view.type('LF-204')` | 用 `tree:true` 观察，核对 `observation.keyboard.element` 和 `canType` 后写入 1–256 个非控制字符。每个字符投递前检查原文和选区。 |
+| `view.press('End')` | 向本次树观察确认的键盘目标发送导航或编辑键，例如 `Tab`、`End`、`Ctrl+A`；系统快捷键在投递前拒绝。 |
+| `view.scroll({x, y, deltaX:0, deltaY:1})` | 在截图落点滚动一格；正 X 向右，正 Y 向下，两个轴均为整数。 |
+| `view.drag([{x:10,y:10}, {x:22,y:12}])` | 用左键沿本次截图中的路径拖动；路径包含 2 到 256 个点。 |
+
+在专用 Windows 测试桌面运行 `node scripts/probe-window-click.mjs --actions`，可用夹具的文本值、按键、滚轮和拖动事件独立核对写入结果。
+
 ## 作为 ChatLuna 插件
 
 ```ts
@@ -32,8 +41,8 @@ await view.click({element:"obs-3-12"}); show(await target.observe({tree:true}))
 
 | 配置 | 默认 | 含义 |
 |---|---|---|
-| `binaryPath` | 自动查找 | 支持 `desktopLease` 的 helper。开发时可指定当前构建的 `target/debug/lunacua-helper.exe` 的绝对路径。 |
-| `enableWrites` | `true` | 关闭时保留枚举和观察，拒绝激活与点击。 |
+| `binaryPath` | 自动查找 | 同时支持 `desktopLease` 与 `observedActions` 的 helper。开发时可指定当前构建的 `target/debug/lunacua-helper.exe` 的绝对路径。 |
+| `enableWrites` | `true` | 关闭时保留枚举和观察，拒绝切窗及所有键盘、指针输入。 |
 | `requestTimeoutMs` | 60000 | 单个 helper RPC 的超时，单位毫秒。 |
 
 Windows helper 在启动时读取 `%LOCALAPPDATA%/luna-cua/policy.json`。例如，测试桌面可使用 `{"defaultAppAccess":"deny","aumids":{"allow":["notepad.exe"]}}` 限定写入目标。默认未列出的应用需要审批；JS 无权修改策略或自行批准。派发事件经 Cordis 的 `lunacua/dispatch` 发出。

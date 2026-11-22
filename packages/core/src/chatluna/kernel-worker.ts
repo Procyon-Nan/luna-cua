@@ -43,7 +43,9 @@ const setup = `
     throw error
   }
   function view({ ref, ...info }) {
-    const result = freeze({ ...info, click: target => call('click', ref, [target]) })
+    const action = name => arg => call(name, ref, [arg])
+    const result = freeze({ ...info, click: action('click'), type: action('type'),
+      press: action('press'), scroll: action('scroll'), drag: action('drag') })
     setView(result, ref)
     return result
   }

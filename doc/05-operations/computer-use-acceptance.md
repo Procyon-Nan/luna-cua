@@ -23,6 +23,8 @@
 
 **平台验证入口**：
 
+单窗口前置验收：在专用 Windows 交互桌面将 `LUNA_HELPER_BIN` 指向本次构建，运行 `node scripts/probe-window-click.mjs --actions`。夹具从真实控件读回文本，并分别核对登记次数、End 键、滚轮与拖动事件；仅运行 `--check` 只验证选窗与截图坐标。双窗口业务结果仍按场景 02 单独验收。
+
 - Windows：核查 [SendInput](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-sendinput) 的输入投递数量及完整性级别限制、[SetForegroundWindow](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setforegroundwindow) 的前台约束。测试真实 Windows 应用、UAC/锁屏和不同 DPI；拒绝输入或捕获不可用是有效的阻塞结果。
 - macOS：分别核查 [ScreenCaptureKit](https://developer.apple.com/documentation/screencapturekit) 的捕获权限和图像尺寸、[AXUIElement](https://developer.apple.com/documentation/applicationservices/axuielement) 的窗口和焦点、[CGEvent](https://developer.apple.com/documentation/coregraphics/cgevent) 的输入投递。用实际签名和分发身份验证拒绝、授予及撤销权限，覆盖 Retina 与外接屏。API 存在并不能证明窗口关联正确或输入与前台校验是原子的。
 

@@ -176,6 +176,10 @@ impl Server {
             "observe" => Self::observe,
             "wait_for_stable" => Self::wait_for_stable,
             "click" => Self::click,
+            "view_type" => Self::view_type,
+            "view_press" => Self::view_press,
+            "view_scroll" => Self::view_scroll,
+            "view_drag" => Self::view_drag,
             "type_text" => Self::type_text,
             "press_key" => Self::press_key,
             "scroll" => Self::scroll,
@@ -222,6 +226,7 @@ impl Server {
         json!({
             "protocolVersion": VERSION,
             "desktopLease": true,
+            "observedActions": true,
             "epoch": self.epoch(),
             "platform": "windows",
             "screenshot": lunacua_native::win::capture::capture_supported(),
@@ -616,6 +621,17 @@ impl Server {
         }
 
         let nodes = root.map(lunacua_native::win::tree::flatten).unwrap_or_default();
+        // Keyboard input is granted only for a focused element present in this window's requested tree.
+        let mut keyboard = Value::Null;
+        if include_text && input::foreground_window() == hwnd {
+            if let Some(focus) = self.uia.keyboard_focus(hwnd)? {
+                if let Some(node) = nodes.iter().find(|n| !n.role.is_empty() && n.runtime_id == focus.runtime_id) {
+                    keyboard = json!({ "element": encode_element_id(observation, node.id),
+                        "canType": focus.edit.as_ref().is_some_and(|s| s.writable) });
+                    self.registry.record_keyboard(observation, focus);
+                }
+            }
+        }
         let elements: serde_json::Map<String, Value> = nodes.into_iter()
             .filter(|n| !n.role.is_empty())
             .map(|n| {
@@ -648,6 +664,7 @@ impl Server {
             },
             "tree": tree_text,
             "elements": elements,
+            "keyboard": keyboard,
             "truncated": truncated,
             "focusedElement": observed.and_then(|o| o.focused.as_ref()).map(|(role, name)| json!({ "role": role, "name": name })),
             "selectedText": observed.and_then(|o| o.selected_text.as_ref()),
@@ -765,6 +782,31 @@ impl Server {
         Ok(receipt_json(&receipt))
     }
 
+    fn view_type(&mut self, params: &Value) -> Result<Value> {
+        let text = params.get("text").and_then(Value::as_str)
+            .ok_or_else(|| Error::InvalidParams { detail: "text is required".into() })?;
+        self.view_keyboard(params, action::ViewKeyboard::Text(text))
+    }
+
+    fn view_press(&mut self, params: &Value) -> Result<Value> {
+        let key = params.get("key").and_then(Value::as_str)
+            .ok_or_else(|| Error::InvalidParams { detail: "key is required".into() })?;
+        self.view_keyboard(params, action::ViewKeyboard::Press(key))
+    }
+
+    fn view_keyboard(&mut self, params: &Value, op: action::ViewKeyboard<'_>) -> Result<Value> {
+        let target = self.prepare_target(params)?;
+        let focus = self.registry.validate(target.window, target.observation)?.keyboard.clone()
+            .ok_or(Error::Unsupported { feature: "observe the focused keyboard target with tree:true" })?;
+        let mut observer = DispatchCollector::new(target.observation, target.window);
+        let result = action::view_keyboard(&target, &mut self.uia, focus, op, &mut observer);
+        if !observer.frames.is_empty() {
+            self.registry.invalidate(target.observation, "keyboard input consumed this observation");
+            self.absorb(observer);
+        }
+        result.map(|receipt| receipt_json(&receipt))
+    }
+
     fn type_text(&mut self, params: &Value) -> Result<Value> {
         let target = self.prepare_target(params)?;
         let text = params
@@ -807,6 +849,36 @@ impl Server {
         let receipt = action::press_key(&target, key, &mut observer)?;
         self.absorb(observer);
         Ok(receipt_json(&receipt))
+    }
+
+    fn view_scroll(&mut self, params: &Value) -> Result<Value> {
+        let wheel = wheel_units(params)?;
+        let pixel = parse_point(params)?;
+        let target = self.prepare_target(params)?;
+        let point = self.view_screenshot(&target, params)?.screen_point(pixel.0, pixel.1)?;
+        let mut observer = DispatchCollector::new(target.observation, target.window);
+        let receipt = action::scroll_point(&target, point, wheel, &mut observer)?;
+        self.registry.invalidate(target.observation, "input consumed this observation; observe again");
+        self.absorb(observer);
+        Ok(receipt_json(&receipt))
+    }
+
+    fn view_drag(&mut self, params: &Value) -> Result<Value> {
+        let target = self.prepare_target(params)?;
+        let path = drag_pixels(self.view_screenshot(&target, params)?, params)?;
+        let mut observer = DispatchCollector::new(target.observation, target.window);
+        let (receipt, focus_changed) = action::drag_path(&target, &path, &mut observer)?;
+        self.registry.invalidate(target.observation, "input consumed this observation; observe again");
+        self.absorb(observer);
+        let mut value = receipt_json(&receipt);
+        if focus_changed { value["foregroundChanged"] = json!(true); }
+        Ok(value)
+    }
+
+    fn view_screenshot(&self, target: &action::Target, params: &Value) -> Result<&RecordedScreenshot> {
+        let id = params.get("screenshotId").and_then(Value::as_str)
+            .ok_or_else(|| Error::InvalidParams { detail: "screenshotId is required".into() })?;
+        self.registry.screenshot(target.observation, id)
     }
 
     fn scroll(&mut self, params: &Value) -> Result<Value> {
@@ -1488,6 +1560,27 @@ fn parse_xy(value: &Value) -> Option<(i32, i32)> {
     ))
 }
 
+fn wheel_units(params: &Value) -> Result<(i32, i32)> {
+    let axis = |key, factor| match params.get(key) {
+        None => Ok(0),
+        Some(v) => v.as_i64().and_then(|n| i32::try_from(n).ok()).and_then(|n| n.checked_mul(factor))
+            .ok_or_else(|| Error::InvalidParams { detail: format!("{key} must be an integer wheel notch count in range") }),
+    };
+    let wheel = (axis("deltaX", 120)?, axis("deltaY", -120)?);
+    if wheel == (0, 0) { return Err(Error::InvalidParams { detail: "at least one wheel delta must be nonzero".into() }); }
+    Ok(wheel)
+}
+
+fn drag_pixels(shot: &RecordedScreenshot, params: &Value) -> Result<Vec<(i32, i32)>> {
+    let path = params.get("path").and_then(Value::as_array)
+        .filter(|path| (2..=256).contains(&path.len()))
+        .ok_or_else(|| Error::InvalidParams { detail: "drag path requires 2 to 256 screenshot points".into() })?;
+    path.iter().map(|p| {
+        let (x, y) = parse_xy(p).ok_or_else(|| Error::InvalidParams { detail: "expected integer image point {x, y}".into() })?;
+        shot.screen_point(x, y)
+    }).collect()
+}
+
 fn parse_point(params: &Value) -> Result<(i32, i32)> {
     params
         .get("point")
@@ -1578,4 +1671,27 @@ pub fn base64(bytes: &[u8]) -> String {
     out
 }
 
+#[cfg(test)]
+mod view_pointer_tests {
+    use super::*;
+    #[test]
+    fn rejects_bad_wheel_units_and_maps_positive_values_down_and_right() {
+        assert_eq!(wheel_units(&json!({"deltaX":-2,"deltaY":3})).unwrap(), (-240, -360));
+        for bad in [json!({}), json!({"deltaX": 0.5}), json!({"deltaY": -2147483648i64})] {
+            assert!(wheel_units(&bad).is_err());
+        }
+    }
 
+    #[test]
+    fn maps_every_path_point_with_the_same_frame_and_rejects_a_bad_interior_point() {
+        let shot = RecordedScreenshot { id: "frame".into(), width: 10, height: 5,
+            source: Rect { x:-20, y:10, width:20, height:10 } };
+        let path = json!({"path":[{"x":0,"y":0},{"x":4,"y":2},{"x":9,"y":4}]});
+        assert_eq!(drag_pixels(&shot, &path).unwrap(), [(-19,11),(-11,15),(-1,19)]);
+        for pixel in [json!(-1), json!(10), json!(0.5), json!(4294967296u64)] {
+            let mut bad = path.clone();
+            bad["path"][1]["x"] = pixel;
+            assert!(drag_pixels(&shot, &bad).is_err());
+        }
+    }
+}

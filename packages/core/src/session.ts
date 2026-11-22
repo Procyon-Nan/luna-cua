@@ -10,9 +10,9 @@
  */
 
 import { RequestNotWritten, Transport, type TransportOptions } from './transport.js'
-import { ClickFailure } from './click-failure.js'
-export { ClickFailure } from './click-failure.js'
-import { bindWindow, type DesktopWindow } from './window.js'
+import { ActionFailure, ClickFailure } from './click-failure.js'
+export { ActionFailure, ClickFailure } from './click-failure.js'
+import { bindWindow, type DesktopWindow, type ObservedInput } from './window.js'
 import type {
   AppSummary,
   Audio,
@@ -53,7 +53,7 @@ export type SessionOptions = TransportOptions
 export class Session {
   private readonly transport: Transport
   private handshake?: Promise<Capabilities>
-  private helperEpoch: number | null = null
+  private helper?: Capabilities
   private generation = 0
   private activeGeneration?: number
   private inputRevision = 0
@@ -66,7 +66,7 @@ export class Session {
 
   /** helper 的进程世代。每次重启都变。 */
   get epoch(): number | null {
-    return this.helperEpoch
+    return this.helper?.epoch ?? null
   }
 
   get alive(): boolean {
@@ -119,14 +119,14 @@ export class Session {
       if (caps?.protocolVersion !== 2) {
         throw new Error(`incompatible luna-cua helper: expected protocol 2, received ${caps?.protocolVersion ?? 'unversioned'}`)
       }
-      this.helperEpoch = caps.epoch
+      this.helper = { ...caps }
       return caps
     })
   }
 
   private async request<T>(method: string, params?: unknown): Promise<T> {
     if (this.closing) throw new RequestNotWritten('session is closing')
-    if (this.helperEpoch === null) {
+    if (!this.helper) {
       const generation = this.generation
       try {
         await this.capabilities()
@@ -185,7 +185,8 @@ export class Session {
     assertCurrent()
     const summaries = await this.listWindows()
     assertCurrent()
-    return summaries.map(summary => bindWindow(summary, this, assertCurrent, () => this.inputRevision))
+    return summaries.map(summary => bindWindow(summary, this, assertCurrent, () => this.inputRevision,
+      input => this.observedInput(input)))
   }
 
   async listApps(): Promise<AppSummary[]> {
@@ -265,16 +266,23 @@ export class Session {
 
   // ---------------------------------------------------------------- actions
 
-  async click(params: ClickParams): Promise<Receipt> {
+  private async observedInput({ method, ...params }: ObservedInput): Promise<Receipt> {
+    if (method !== 'click' && this.helper?.observedActions !== true) {
+      throw new ActionFailure('helper does not support observed window actions', true)
+    }
     try {
-      const receipt = await this.input<Receipt>('click', params)
+      const receipt = await this.input<Receipt>(method, params)
       if (!receipt || !['sent', 'not_sent', 'possibly_sent'].includes(receipt.dispatched)) {
-        throw new Error('helper returned an invalid click receipt')
+        throw new Error(`helper returned an invalid ${method} receipt`)
       }
       return receipt
     } catch (error) {
-      throw new ClickFailure(error)
+      throw method === 'click' ? new ClickFailure(error) : new ActionFailure(error)
     }
+  }
+
+  click(params: ClickParams): Promise<Receipt> {
+    return this.observedInput({ ...params, method: 'click' })
   }
 
   async typeText(params: TypeParams): Promise<Receipt> {

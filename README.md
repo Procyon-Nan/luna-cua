@@ -57,7 +57,7 @@ ctx.plugin(computerUse, { binaryPath: '/path/to/lunacua-helper.exe' })
 
 ChatLuna 注册一个 `computer_run({code})`。同一回合内可在多次调用之间复用窗口、观察和普通 JS 变量。用 `computer.windows()` 枚举，选择窗口后显式 `activate()`；`show(view)` 把这次观察的树和截图发给模型。点击绑定当前观察，随后应重新观察、核对业务结果。其他回合争用桌面立即收到 `desktop_busy`。
 
-当前模型入口支持枚举、切窗、观察、点击；输入文字、按键、滚动、拖动和整桌面操作仍在底层 SDK。管理员在 Windows 的 `%LOCALAPPDATA%/luna-cua/policy.json` 配置允许操作的应用。旧 helper 缺少 `desktopLease` 时，新入口会拒绝启动。见 [SDK 使用说明](packages/core/README.md)。
+Windows 模型入口支持枚举、切窗、观察、点击、文字输入、按键、滚动和拖动。键盘操作绑定观察时的焦点，滚动和拖动使用当前截图上的像素。整桌面操作仍在底层 SDK。管理员在 `%LOCALAPPDATA%/luna-cua/policy.json` 配置允许操作的应用。helper 需要同时支持 `desktopLease` 与 `observedActions`。见 [SDK 使用说明](packages/core/README.md)。
 
 ## 文档
 

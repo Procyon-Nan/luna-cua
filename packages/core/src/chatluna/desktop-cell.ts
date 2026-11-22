@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto'
 import { resolveHelperPath } from '../locate.js'
-import { ClickFailure, Session } from '../session.js'
-import type { DispatchEvent, Observation } from '../types.js'
-import type { DesktopWindow, ViewClick, ViewOptions, WindowView } from '../window.js'
+import { ActionFailure, Session } from '../session.js'
+import type { DispatchEvent, Observation, Receipt } from '../types.js'
+import type { DesktopWindow, ViewOptions, WindowView } from '../window.js'
 import { ComputerKernel } from './kernel.js'
 
 type Block = { type: 'text'; text: string } |
@@ -39,11 +39,13 @@ function options(value: unknown): ViewOptions {
   return o
 }
 
-function clickTarget(value: unknown): ViewClick {
-  const o = record(value)
-  if (Object.keys(o).length === 1 && typeof o.element === 'string') return { element: o.element }
-  if (Object.keys(o).length === 2 && typeof o.x === 'number' && typeof o.y === 'number') return { x: o.x, y: o.y }
-  throw new Error('click expects {element} or {x,y}')
+// QuickJS supplies JSON. The bound SDK method validates its argument and classifies preflight errors.
+function applyViewAction(view: WindowView, method: string, arg: unknown): Promise<Receipt> {
+  switch (method) {
+    case 'click': case 'type': case 'press': case 'scroll': case 'drag':
+      return Reflect.apply(view[method], view, [arg])
+    default: throw new Error('unknown view action')
+  }
 }
 
 export class DesktopCell {
@@ -68,7 +70,8 @@ export class DesktopCell {
       signal.throwIfAborted()
       if (config.onDispatch) session.onDispatch(config.onDispatch)
       session.onState(phase => { if (phase === 'expired') config.onExpired?.() })
-      if ((await session.capabilities()).desktopLease !== true) throw new Error('computer_run requires a helper with desktopLease support')
+      const caps = await session.capabilities()
+      if (!caps.desktopLease || !caps.observedActions) throw new Error('computer_run requires a helper with desktopLease and observedActions support')
       signal.throwIfAborted()
       await session.start(turn)
       kernel = await ComputerKernel.create(signal)
@@ -84,6 +87,12 @@ export class DesktopCell {
   }
 
   get isClosed() { return this.kernel.isClosed || !this.session.alive }
+
+  private foregroundForInput() {
+    if (!this.writes) throw new Error('desktop writes are disabled')
+    if (!this.foreground) throw new Error('foreground changed, unavailable, or input stopped; this turn can only read back')
+    return this.foreground
+  }
 
   private updateWindows(current: DesktopWindow[]) {
     const focused = current.find(w => w.focused)?.windowId ?? null
@@ -120,6 +129,7 @@ export class DesktopCell {
     }
     const invoke = async (method: string, [ref, arg]: unknown[]) => {
       check()
+      const keyboard = method === 'type' || method === 'press'
       try {
         if (method === 'show') { print(ref); return null }
         if (method === 'windows') {
@@ -127,17 +137,14 @@ export class DesktopCell {
           check()
           return this.updateWindows(current)
         }
-        if (method === 'click' || method === 'activate') {
-          if (!this.writes) throw new Error('desktop writes are disabled')
-          if (!this.foreground) throw new Error('foreground changed or unavailable; stop desktop input for this turn')
-        }
         if (typeof ref !== 'string') throw new Error('invalid desktop reference')
         if (method === 'activate' || method === 'observe') {
           const w = this.windows.get(ref)
           if (!w) throw new Error('window expired; enumerate again')
           if (method === 'activate') {
+            const expected = this.foregroundForInput()
             inputInFlight = 'activate'
-            await w.activate(this.foreground!)
+            await w.activate(expected)
             this.foreground = w.windowId
             receipts.push('activated: ' + w.windowId)
             return null
@@ -164,19 +171,17 @@ export class DesktopCell {
           for (const shot of screenshots) content.push({ type: 'file', mediaType: shot.mediaType, data: { type: 'data', data: shot.data } })
           return null
         }
-        if (method === 'click') {
-          if (this.foreground !== view.observation.window.windowId) throw new Error('activate this window and observe it before clicking')
-          const target = clickTarget(arg)
-          inputInFlight = 'click'
-          const receipt = await view.click(target)
-          receipts.push('click: ' + receipt.dispatched)
-          return receipt
-        }
-        throw new Error('unknown desktop method')
+        if (this.foregroundForInput() !== view.observation.window.windowId) throw new Error('activate this window and observe it before input')
+        inputInFlight = method
+        const receipt = await applyViewAction(view, method, arg)
+        if (receipt.foregroundChanged || (keyboard && receipt.dispatched === 'possibly_sent')) this.foreground = null
+        receipts.push(method + ': ' + receipt.dispatched + (receipt.warning ? '; ' + receipt.warning : ''))
+        return receipt
       } catch (error) {
-        if (error instanceof ClickFailure) receipts.push('click: ' + error.dispatched)
+        if (error instanceof ActionFailure) receipts.push(method + ': ' + error.dispatched)
         const data = (error as { data?: { kind?: string } } | null)?.data
-        if (data?.kind === 'foreground_changed') {
+        if (data?.kind === 'foreground_changed' || data?.kind === 'keyboard_focus_changed' ||
+            (keyboard && error instanceof ActionFailure && error.dispatched === 'possibly_sent')) {
           if (method === 'observe' && this.windows.get(ref as string)?.windowId !== this.foreground) {
             throw new Error('cannot capture a background window; request its tree or activate it first', { cause: error })
           }

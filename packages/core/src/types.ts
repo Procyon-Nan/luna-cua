@@ -106,6 +106,7 @@ export interface Audio {
 export interface Capabilities {
   protocolVersion: number
   desktopLease?: boolean
+  observedActions?: boolean
   epoch: number
   platform: string
   screenshot: boolean
@@ -134,6 +135,8 @@ export interface Observation {
   truncated: boolean
   elapsedMs: number
   focusedElement?: { role: string; name: string } | null
+  /** 当前树中可核实的键盘目标。canType 同时要求可写文本和可核实的选区。 */
+  keyboard?: { element: string; canType: boolean } | null
   selectedText?: string | null
   /** 选区覆盖的元素。多选控件只有这里有信息，`selectedText` 会漏。 */
   selectedElements?: Array<{ role: string; name: string }>
@@ -159,6 +162,8 @@ export interface Receipt {
   route: Route
   elapsedMs: number
   warning?: string
+  /** 输入进行期间检测到前台被切走；本回合停止写入。 */
+  foregroundChanged?: boolean
 }
 
 export interface Stability {
@@ -374,7 +379,7 @@ export type ErrorCode = (typeof ErrorCode)[keyof typeof ErrorCode]
 /** 鼠标按键。单字母是 Sky 的正式别名，不是缩写容错。 */
 export type MouseButton = 'left' | 'right' | 'middle' | 'l' | 'r' | 'm'
 
-/** 桌面截图相对坐标。 */
+/** 截图内的像素坐标。 */
 export interface Point {
   x: number
   y: number

@@ -28,7 +28,7 @@ function imagePoint(shot, bounds) {
   return { x, y }
 }
 
-async function interactive() {
+async function interactive(actions) {
   assert.equal(process.platform, 'win32')
   const { Session, resolveHelperPath, ErrorCode } = await import('../packages/core/lib/index.js')
   const id = randomUUID()
@@ -38,9 +38,10 @@ async function interactive() {
     windowsHide: true, stdio: ['ignore', 'pipe', 'inherit'],
   })
   const lines = createInterface({ input: fixture.stdout })
-  const ledger = []
+  const ledger = [], inputs = []
   lines.on('line', line => {
     if (line.startsWith('ledger ')) ledger.push(line)
+    else inputs.push(line)
   })
   let session
   try {
@@ -89,6 +90,50 @@ async function interactive() {
     oneControl((await observe()).observation, 'Registered: 1')
     assert.deepEqual(ledger, ['ledger 1'], 'duplicate or missing registration')
     console.log('PASS: scaled image click, UIA readback, one application event, stale click refused')
+    if (actions) {
+      const caps = await session.capabilities()
+      assert.equal(caps.observedActions, true, 'rebuild helper before running the actions probe')
+      const focus = async name => {
+        const view = await observe(true)
+        const [, control] = oneControl(view.observation, name)
+        await requireForeground()
+        assert.equal((await view.click(imagePoint(view.observation.screenshots[0], control.bounds))).dispatched, 'sent')
+      }
+      const expectEvent = async expected => {
+        const end = Date.now() + 3000
+        while (!inputs.includes(expected) && Date.now() < end) await delay(25)
+        assert.equal(inputs.filter(e => e === expected).length, 1, 'expected one fixture event: ' + expected)
+      }
+      await focus('Draft reference')
+      const draft = 'LF-204'
+      const edit = await observe()
+      assert.deepEqual(edit.observation.keyboard, {
+        element: oneControl(edit.observation, 'Draft reference')[0], canType: true,
+      }, 'type only into the fixture draft')
+      await requireForeground()
+      assert.equal((await edit.type(draft)).dispatched, 'sent')
+      const afterType = await observe()
+      assert.equal(oneControl(afterType.observation, 'Draft reference')[1].value, draft)
+      await requireForeground()
+      assert.equal((await afterType.press('End')).dispatched, 'sent')
+      await expectEvent('key End')
+      await focus('Pointer surface')
+      const surface = async () => {
+        const view = await observe(true)
+        const [, control] = oneControl(view.observation, 'Pointer surface')
+        return { view, center: imagePoint(view.observation.screenshots[0], control.bounds) }
+      }
+      const wheel = await surface()
+      await requireForeground()
+      assert.equal((await wheel.view.scroll({ ...wheel.center, deltaX: 0, deltaY: 1 })).dispatched, 'sent')
+      await expectEvent('wheel -120')
+      const { view, center: { x, y } } = await surface()
+      await requireForeground()
+      assert.equal((await view.drag([{x:x-12,y},{x,y},{x:x+12,y}])).dispatched, 'sent')
+      await expectEvent('drag right')
+      assert.equal(oneControl((await observe()).observation, 'Draft reference')[1].value, draft)
+      console.log('PASS: four window actions with UIA text readback and native fixture events')
+    }
   } finally {
     try {
       if (session) await session.dispose()
@@ -99,8 +144,8 @@ async function interactive() {
   }
 }
 
-if (process.argv[2] === '--interactive' && process.argv.length === 3) {
-  await interactive()
+if (['--interactive', '--actions'].includes(process.argv[2]) && process.argv.length === 3) {
+  await interactive(process.argv[2] === '--actions')
 } else if (process.argv[2] === '--check' && process.argv.length === 3) {
   // Verify targeting and the expected image pixel independently of the helper's conversion.
   const window = { windowId: 'win32:0x1234@12', title: 'fixture' }
@@ -112,10 +157,11 @@ if (process.argv[2] === '--interactive' && process.argv.length === 3) {
   assert.throws(() => imagePoint(shot, { x: 0, y: 0, width: 2, height: 2 }))
   console.log('PASS: fixture target and scaled-pixel checks (offline, no desktop input)')
 } else {
-  console.log('Usage: node scripts/probe-window-click.mjs --check | --interactive\n' +
+  console.log('Usage: node scripts/probe-window-click.mjs --check | --interactive | --actions\n' +
     '  --check: offline checks; no window opened.\n' +
     '  --interactive: run only on a dedicated interactive Windows test desktop.\n' +
     '  Build packages/core and set LUNA_HELPER_BIN to the newly built helper first.\n' +
-    '  Opens its own WinForms window, clicks its registration button and checks the ledger.')
+    '  Opens its own WinForms window, clicks its registration button and checks the ledger.\n' +
+    '  --actions: additionally type, press End, scroll and drag inside the fixture on that test desktop.')
   if (process.argv[2] !== '--help') process.exitCode = 2
 }

@@ -10,6 +10,7 @@ pub enum Error {
     /// 目标窗口当前不存在。可以重新枚举。
     WindowNotFound { id: i64 },
     ForegroundChanged,
+    KeyboardFocusChanged,
     /// 目标窗口最小化。需要先恢复。
     WindowMinimized { id: i64 },
     /// 目标窗口不可作为操作对象（系统窗口、无内容窗口）。
@@ -84,6 +85,7 @@ impl Error {
                 | Error::ElementNotObserved { .. }
                 | Error::ObservationInvalidated { .. }
                 | Error::ForegroundChanged
+                | Error::KeyboardFocusChanged
                 | Error::WindowNotUsable { .. }
                 | Error::WindowMinimized { .. }
                 | Error::WindowNotFound { .. }
@@ -114,7 +116,7 @@ impl Error {
             Error::DesktopBusy => -32013,
             Error::PolicyDenied { .. } => -32011,
             Error::ApprovalRequired { .. } => -32012,
-            Error::ForegroundChanged | Error::ObservationInvalidated { .. }
+            Error::ForegroundChanged | Error::KeyboardFocusChanged | Error::ObservationInvalidated { .. }
             | Error::WindowBoundsChanged
             | Error::WindowIdentityChanged => -32001,
             Error::ElementStale { .. } | Error::ElementNotObserved { .. } => -32002,
@@ -137,6 +139,7 @@ impl Error {
                 format!("window id {id} was not found; discover the window again")
             }
             Error::ForegroundChanged => "foreground changed; stop desktop input for this turn".into(),
+            Error::KeyboardFocusChanged => "keyboard focus, selection or key state changed; stop desktop input for this turn".into(),
             Error::WindowMinimized { id } => format!(
                 "window {id} is minimized; call activate_window to restore it, then observe again"
             ),

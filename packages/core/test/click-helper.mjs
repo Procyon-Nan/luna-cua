@@ -8,6 +8,7 @@ let buffered = Buffer.alloc(0)
 let count = 0
 let foreground = 'sheet'
 let observedWindow
+const events = []
 function write(message) {
   const frame = Buffer.from(JSON.stringify({ jsonrpc: '2.0', ...message }))
   const header = Buffer.alloc(4)
@@ -57,8 +58,17 @@ for await (const chunk of process.stdin) {
           ++count
           body = { result: { dispatched: 'sent', route: 'send_input', elapsedMs: 1 } }
       }
+    } else if (['view_type', 'view_press', 'view_scroll', 'view_drag'].includes(method)) {
+      if (foreground !== observedWindow) body = focusError
+      else if (method === 'view_type' && process.env.FIXTURE_KEYBOARD_FOCUS_CHANGED) {
+        body = { error: { code: -32001, message: 'keyboard selection changed', data: { kind: 'keyboard_focus_changed', dispatched: 'not_sent' } } }
+      } else {
+        events.push([method, params])
+        body = { result: { dispatched: 'sent', route: 'send_input', elapsedMs: 1 } }
+      }
     } else if (method === 'capabilities') {
-      body = { result: { ...wire.capabilities, desktopLease: process.env.FIXTURE_NO_LEASE !== '1', protocolVersion: Number(process.env.FIXTURE_PROTOCOL ?? wire.capabilities.protocolVersion) } }
+      body = { result: { ...wire.capabilities, desktopLease: process.env.FIXTURE_NO_LEASE !== '1',
+        observedActions: process.env.FIXTURE_OLD_ACTIONS !== '1', protocolVersion: Number(process.env.FIXTURE_PROTOCOL ?? wire.capabilities.protocolVersion) } }
     } else if (method === 'activate_window') {
       if (params.expectedForeground && params.expectedForeground !== foreground) {
         body = focusError
@@ -74,7 +84,9 @@ for await (const chunk of process.stdin) {
       observedWindow = params.windowId
       body = { result: {
         window: windows.find(w => w.windowId === params.windowId),
-        observationId: 'v', documentText: String(count), elements: { entry: {} },
+        observationId: 'v', documentText: events.length ? JSON.stringify(events) : String(count), elements: { entry: {} },
+        focusedElement: { role: 'edit', name: 'entry' },
+        keyboard: params.includeTree && foreground === observedWindow ? { element: 'entry', canType: true } : null,
         screenshots: [{ id: 'frame', width: 10, height: 5, mediaType: 'image/png', data: 'Y3Vh', bytes: 3 }],
       } }
     } else {

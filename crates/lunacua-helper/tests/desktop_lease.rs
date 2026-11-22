@@ -70,12 +70,35 @@ impl Drop for Helper {
 }
 
 #[test]
+fn ending_a_turn_invalidates_earlier_frames_but_allows_the_next_turn() {
+    use lunacua_native::{win::action, Error};
+    // An invalid HWND never accepts input. Distinguish a fenced frame from a fresh
+    // frame that reached the ordinary foreground check, including a delayed old frame.
+    let previous = action::stop_observed_input();
+    action::begin_input_frame(previous);
+    let next = std::thread::spawn(action::stop_observed_input).join().unwrap();
+    assert!(matches!(action::ensure_foreground(Default::default()), Err(Error::ObservationInvalidated { .. })));
+    action::begin_input_frame(next);
+    assert!(matches!(action::ensure_foreground(Default::default()), Err(Error::ForegroundChanged)));
+    action::begin_input_frame(previous);
+    assert!(matches!(action::ensure_foreground(Default::default()), Err(Error::ObservationInvalidated { .. })));
+}
+
+#[test]
 fn independent_helpers_transfer_desktop_ownership() {
     let mut a = Helper::spawn();
     let mut b = Helper::spawn();
-    assert_eq!(a.ok("capabilities")["desktopLease"], true);
+    let caps = a.ok("capabilities");
+    assert_eq!(caps["desktopLease"], true);
+    assert_eq!(caps["observedActions"], true);
     a.ok("session.start");
     b.busy("session.start");
+    for method in ["view_type", "view_press", "view_scroll", "view_drag"] {
+        for helper in [&mut a, &mut b] {
+            let frame = helper.rpc(method);
+            assert_eq!(frame["error"]["data"]["dispatched"], "not_sent", "{method}: {frame}");
+        }
+    }
     // All three methods need parameters even in an active turn: this test cannot send input.
     for method in ["launch_app", "desktop_press_key", "activate_window"] {
         let frame = b.rpc(method);

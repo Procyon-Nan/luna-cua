@@ -209,6 +209,19 @@ JSON-RPC 2.0 三种：
 
 ### 动作
 
+协议 2 的 `observedActions: true` 表示支持以下窗口动作。目标窗口来自 `observationId`；调用方不得用全局桌面坐标替代截图坐标。经过窗口策略、焦点或命中校验后再派发；每次输入后调用方都重新观察。
+
+| RPC | 必需参数（除 `observationId`） | 单位或语义 |
+|---|---|---|
+| `view_type` | `text` | 观察时的可编辑焦点及选区 |
+| `view_press` | `key` | 观察时的键盘焦点 |
+| `view_scroll` | `screenshotId, point, deltaX, deltaY` | 输入像素与滚轮格数，正 X 向右、正 Y 向下 |
+| `view_drag` | `screenshotId, path` | 2 至 256 个截图像素点，左键拖动 |
+
+前台窗口的树观察返回 `keyboard: { element, canType }` 或 `null`。只有能确认控件、可写属性及选区时才能输入文字；每次接受 1 至 256 个非控制字符。按键接受窗口内的导航、编辑操作，例如 `Tab`、`End`、`Ctrl+A`。焦点、选区或修饰键状态发生变化时返回 `keyboard_focus_changed`；键盘输入部分投递或丢失回执时返回 `possibly_sent`。这两种情形下 ChatLuna 只允许本回合继续观察。
+
+若拖动在按下后丢失前台，回执为 `possibly_sent` 并带 `foregroundChanged: true`；宿主停止本回合写入。检查未通过且未派发时错误带 `data.dispatched: "not_sent"`。连接中断且没有有效回执时，宿主按结果未知处理。
+
 所有动作都**必须**携带 `observationId`：
 
 ```jsonc

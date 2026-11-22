@@ -159,8 +159,7 @@ fn send(inputs: &[INPUT]) -> Result<()> {
     send_tracked(inputs, &mut HELD_BUTTONS.lock().unwrap())
 }
 
-// All SendInput calls from this executor pass through send_tracked. Only the
-// prefix accepted by Windows may contribute a button that cleanup has to lift.
+// Only the prefix accepted by Windows may contribute a mouse button that cleanup has to lift.
 static HELD_BUTTONS: std::sync::Mutex<u8> = std::sync::Mutex::new(0);
 const BUTTONS: [MouseButton; 3] = [MouseButton::Left, MouseButton::Right, MouseButton::Middle];
 
@@ -211,6 +210,53 @@ fn key_input(vk: VIRTUAL_KEY, flags: KEYBD_EVENT_FLAGS) -> INPUT {
     }
 }
 
+// An incomplete chord can leave a modifier down. Record only the accepted prefix.
+type HeldKey = (VIRTUAL_KEY, u16, KEYBD_EVENT_FLAGS);
+static HELD_KEYS: std::sync::Mutex<Vec<HeldKey>> = std::sync::Mutex::new(Vec::new());
+
+fn track_keys(held: &mut Vec<HeldKey>, accepted: &[INPUT]) {
+    for event in accepted {
+        let key = unsafe { event.Anonymous.ki };
+        let id = (key.wVk, key.wScan, key.dwFlags & !KEYEVENTF_KEYUP);
+        if key.dwFlags.contains(KEYEVENTF_KEYUP) { held.retain(|k| *k != id); }
+        else if !held.contains(&id) { held.push(id); }
+    }
+}
+
+fn release_keys(held: &mut Vec<HeldKey>) -> Result<()> {
+    if held.is_empty() { return Ok(()); }
+    let ups: Vec<_> = held.iter().rev().map(|&(vk, scan, flags)| {
+        let mut input = key_input(vk, flags | KEYEVENTF_KEYUP);
+        input.Anonymous.ki.wScan = scan;
+        input
+    }).collect();
+    let n = unsafe { SendInput(&ups, std::mem::size_of::<INPUT>() as i32) } as usize;
+    track_keys(held, &ups[..n]);
+    if held.is_empty() { Ok(()) } else {
+        Err(Error::InputOutcomeUnknown { detail: format!("{} keyboard releases still pending", held.len()) })
+    }
+}
+
+fn send_keys(events: &[INPUT]) -> Result<()> {
+    let mut held = HELD_KEYS.lock().unwrap();
+    if !held.is_empty() { return Err(Error::InputOutcomeUnknown { detail: "keyboard cleanup is pending".into() }); }
+    let sent = unsafe { SendInput(events, std::mem::size_of::<INPUT>() as i32) } as usize;
+    if sent == events.len() { return Ok(()); }
+    if sent == 0 { return Err(Error::Win32 { call: "SendInput(keyboard)", code: unsafe { windows::Win32::Foundation::GetLastError().0 } }); }
+    track_keys(&mut held, &events[..sent]);
+    release_keys(&mut held)?;
+    Err(Error::InputOutcomeUnknown { detail: format!("SendInput accepted {sent} of {} keyboard events", events.len()) })
+}
+
+/// Unicode surrogate halves are contiguous inside the same OS input batch.
+pub(super) fn send_character(ch: char) -> Result<()> {
+    let mut buf = [0; 2];
+    let units = ch.encode_utf16(&mut buf);
+    let mut events: Vec<_> = units.iter().map(|u| unicode_input(*u, KEYEVENTF_UNICODE)).collect();
+    events.extend(units.iter().rev().map(|u| unicode_input(*u, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP)));
+    send_keys(&events)
+}
+
 fn mouse_input(flags: windows::Win32::UI::Input::KeyboardAndMouse::MOUSE_EVENT_FLAGS, dx: i32, dy: i32, data: i32) -> INPUT {
     INPUT {
         r#type: INPUT_MOUSE,
@@ -242,10 +288,15 @@ fn to_absolute(x: i32, y: i32) -> (i32, i32) {
         let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
         let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1);
         let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1);
-        let nx = ((x - vx) as i64 * 65535 / (vw as i64).max(1)) as i32;
-        let ny = ((y - vy) as i64 * 65535 / (vh as i64).max(1)) as i32;
-        (nx, ny)
+        (absolute_pixel(x, vx, vw), absolute_pixel(y, vy, vh))
     }
+}
+
+// Windows maps the 65536 absolute positions into half-open screen-pixel intervals.
+// Use the pixel centre: the old lower-edge rounding could inject one pixel left/up of the hit-test.
+fn absolute_pixel(pixel: i32, origin: i32, span: i32) -> i32 {
+    let index = i64::from(pixel) - i64::from(origin);
+    ((2 * index + 1) * 32768 / i64::from(span)).clamp(0, 65535) as i32
 }
 
 /// 在屏幕坐标处点击。
@@ -283,11 +334,19 @@ pub fn move_pointer(screen_x: i32, screen_y: i32) -> Result<()> {
 /// `desktop_mouse_up` 就是分开的，拖拽句柄靠它们把「按住」这个状态跨多次
 /// 调用保留下来。合并成一个原语就无法表达「中途截图看看」。
 pub fn mouse_down(screen_x: i32, screen_y: i32, button: MouseButton) -> Result<()> {
+    move_with_button(screen_x, screen_y, button.down_flag())
+}
+
+pub fn mouse_up_at(screen_x: i32, screen_y: i32, button: MouseButton) -> Result<()> {
+    move_with_button(screen_x, screen_y, button.up_flag())
+}
+
+fn move_with_button(screen_x: i32, screen_y: i32, button_flag: windows::Win32::UI::Input::KeyboardAndMouse::MOUSE_EVENT_FLAGS) -> Result<()> {
     let (nx, ny) = to_absolute(screen_x, screen_y);
     let move_flags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
     send(&[
         mouse_input(move_flags, nx, ny, 0),
-        mouse_input(button.down_flag(), 0, 0, 0),
+        mouse_input(button_flag, 0, 0, 0),
     ])
 }
 
@@ -367,78 +426,21 @@ pub fn type_text(text: &str) -> Result<()> {
 ///
 /// 机制：WinUI 的文本输入管线把同一「输入帧」内的重复按键事件合并成按住不放，
 /// 后续 down 被吞、keyup 只投递一次。间隔 30 ms 是它的输入合并窗口与本机
-/// 合成节拍的实测边界。代价是慢——30 字符约 0.9 秒，所以长文本走剪贴板
-/// （`type_text` 在 action 层按 64 个 UTF-16 码元切分到 `paste`）。
-const TYPE_CHAR_GAP_MS: u64 = 30;
+/// 合成节拍的实测边界。观察绑定的文本动作与原始逐字输入共用该间隔。
+pub(super) const TYPE_CHAR_GAP_MS: u64 = 30;
 
-/// 发送文本，批与批之间休眠 `gap_ms`。
-///
-/// 每批一个 `char`：更小的批次在实测中没有优势（间隔才是决定因素），而
-/// 逐字符发送让「代理对独占一次投递」成为天然结果——CJK 与 emoji 同批时
-/// WinUI 会把代理对存成两个替换字符（实测 `中文 😀` 同批时坏）。
-const TYPE_BATCH: usize = 1;
-
+/// 每个 Unicode 字符单独投递；两个 UTF-16 代理码元属于同一批次。
 pub fn type_text_with_gap(text: &str, gap_ms: u64) -> Result<()> {
-    let chars: Vec<char> = text.chars().collect();
-    if chars.len() <= TYPE_BATCH {
-        return type_text_once(text);
-    }
-    // 按 `char` 分批；代理对（emoji）永远独占一批，不与前后字符共用一次
-    // 投递。`type_text_once` 内部再把高代理与低代理的四次事件连续发送。
-    let mut batch: Vec<char> = Vec::with_capacity(TYPE_BATCH);
-    for ch in chars {
-        if ch.len_utf16() > 1 {
-            flush(&mut batch, gap_ms)?;
-            type_text_once(&ch.to_string())?;
-            if gap_ms > 0 {
-                std::thread::sleep(std::time::Duration::from_millis(gap_ms));
-            }
-            continue;
+    for (index, ch) in text.chars().enumerate() {
+        if index > 0 && gap_ms > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(gap_ms));
         }
-        batch.push(ch);
-        if batch.len() == TYPE_BATCH {
-            flush(&mut batch, gap_ms)?;
+        if let Err(err) = send_character(ch) {
+            if index == 0 { return Err(err); }
+            return Err(Error::InputOutcomeUnknown { detail: format!("{index} characters dispatched before {err}") });
         }
-    }
-    flush(&mut batch, gap_ms)?;
-    Ok(())
-}
-
-/// 发出一批并清空缓冲。
-fn flush(batch: &mut Vec<char>, gap_ms: u64) -> Result<()> {
-    if batch.is_empty() {
-        return Ok(());
-    }
-    let piece: String = batch.drain(..).collect();
-    type_text_once(&piece)?;
-    if gap_ms > 0 {
-        std::thread::sleep(std::time::Duration::from_millis(gap_ms));
     }
     Ok(())
-}
-
-/// 一次 `SendInput` 调用发完整个字符串。
-fn type_text_once(text: &str) -> Result<()> {
-    let mut inputs: Vec<INPUT> = Vec::new();
-    let units: Vec<u16> = text.encode_utf16().collect();
-    let mut index = 0;
-    while index < units.len() {
-        let unit = units[index];
-        if (0xD800..0xDC00).contains(&unit) && index + 1 < units.len() {
-            // 高代理 + 低代理：四次事件连续放入同一个 SendInput 调用。
-            let low = units[index + 1];
-            inputs.push(unicode_input(unit, KEYEVENTF_UNICODE));
-            inputs.push(unicode_input(low, KEYEVENTF_UNICODE));
-            inputs.push(unicode_input(low, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP));
-            inputs.push(unicode_input(unit, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP));
-            index += 2;
-        } else {
-            inputs.push(unicode_input(unit, KEYEVENTF_UNICODE));
-            inputs.push(unicode_input(unit, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP));
-            index += 1;
-        }
-    }
-    send(&inputs)
 }
 
 /// 仅供对照实验：按指定分块大小发送，块间休眠。
@@ -466,7 +468,7 @@ pub fn type_text_alternating_for_test(text: &str) -> Result<()> {
         inputs.push(unicode_input(unit, KEYEVENTF_UNICODE));
         inputs.push(unicode_input(unit, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP));
     }
-    send(&inputs)
+    send_keys(&inputs)
 }
 
 fn unicode_input(scan: u16, flags: KEYBD_EVENT_FLAGS) -> INPUT {
@@ -486,7 +488,7 @@ fn unicode_input(scan: u16, flags: KEYBD_EVENT_FLAGS) -> INPUT {
 
 /// 按下并释放一个虚拟键。
 pub fn press_vk(vk: VIRTUAL_KEY) -> Result<()> {
-    send(&[key_input(vk, KEYBD_EVENT_FLAGS(0)), key_input(vk, KEYEVENTF_KEYUP)])
+    chord(&[], vk)
 }
 
 /// 组合键：依次按下 modifiers，再按 key，然后按相反顺序释放。
@@ -500,7 +502,7 @@ pub fn chord(modifiers: &[VIRTUAL_KEY], key: VIRTUAL_KEY) -> Result<()> {
     for &m in modifiers.iter().rev() {
         inputs.push(key_input(m, KEYEVENTF_KEYUP));
     }
-    send(&inputs)
+    send_keys(&inputs)
 }
 
 /// 按下并释放一个按名字指定的键。名字解析见 `keys::parse_key`。
@@ -515,11 +517,15 @@ pub fn send_escape() -> Result<()> {
 
 /// 仅抬起当前执行器已派发按下、尚未派发抬起的按钮。
 pub fn release_buttons() -> Result<()> {
-    release_held(&mut HELD_BUTTONS.lock().unwrap())
+    let keys = release_keys(&mut HELD_KEYS.lock().unwrap());
+    let buttons = release_held(&mut HELD_BUTTONS.lock().unwrap());
+    keys.and(buttons)
 }
 
 /// 父进程监视线程与输入线程可以同时运行；持锁至退出，避免清理后再次按下。
 pub fn exit_releasing_buttons(status: i32) -> ! {
+    let mut keys = HELD_KEYS.lock().unwrap();
+    if let Err(e) = release_keys(&mut keys) { eprintln!("lunacua-helper: {e}"); }
     let mut held = HELD_BUTTONS.lock().unwrap();
     if let Err(e) = release_held(&mut held) {
         eprintln!("lunacua-helper: mouse cleanup failed: {}", e.message());
@@ -680,6 +686,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn partial_keyboard_batch_only_releases_accepted_keys() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::VK_SHIFT;
+        let stroke = [
+            key_input(VK_SHIFT, KEYBD_EVENT_FLAGS(0)),
+            key_input(VK_ESCAPE, KEYBD_EVENT_FLAGS(0)),
+            key_input(VK_ESCAPE, KEYEVENTF_KEYUP),
+            key_input(VK_SHIFT, KEYEVENTF_KEYUP),
+        ];
+        for (accepted, expected) in [(0, vec![]), (1, vec![VK_SHIFT]), (2, vec![VK_SHIFT, VK_ESCAPE]),
+                                     (3, vec![VK_SHIFT]), (4, vec![])] {
+            let mut held = Vec::new();
+            track_keys(&mut held, &stroke[..accepted]);
+            assert_eq!(held.into_iter().map(|k| k.0).collect::<Vec<_>>(), expected);
+        }
+    }
+
+    #[test]
     fn cleanup_owns_only_the_accepted_down_without_a_matching_up() {
         let click = [
             mouse_input(MOUSEEVENTF_MOVE, 0, 0, 0),
@@ -690,6 +713,14 @@ mod tests {
             let mut held = 0;
             record_buttons(&mut held, &click[..accepted]);
             assert_eq!(held, expected);
+        }
+    }
+
+    #[test]
+    fn absolute_move_targets_the_hit_tested_pixel_across_a_negative_origin() {
+        let (origin, width) = (-1920, 4480);
+        for pixel in origin..origin + width {
+            assert_eq!(origin + absolute_pixel(pixel, origin, width) * width / 65536, pixel);
         }
     }
 
