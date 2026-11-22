@@ -36,6 +36,9 @@ export interface RpcError extends Error {
   data?: unknown
 }
 
+/** 帧在调用 stdin.write 之前即被拒绝；helper 不会收到这条请求。 */
+export class RequestNotWritten extends Error {}
+
 interface PendingRequest {
   resolve: (value: unknown) => void
   reject: (error: Error) => void
@@ -52,6 +55,7 @@ interface PendingRequest {
  */
 export class Transport extends EventEmitter {
   private readonly child: ChildProcess
+  private readonly exited: Promise<void>
   private buffer: Buffer = Buffer.alloc(0)
   private nextId = 1
   private readonly pending = new Map<number, PendingRequest>()
@@ -75,12 +79,15 @@ export class Transport extends EventEmitter {
     })
 
     this.child.stdout?.on('data', (chunk: Buffer) => this.onData(chunk))
+    this.child.stdin?.on('error', (error: Error) => this.fail(error))
     this.child.stderr?.on('data', (chunk: Buffer) => {
       this.stderrTail = (this.stderrTail + chunk.toString('utf8')).slice(-4096)
       this.emit('stderr', chunk.toString('utf8'))
     })
     this.child.on('error', (error) => this.shutdown(error))
-    this.child.on('exit', (code, signal) => {
+    // close 在 stdout 排空后触发，最后一条已经到达的回执仍能正常结算。
+    this.exited = new Promise(resolve => this.child.once('close', resolve))
+    this.child.once('close', (code, signal) => {
       const detail = this.stderrTail.trim()
       // 退出码 130 是中断的标准值：helper 收到 interrupt 后物理按了 Escape。
       // 退出码 0 是正常收尾（shutdown 或 stdin EOF），不是错误。
@@ -112,17 +119,20 @@ export class Transport extends EventEmitter {
 
   /** 发一个请求并等待响应。 */
   request<T = unknown>(method: string, params: unknown = {}, timeoutMs?: number): Promise<T> {
-    if (this.closed) {
-      return Promise.reject(new Error('luna-cua helper connection is closed'))
+    const stdin = this.child.stdin
+    if (this.closed || !stdin?.writable) {
+      return Promise.reject(new RequestNotWritten('luna-cua helper connection is closed'))
     }
     const id = this.nextId++
-    const payload = Buffer.from(
-      JSON.stringify({ jsonrpc: '2.0', id, method, params }),
-      'utf8',
-    )
+    let payload: Buffer
+    try {
+      payload = Buffer.from(JSON.stringify({ jsonrpc: '2.0', id, method, params }), 'utf8')
+    } catch (cause) {
+      return Promise.reject(new RequestNotWritten('could not encode request as JSON', { cause }))
+    }
     if (payload.length > MAX_WRITE_FRAME) {
       return Promise.reject(
-        new Error(
+        new RequestNotWritten(
           `request frame is ${payload.length} bytes, over the ${MAX_WRITE_FRAME} limit`,
         ),
       )
@@ -148,13 +158,18 @@ export class Transport extends EventEmitter {
 
       const header = Buffer.alloc(4)
       header.writeUInt32LE(payload.length, 0)
-      this.child.stdin?.write(Buffer.concat([header, payload]), (error) => {
+      const onWrite = (error?: Error | null) => {
         if (error) {
           this.pending.delete(id)
           clearTimeout(entry.timer)
           reject(error)
         }
-      })
+      }
+      try {
+        stdin.write(Buffer.concat([header, payload]), onWrite)
+      } catch (error) {
+        onWrite(error instanceof Error ? error : new Error(String(error)))
+      }
     })
   }
 
@@ -172,38 +187,30 @@ export class Transport extends EventEmitter {
 
   /** 关闭连接并等待进程退出。 */
   async dispose(): Promise<void> {
-    if (this.closed) return
+    if (this.closed) return this.exited
     try {
       await this.request('shutdown', {}, 5_000)
     } catch {
       // helper 可能已经死了；继续走关闭流程。
     }
     this.child.stdin?.end()
-    await new Promise<void>((resolve) => {
-      if (this.child.exitCode !== null || this.child.signalCode !== null) {
-        resolve()
-        return
-      }
-      const timer = setTimeout(() => {
-        this.child.kill()
-        resolve()
-      }, 3_000)
-      this.child.once('exit', () => {
-        clearTimeout(timer)
-        resolve()
-      })
-    })
-    this.shutdown(new Error('transport disposed'))
+    const timer = setTimeout(() => this.child.kill(), 3_000)
+    try {
+      await this.exited
+    } finally {
+      clearTimeout(timer)
+    }
   }
 
   private onData(chunk: Buffer): void {
+    if (this.closed) return
     this.buffer = this.buffer.length === 0 ? chunk : Buffer.concat([this.buffer, chunk])
 
     for (;;) {
       if (this.buffer.length < 4) return
       const length = this.buffer.readUInt32LE(0)
       if (length > MAX_READ_FRAME) {
-        this.shutdown(
+        this.fail(
           new Error(`incoming frame is ${length} bytes, over the ${MAX_READ_FRAME} limit`),
         )
         return
@@ -213,6 +220,7 @@ export class Transport extends EventEmitter {
       const payload = this.buffer.subarray(4, 4 + length)
       this.buffer = this.buffer.subarray(4 + length)
       this.onFrame(payload)
+      if (this.closed) return
     }
   }
 
@@ -220,8 +228,11 @@ export class Transport extends EventEmitter {
     let message: Record<string, unknown>
     try {
       message = JSON.parse(payload.toString('utf8')) as Record<string, unknown>
+      if (!message || typeof message !== 'object' || Array.isArray(message)) {
+        throw new Error('expected a JSON-RPC object')
+      }
     } catch (error) {
-      this.emit('protocolError', new Error(`helper sent invalid JSON: ${String(error)}`))
+      this.fail(new Error(`invalid helper frame: ${String(error)}`))
       return
     }
 
@@ -252,6 +263,11 @@ export class Transport extends EventEmitter {
       this.emit('event', { method, params: message.params })
       this.emit(method, message.params)
     }
+  }
+
+  private fail(error: Error): void {
+    this.child.kill()
+    this.shutdown(error)
   }
 
   private shutdown(error: Error, normal = false): void {

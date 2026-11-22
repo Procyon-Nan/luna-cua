@@ -15,6 +15,7 @@
 
 mod framing;
 mod protocol;
+mod window_protocol;
 
 use std::io::Write;
 
@@ -109,6 +110,14 @@ fn main() {
             Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
             Err(e) => {
                 let mut data = json!({ "kind": error_kind(&e) });
+                // click 的输入派发阶段使用 sent / possibly_sent 成功回执；
+                // 所有校验错误都在 SendInput 之前。保留未知结果的独立语义。
+                if method == "click" {
+                    data["dispatched"] = json!(match e {
+                        lunacua_native::Error::InputOutcomeUnknown { .. } => "possibly_sent",
+                        _ => "not_sent",
+                    });
+                }
                 // 审批请求必须进 `data`：客户端要拿它显示「哪个应用、什么风险、
                 // 能否一直允许」，并在 `policy.approve` 里回填 `app`。塞进
                 // `message` 只能给人读，机器无法可靠解析。
@@ -156,7 +165,7 @@ fn main() {
                     "params": { "phase": "interrupted" }
                 }),
             );
-            std::process::exit(130);
+            lunacua_native::win::input::exit_releasing_buttons(130);
         }
     }
 
@@ -235,8 +244,7 @@ fn watch_parent(pid: u32) {
             let result = WaitForSingleObject(handle, u32::MAX);
             let _ = CloseHandle(handle);
             if result == WAIT_OBJECT_0 {
-                // 直接退出，不走清理路径：父进程已经没了，没有人接收清理结果。
-                std::process::exit(1);
+                lunacua_native::win::input::exit_releasing_buttons(1);
             }
         });
     }

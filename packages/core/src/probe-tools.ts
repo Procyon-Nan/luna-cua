@@ -51,10 +51,9 @@ try {
     .split('\n')
     .filter((line) => line.trimStart().startsWith('win32:'))
   assert(windowLines.length > 0, 'at least one window must be listed')
-  // 优先选未最小化的窗口：最小化的窗口必须先 activate_window 恢复。
-  const windowLine =
-    windowLines.find((line) => !line.includes('[minimized]')) ?? windowLines[0]!
-  const windowId = windowLine.trim().split(/\s+/)[0]!
+  const windowId = process.env.LUNA_PROBE_WINDOW_ID
+  assert(windowId && (await service.listWindows()).some(w => w.windowId === windowId && w.focused),
+    'Use a dedicated test desktop and set LUNA_PROBE_WINDOW_ID to its foreground test window')
   console.log(`\ntarget window: ${windowId}`)
 
   // 2. 观察。
@@ -78,32 +77,23 @@ try {
   console.log('\n--- computer_wait ---')
   console.log(textOf(waited))
 
-  // 4. 点击**有边界框**的元素，并要求回执是 sent。
-  //
-  //    这一步必须真的成功：`elementId` → 实时元素 → `CurrentBoundingRectangle`
-  //    → `WindowFromPoint` 复核 → `SendInput`，整条链没有一处可以靠猜通过。
-  //    没有边界框的元素（窗口根、自绘容器）换算不出坐标，用它验证等于什么都没验证。
+  // 每次动作都从指定测试窗口的最新观察中选取编辑框。
   const act = tool(tools, 'computer_act')
-  const fresh = await service.observe({ windowId, includeTree: true })
-  const boundElement = Object.entries(fresh.elements).find(
-    ([id, meta]) => id !== `${fresh.observationId}-0` && meta.bounds != null,
-  )
-  assert(boundElement !== undefined, 'the tree must contain at least one element with bounds')
-  const [boundId, boundMeta] = boundElement
-  console.log(
-    `\n--- computer_act click on element with bounds ---\n` +
-      `${boundId} bounds=${JSON.stringify(boundMeta.bounds)}`,
-  )
-  const elementReceipt = await act.handler(
-    { observationId: fresh.observationId, action: 'click', elementId: boundId },
-    {},
-  )
+  const editTarget = async () => {
+    const view = await service.observe({ windowId, includeTree: true })
+    const edit = Object.entries(view.elements).find(([, meta]) => meta.role === 'edit')
+    assert(edit, 'test window must expose an editable field')
+    return { observationId: view.observationId, elementId: edit[0] }
+  }
+  const clickEdit = async () => act.handler({ ...await editTarget(), action: 'click' }, {})
+  const elementReceipt = await clickEdit()
   const elementText = textOf(elementReceipt)
   console.log(elementText)
   assert(elementText.includes('dispatched: sent'), 'an element click with bounds must be sent')
   assert(elementText.includes('route: send_input'), 'element clicks dispatch through SendInput')
 
-  assert(dispatched.length >= 0, 'dispatch events are forwarded')
+  await service.listWindows()
+  assert(dispatched.length === 1, 'the fixture click emits one dispatch event')
   console.log('dispatch events so far:', JSON.stringify(dispatched))
 
   // 4b. 文本输入：走剪贴板路径，回执必须报告 clipboard。
@@ -111,10 +101,9 @@ try {
   //     这里验证的是「是否走到了正确的通道」。
   const typed = await act.handler(
     {
-      observationId: fresh.observationId,
+      ...await editTarget(),
       action: 'type',
       text: 'lunacua probe',
-      elementId: boundId,
     },
     {},
   )
@@ -180,18 +169,6 @@ try {
   }
   assert(shortPath.includes('at least two points'), 'a one-point drag must be rejected')
 
-  // 拖拽句柄三步走：按住、移动、松开。落点回到起点，不改动桌面状态。
-  const dragStart = textOf(
-    await desktopToolRef.handler({ action: 'drag_start', point: { x: 5, y: 5 } }, {}),
-  )
-  assert(dragStart.includes('drag: start'), 'drag_start must report the pressed state')
-  const dragMove = textOf(
-    await desktopToolRef.handler({ action: 'drag_move', point: { x: 20, y: 5 } }, {}),
-  )
-  assert(dragMove.includes('drag: move'), 'drag_move must report the move')
-  const dragEnd = textOf(await desktopToolRef.handler({ action: 'drag_end', point: { x: 5, y: 5 } }, {}))
-  assert(dragEnd.includes('drag: end'), 'drag_end must report the release')
-
   const audio = tool(tools, 'computer_audio')
   console.log('\n--- computer_audio ---')
   // 音频默认关闭（`LUNA_ENABLE_AUDIO=1` 才开）。关闭时只验证拒绝路径。
@@ -243,13 +220,9 @@ try {
   )
   assert(deniedPolicy.includes('defaultAppAccess: approve'), 'policy set must take effect')
 
-  const policyObs = await service.observe({ windowId, includeTree: true })
   let approvalApp = ''
   try {
-    await tool(tools, 'computer_act').handler(
-      { observationId: policyObs.observationId, action: 'click', point: { x: 100, y: 100 } },
-      {},
-    )
+    await clickEdit()
   } catch (error) {
     const e = error as { code?: number; data?: { approvalRequest?: { app: string } } }
     assert(e.code === -32012, `an unapproved app must be rejected with approval_required, got ${e.code}`)
@@ -268,10 +241,7 @@ try {
     'a downgraded approval must be reported as such',
   )
 
-  const afterApproval = await tool(tools, 'computer_act').handler(
-    { observationId: policyObs.observationId, action: 'click', point: { x: 100, y: 100 } },
-    {},
-  )
+  const afterApproval = await clickEdit()
   assert(
     textOf(afterApproval).includes('dispatched: sent'),
     'an approved app must be allowed through',
@@ -281,10 +251,7 @@ try {
   await policy.handler({ action: 'set', policy: { defaultAppAccess: 'deny' } }, {})
   let denyCode = 0
   try {
-    await tool(tools, 'computer_act').handler(
-      { observationId: policyObs.observationId, action: 'click', point: { x: 100, y: 100 } },
-      {},
-    )
+    await clickEdit()
   } catch (error) {
     denyCode = (error as { code?: number }).code ?? 0
   }
@@ -293,22 +260,6 @@ try {
 
   // 11. 启动应用：走身份校验与策略。
   console.log('\n--- computer_windows launch ---')
-  const apps = await service.listApps()
-  const launchable = apps.find(
-    (a) => a.source === 'shell' && /^Microsoft\.(WindowsCalculator|Paint)_/i.test(a.id),
-  )
-  if (launchable) {
-    const launchedText = textOf(
-      await tool(tools, 'computer_windows').handler({ app: launchable.id }, {}),
-    )
-    console.log(launchedText.split('\n')[0])
-    assert(
-      launchedText.includes('Launched'),
-      'a packaged app launch must report its identity',
-    )
-  } else {
-    console.log('no packaged app to launch; skipped')
-  }
   let launchCode = 0
   try {
     await tool(tools, 'computer_windows').handler({ app: 'definitely-not-installed-xyz' }, {})

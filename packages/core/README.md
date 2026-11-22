@@ -6,6 +6,10 @@ luna-cua 的 TypeScript 侧：协议、会话、服务与 ChatLuna 工具。
 `@lunacua/core/chatluna` 子路径里，`@chatluna/tool` 与 `@chatluna/schema`
 是 optional peer 依赖：只用协议层的宿主不会加载它们。
 
+窗口 SDK 使用协议 2。调用 `session.start()` 后从 `await session.windows()` 的实际结果选出窗口；用 `await window.observe({tree: true, screenshot: true})` 返回的 view 读取 `view.observation`。元素点击传 `view.click({element: id})`，其中 id 是这次观察返回的控件 ID；图像点击传 `view.click({x, y})`，单位是输出截图像素。切换窗口须显式激活；每次投递后重新观察。收到 `possibly_sent` 时先读回业务状态，禁止自动重发。
+
+在仓库根运行 `node scripts/probe-window-click.mjs --check` 可离线检查测试夹具。专用 Windows 测试桌面上的交互步骤见该脚本的 `--help`。
+
 ## 作为 ChatLuna 插件
 
 ```ts

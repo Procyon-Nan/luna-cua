@@ -11,7 +11,8 @@
 
 export * from './types.js'
 export { Transport, type TransportOptions } from './transport.js'
-export { Session, type SessionOptions } from './session.js'
+export { Session, ClickFailure, type SessionOptions } from './session.js'
+export type { DesktopWindow, WindowView, ViewOptions, ViewClick } from './window.js'
 export { resolveHelperPath, findHelperPath } from './locate.js'
 export {
   ComputerUseService,

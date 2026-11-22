@@ -167,27 +167,40 @@ export class ComputerUseService implements ComputerUseActions {
       parentPid: process.pid,
       requestTimeoutMs: this.options.requestTimeoutMs,
     })
+    this.session = session
     if (this.options.onDispatch) {
       session.onDispatch(this.options.onDispatch)
     }
     if (this.options.onError) {
       session.onError(this.options.onError)
     }
-    await session.capabilities()
-    await session.start()
-    this.session = session
+    try {
+      await session.start()
+      if (this.disposed) throw new Error('computer-use service has been disposed')
+    } catch (error) {
+      if (this.session === session) this.session = null
+      await session.dispose()
+      throw error
+    }
     return session
   }
 
   /** 释放物理状态并结束当前会话。回合结束时调用。 */
-  async release(): Promise<void> {
-    const session = this.session
-    if (!session) return
-    try {
-      await session.end()
-    } catch {
-      // helper 已经退出时 end 会失败；物理状态随进程收尾一并释放。
-    }
+  release(): Promise<void> {
+    // 与已提交的操作保持顺序。下一次工具调用必须取得一个新的已启动会话。
+    const released = this.queue.then(async () => {
+      const session = this.session
+      this.session = null
+      if (session) {
+        try {
+          if (session.alive) await session.end()
+        } finally {
+          await session.dispose()
+        }
+      }
+    })
+    this.queue = released.catch(() => undefined)
+    return released
   }
 
   async dispose(): Promise<void> {
@@ -203,11 +216,7 @@ export class ComputerUseService implements ComputerUseActions {
    * 不用互斥锁：队列尾就是锁，失败不会污染后续调用。
    */
   private run<T>(task: (session: Session) => Promise<T>): Promise<T> {
-    const next = this.queue.then(
-      async () => task(await this.ensureSession()),
-      // 前一个任务失败不影响后面的任务。
-      async () => task(await this.ensureSession()),
-    )
+    const next = this.queue.then(async () => task(await this.ensureSession()))
     this.queue = next.catch(() => undefined)
     return next
   }
@@ -262,22 +271,8 @@ export class ComputerUseService implements ComputerUseActions {
     return this.run((s) => s.endTurn())
   }
 
-  /**
-   * 观察窗口。窗口最小化时先恢复再观察。
-   *
-   * 最小化的窗口读不出有意义的边界，而恢复它是观察的前置条件，不是需要
-   * 模型决策的事。恢复失败才把 `-32005` 交给调用方。
-   */
-  async observe(params: ObserveParams): Promise<Observation> {
-    try {
-      return await this.run((s) => s.observe(params))
-    } catch (error) {
-      const code = (error as { code?: number }).code
-      // -32005 window_minimized
-      if (code !== -32005) throw error
-      await this.run((s) => s.activateWindow(params.windowId))
-      return this.run((s) => s.observe(params))
-    }
+  observe(params: ObserveParams): Promise<Observation> {
+    return this.run((s) => s.observe(params))
   }
 
   waitForStable(params: {

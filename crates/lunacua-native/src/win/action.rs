@@ -25,7 +25,7 @@ use crate::error::{Error, Result};
 use crate::win::input::{self, MouseButton};
 use crate::win::keys;
 use crate::win::process;
-use crate::win::registry::{ElementEntry, Observation, ObservationId, Registry};
+use crate::win::registry::{ElementEntry, ObservationId, Registry};
 use crate::win::tree::ScrollDirection;
 use crate::win::uia::Uia;
 use crate::win::window::{self, Rect, WindowId};
@@ -143,7 +143,7 @@ impl Target {
     /// 用实时边界而不是观察时的缓存边界：观察之后键盘焦点、列表滚动等都可能
     /// 改变元素位置，而 `SendInput` 只认屏幕坐标。
     fn element_point(&self, element: &ElementEntry, uia: &mut Uia) -> Result<(i32, i32)> {
-        let bounds = uia.element_rect(self.hwnd, &element.path)?;
+        let bounds = uia.element_rect(self.hwnd, &element.path, &element.runtime_id)?;
         if !bounds.is_valid() {
             return Err(Error::ElementHasNoBounds { element: element.id });
         }
@@ -171,29 +171,26 @@ impl Target {
 /// 这是「显示位置 = 投递位置」的运行时保证：覆盖层显示光标在 (x,y)，实际点击
 /// 也在 (x,y)，且那个点确实属于目标窗口。
 ///
-/// 判定按**进程**而不只是根句柄：UWP 与打包应用（Windows Terminal、设置、
-/// 照片）的窗口由 `ApplicationFrameHost` 之类的外壳托管，`GetAncestor(GA_ROOT)`
-/// 给出的是外壳窗口，与 UIA 拿到的那个 hwnd 未必相同。同进程的另一个顶层
-/// 窗口（比如同进程弹出的对话框）落在点上时，输入仍然进了目标应用，不该拦。
+/// 同进程可同时有多个顶层窗口。只承认此窗口或其子窗口的命中。
 fn ensure_point_belongs(target: &Target, screen_x: i32, screen_y: i32) -> Result<()> {
-    // SAFETY: 纯查询。
     let hit = unsafe { WindowFromPoint(POINT { x: screen_x, y: screen_y }) };
-    if hit.is_invalid() {
-        // 点在桌面空白处。桌面本身就是目标窗口时允许（全屏应用）。
-        return Ok(());
-    }
-    if hit == target.hwnd || root_of(hit) == root_of(target.hwnd) {
-        return Ok(());
-    }
-    let hit_pid = process::pid_of_window(hit);
-    if hit_pid == process::pid_of_window(target.hwnd) {
+    if !hit.is_invalid() && root_of(hit) == root_of(target.hwnd) {
         return Ok(());
     }
     Err(Error::PointOutsideTarget {
-        x: screen_x,
-        y: screen_y,
-        actual: process::process_name_of_pid(hit_pid),
+        x: screen_x, y: screen_y,
+        actual: if hit.is_invalid() { "no target window".into() } else {
+            process::process_name_of_pid(process::pid_of_window(hit))
+        },
     })
+}
+
+pub fn ensure_foreground(hwnd: HWND) -> Result<()> {
+    let foreground = input::foreground_window();
+    if foreground.is_invalid() || root_of(foreground) != root_of(hwnd) {
+        return Err(Error::ObservationInvalidated { reason: "the target is no longer the foreground window" });
+    }
+    Ok(())
 }
 
 fn root_of(hwnd: HWND) -> HWND {
@@ -222,7 +219,6 @@ fn bring_to_front(target: &Target) -> Result<Option<String>> {
 
 /// 点击一个元素（走物理输入）。
 pub fn click_element(
-    registry: &Registry,
     uia: &mut Uia,
     target: &Target,
     element: &ElementEntry,
@@ -230,43 +226,11 @@ pub fn click_element(
     count: u32,
     observer: &mut dyn Observer,
 ) -> Result<Receipt> {
-    if button == MouseButton::Right && count > 1 {
-        return Err(Error::Unsupported {
-            feature: "right double click is not supported",
-        });
-    }
-    if !registry.is_latest(target.observation) {
-        return Err(Error::ObservationInvalidated {
-            reason: "a newer observation superseded this one",
-        });
-    }
-    let started = Instant::now();
-    let (x, y) = target.element_point(element, uia)?;
-    let warning = bring_to_front(target)?;
-    ensure_point_belongs(target, x, y)?;
-    observer.dispatch(DispatchInfo {
-        kind: "click",
-        route: Route::SendInput,
-        point: Some((x, y)),
-    });
-    match input::click_at(x, y, button, count) {
-        Ok(()) => Ok(Receipt {
-            dispatched: Dispatched::Sent,
-            route: Route::SendInput,
-            elapsed_ms: started.elapsed().as_millis() as u64,
-            warning,
-        }),
-        Err(Error::InputOutcomeUnknown { .. }) => Ok(Receipt {
-            dispatched: Dispatched::PossiblySent,
-            route: Route::SendInput,
-            elapsed_ms: started.elapsed().as_millis() as u64,
-            warning,
-        }),
-        Err(e) => Err(e),
-    }
+    let point = target.element_point(element, uia)?;
+    click_point(target, point, button, count, observer)
 }
 
-/// 在窗口相对坐标处点击。
+/// 在已解析的屏幕物理像素处点击。输入前再次确认前台、窗口边界和实际命中窗口。
 pub fn click_point(
     target: &Target,
     point: (i32, i32),
@@ -280,29 +244,22 @@ pub fn click_point(
         });
     }
     let started = Instant::now();
-    let (x, y) = target.window_point(point.0, point.1)?;
-    let warning = bring_to_front(target)?;
+    let (x, y) = point;
+    window::input_desktop_state()?;
+    input::ensure_input_allowed(target.window.pid)?;
+    let current = window::resolve(target.window)?;
+    if current.bounds != target.bounds { return Err(Error::WindowBoundsChanged); }
+    if !current.bounds.contains(x, y) {
+        return Err(Error::PointOutsideTarget { x, y, actual: "outside target window".into() });
+    }
+    ensure_foreground(target.hwnd)?;
     ensure_point_belongs(target, x, y)?;
     observer.dispatch(DispatchInfo {
         kind: "click",
         route: Route::SendInput,
         point: Some((x, y)),
     });
-    match input::click_at(x, y, button, count) {
-        Ok(()) => Ok(Receipt {
-            dispatched: Dispatched::Sent,
-            route: Route::SendInput,
-            elapsed_ms: started.elapsed().as_millis() as u64,
-            warning,
-        }),
-        Err(Error::InputOutcomeUnknown { .. }) => Ok(Receipt {
-            dispatched: Dispatched::PossiblySent,
-            route: Route::SendInput,
-            elapsed_ms: started.elapsed().as_millis() as u64,
-            warning,
-        }),
-        Err(e) => Err(e),
-    }
+    finish(started, Route::SendInput, input::click_at(x, y, button, count), None)
 }
 
 // ------------------------------------------------------------------ keyboard
@@ -562,21 +519,7 @@ pub fn drag(
         route: Route::SendInput,
         point: Some(from),
     });
-    match input::drag(from, to, button) {
-        Ok(()) => Ok(Receipt {
-            dispatched: Dispatched::Sent,
-            route: Route::SendInput,
-            elapsed_ms: started.elapsed().as_millis() as u64,
-            warning,
-        }),
-        Err(Error::InputOutcomeUnknown { .. }) => Ok(Receipt {
-            dispatched: Dispatched::PossiblySent,
-            route: Route::SendInput,
-            elapsed_ms: started.elapsed().as_millis() as u64,
-            warning,
-        }),
-        Err(e) => Err(e),
-    }
+    finish(started, Route::SendInput, input::drag(from, to, button), warning)
 }
 
 /// 统一收尾：把 `SendInput` 的错误映射成三态回执。
@@ -604,25 +547,7 @@ fn finish(
     }
 }
 
-/// 放弃当前会话的物理状态：释放可能仍按下的鼠标键。
-///
-/// `SendInput` 没有「查询当前按键状态」的通道，所以只能在退出路径上无条件补发
-/// 三个抬起事件。多发一次的代价是零——抬起未按下的键不会产生任何效果。
+/// 释放本执行器已按下但尚未抬起的鼠标键。
 pub fn release_all() {
     let _ = input::release_buttons();
-}
-
-/// 供上层判断某次观察是否仍可用于动作。
-impl Registry {
-    pub fn is_latest(&self, observation: ObservationId) -> bool {
-        self.latest_matches(observation)
-    }
-}
-
-/// 观察里的元素快照，用于在动作前做最后的身份复核。
-pub fn element_of(observation: &Observation, id: u64) -> Result<&ElementEntry> {
-    observation
-        .elements
-        .get(&id)
-        .ok_or(Error::ElementNotObserved { element: id })
 }

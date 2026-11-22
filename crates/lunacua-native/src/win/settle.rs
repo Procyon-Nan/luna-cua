@@ -13,9 +13,7 @@ use windows::Win32::Foundation::HWND;
 
 use crate::error::Result;
 use crate::win::guard::Snapshot;
-use crate::win::registry::{ObservationId, Registry};
-use crate::win::uia::{Observed, Uia};
-use crate::win::window::{Rect, WindowId};
+use crate::win::uia::Uia;
 
 /// 采样间隔。低于 300 ms 会读到大量中间态（骨架屏、渐进渲染）；
 /// 高于 500 ms 让等待变得不精确。
@@ -71,36 +69,4 @@ pub fn wait_until_stable(
         }
         std::thread::sleep(SAMPLE_INTERVAL);
     }
-}
-
-/// 一次完整观察：读树 → 登记元素注册表 → 计算内容指纹。
-pub struct ObservationResult {
-    pub observed: Observed,
-    pub snapshot: Snapshot,
-    pub observation: ObservationId,
-}
-
-pub fn observe_and_record(
-    uia: &mut Uia,
-    registry: &mut Registry,
-    hwnd: HWND,
-    window: WindowId,
-    window_bounds: Rect,
-    foreground: isize,
-    include_text: bool,
-) -> Result<ObservationResult> {
-    let observed = uia.observe_with(
-        hwnd,
-        crate::win::tree::DEFAULT_MAX_DEPTH,
-        crate::win::tree::DEFAULT_CHILD_LIMIT,
-        include_text,
-        crate::win::uia::DEFAULT_OBSERVE_TIMEOUT_MS,
-    )?;
-    let snapshot = Snapshot::of(&observed.root);
-    let observation = registry.record_observation(window, window_bounds, foreground, &observed.root);
-    Ok(ObservationResult {
-        observed,
-        snapshot,
-        observation,
-    })
 }

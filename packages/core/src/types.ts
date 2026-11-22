@@ -77,7 +77,7 @@ export interface Screenshot {
   /**
    * 裁剪区域在屏幕上的原点（物理像素）。
    *
-   * 截图坐标 + origin = 屏幕坐标。缩放后 `width`/`height` 是编码尺寸，
+   * 缩放后 `width`/`height` 是编码尺寸，
    * `sourceWidth`/`sourceHeight` 是缩放前的物理尺寸，两者之比就是缩放比。
    */
   originX?: number
@@ -104,6 +104,7 @@ export interface Audio {
 }
 
 export interface Capabilities {
+  protocolVersion: number
   epoch: number
   platform: string
   screenshot: boolean
@@ -147,8 +148,6 @@ export interface Observation {
   screenshots?: Screenshot[]
   /** 截图失败时的降级原因。树仍然可用。 */
   degraded?: string
-  /** 截图前目标窗口被激活的提示。 */
-  screenshotWarning?: string
 }
 
 export type Dispatched = 'sent' | 'possibly_sent' | 'not_sent'
@@ -272,8 +271,7 @@ export interface ClickParams {
   button?: MouseButton
   clickCount?: number
   /**
-   * 产生坐标的那张截图。给了就校验它属于该观察；不给则假定坐标来自
-   * 这次观察本身（元素点击不需要截图）。
+   * 坐标点击必须提供产生该像素坐标的截图 ID；元素点击省略。
    */
   screenshotId?: string
 }

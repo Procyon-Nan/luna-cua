@@ -337,9 +337,6 @@ function observeResult(observation: Observation): ToolResult {
   if (observation.degraded) {
     header.push(`degraded: ${observation.degraded}`)
   }
-  if (observation.screenshotWarning) {
-    header.push(`note: ${observation.screenshotWarning}`)
-  }
   if (observation.focusedElement) {
     header.push(
       `focused element: ${observation.focusedElement.role} ${observation.focusedElement.name}`,
@@ -360,8 +357,9 @@ function observeResult(observation: Observation): ToolResult {
   }
   header.push('', 'tree:', observation.tree)
 
-  const text = header.join('\n')
   const shot = observation.screenshots?.[0]
+  if (shot) header.push('', `screenshotId: ${shot.id} (${shot.width} × ${shot.height} image pixels)`)
+  const text = header.join('\n')
   if (!shot) return { type: 'text', text }
 
   return {
@@ -404,7 +402,7 @@ function actTool(service: ComputerUseService): ToolDefinition {
             'Target element id from the tree. Required for setValue; preferred for click and ' +
             'scroll. Mutually exclusive with point.',
         },
-        point: pointSchema('Window-relative physical pixels. Used when no element fits.'),
+        point: pointSchema('For click: a pixel in the returned screenshot. Pass its screenshotId.'),
         text: {
           type: 'string',
           description: 'Text for type and paste.',

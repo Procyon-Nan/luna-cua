@@ -405,6 +405,8 @@ mod tests {
 
     fn node(role: &str) -> crate::win::tree::Node {
         crate::win::tree::Node {
+            sibling_index: 0,
+            runtime_id: Vec::new(),
             id: 0,
             role: role.into(),
             name: None,

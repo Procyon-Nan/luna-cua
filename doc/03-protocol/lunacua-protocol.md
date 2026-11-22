@@ -15,6 +15,8 @@ luna-cua 自己的传输协议。设计依据见 [../03-protocol/sky-transport.m
 
 ## 帧格式
 
+协议 2：`capabilities` 返回 `protocolVersion: 2`。部署时一起更新 TS 客户端和 helper。窗口 SDK 将 `windowId`、`observationId`、`elementId` 和 `screenshotId` 当作不透明字符串，只使用服务端返回的原值。窗口点击接受且只接受下列两种目标之一，线上的字段例子见[共享契约样例](../../packages/core/test/window-wire.json)。
+
 ```
 ┌────────────┬─────────────────────────┐
 │ u32 LE len │  UTF-8 JSON payload     │
@@ -160,6 +162,8 @@ JSON-RPC 2.0 三种：
 
 ### 观察
 
+窗口观察与输入需要有效回合；`session.start` 同时进入第一个回合。仅请求截图时，成功结果含图像，`tree` 为空字符串、`elements` 为空对象；捕获失败返回错误。同时请求树和图时，普通捕获失败通过 `degraded` 说明，焦点或窗口几何失效则拒绝该观察。
+
 ```jsonc
 // observe
 {
@@ -209,10 +213,9 @@ JSON-RPC 2.0 三种：
 
 ```jsonc
 // click
-{"observationId": "obs_7f3a", "elementId": "obs-7-37"}          // 元素点击
-{"observationId": "obs_7f3a", "point": {"x": 400, "y": 300}}    // 坐标点击
-// 坐标来自某次观察的截图时带上它；不属于该观察的 id 会被拒绝（-32002）
-{"observationId": "obs_7f3a", "point": {"x": 400, "y": 300}, "screenshotId": "shot-0"}
+{"observationId": "obs-7", "elementId": "obs-7-37"}
+// point 是返回图像上的像素；所属截图 id 必填。由 helper 完成缩放和屏幕原点换算。
+{"observationId": "obs-7", "point": {"x": 400, "y": 300}, "screenshotId": "shot-7"}
 
 // type_text
 {"observationId": "obs_7f3a", "text": "你好", "elementId": "7f3a-37"}

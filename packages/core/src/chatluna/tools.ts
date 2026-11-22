@@ -85,8 +85,7 @@ function toSchema(node: Record<string, unknown>, path: string): Schema {
         for (const [key, child] of Object.entries(node.properties)) {
           if (!isRecord(child)) throw new Error(`at ${path}.${key}: not a schema object`)
           const field = toSchema(child, `${path}.${key}`)
-          // `Schema.args` 会把没有 optional 的字段判为必填。
-          shape[key] = keys.has(key) ? field : field.optional()
+          shape[key] = keys.has(key) ? field.required() : field.optional()
         }
         out = Schema.object(shape) as Schema
         break
@@ -98,8 +97,8 @@ function toSchema(node: Record<string, unknown>, path: string): Schema {
   if (typeof node.description === 'string') out = out.description(node.description)
   if (typeof node.minimum === 'number') out = out.min(node.minimum)
   if (typeof node.maximum === 'number') out = out.max(node.maximum)
-  if (node.default !== undefined) out = out.default(node.default)
-  return out
+  // JSON Schema 没有声明 default 时保持缺省，清除 schemastery 自动赋予的 {}、[]。
+  return out.default(node.default)
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

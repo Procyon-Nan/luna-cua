@@ -32,6 +32,7 @@ enum Command {
         reply: Sender<Result<Observed>>,
     },
     ElementRect {
+        runtime_id: Vec<i32>,
         hwnd: isize,
         path: Vec<usize>,
         reply: Sender<Result<Rect>>,
@@ -157,8 +158,9 @@ impl Uia {
         })
     }
 
-    pub fn element_rect(&mut self, hwnd: HWND, path: &[usize]) -> Result<Rect> {
+    pub fn element_rect(&mut self, hwnd: HWND, path: &[usize], runtime_id: &[i32]) -> Result<Rect> {
         self.call(DEFAULT_ELEMENT_TIMEOUT_MS, |reply| Command::ElementRect {
+            runtime_id: runtime_id.to_vec(),
             hwnd: hwnd.0 as isize,
             path: path.to_vec(),
             reply,
@@ -376,8 +378,8 @@ fn run(session: &tree::Session, command: Command) {
             };
             let _ = reply.send(result);
         }
-        Command::ElementRect { hwnd, path, reply } => {
-            let _ = reply.send(resolve_rect(session, HWND(hwnd as *mut _), &path));
+        Command::ElementRect { hwnd, path, runtime_id, reply } => {
+            let _ = reply.send(resolve_rect(session, HWND(hwnd as *mut _), &path, &runtime_id));
         }
         Command::ElementValue { hwnd, path, reply } => {
             let _ = reply.send(resolve_value(session, HWND(hwnd as *mut _), &path));
@@ -457,8 +459,13 @@ fn resolve(
         })
 }
 
-fn resolve_rect(session: &tree::Session, hwnd: HWND, path: &[usize]) -> Result<Rect> {
+fn resolve_rect(session: &tree::Session, hwnd: HWND, path: &[usize], expected: &[i32]) -> Result<Rect> {
     let element = resolve(session, hwnd, path)?;
+    if expected.is_empty() || tree::element_runtime_id(&element) != expected {
+        return Err(Error::ElementStale {
+            element: 0, reason: "the observed element identity cannot be confirmed",
+        });
+    }
     session.current_bounds(&element)
 }
 

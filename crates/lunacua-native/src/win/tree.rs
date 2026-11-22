@@ -82,6 +82,9 @@ pub enum ScrollDirection {
 /// 一个无障碍节点。
 #[derive(Debug, Clone)]
 pub struct Node {
+    /// UIA 原始兄弟序号和观察时的身份；展示层可过滤掉前面的兄弟。
+    pub sibling_index: usize,
+    pub runtime_id: Vec<i32>,
     pub id: u64,
     pub role: String,
     pub name: Option<String>,
@@ -481,13 +484,15 @@ impl Session {
                 return Ok(truncated_node(depth, 0));
             }
 
-            let runtime_id = read_i32_array(element.GetRuntimeId().ok());
+            let runtime_id = element_runtime_id(element);
             let cycle = !runtime_id.is_empty() && !ancestors.insert(runtime_id.clone());
 
             let id = *next_id;
             *next_id += 1;
 
             let mut node = Node {
+                sibling_index: 0,
+                runtime_id,
                 id,
                 role: role_name(element.CachedControlType().map(|v| v.0).unwrap_or(0)).to_string(),
                 name: cached_string(element, UIA_NamePropertyId),
@@ -528,7 +533,7 @@ impl Session {
                         if dedupe && parent.is_some_and(|p| is_contained_by(&child, p)) {
                             continue;
                         }
-                        if let Ok(sub) = self.walk(
+                        if let Ok(mut sub) = self.walk(
                             &child,
                             cache,
                             depth + 1,
@@ -537,14 +542,13 @@ impl Session {
                             next_id,
                             ancestors,
                         ) {
+                            sub.sibling_index = i;
                             node.children.push(sub);
                         }
                     }
                 }
             }
-            if !runtime_id.is_empty() {
-                ancestors.remove(&runtime_id);
-            }
+            ancestors.remove(&node.runtime_id);
             Ok(node)
         }
     }
@@ -799,6 +803,8 @@ impl Session {
 
 fn truncated_node(depth: usize, omitted: usize) -> Node {
     Node {
+        sibling_index: 0,
+        runtime_id: Vec::new(),
         id: 0,
         role: String::new(),
         name: None,
@@ -914,32 +920,27 @@ unsafe fn secondary_actions(element: &IUIAutomationElement) -> Vec<String> {
     actions
 }
 
-/// 从 SAFEARRAY(int32[]) 读出数组。
-///
-/// # Safety
-/// `array` 必须是有效的可读 SAFEARRAY 或空指针。
-unsafe fn read_i32_array(array: Option<*mut SAFEARRAY>) -> Vec<i32> {
-    use windows::Win32::System::Ole::{SafeArrayGetElement, SafeArrayGetLBound, SafeArrayGetUBound};
-    let Some(array) = array else {
-        return Vec::new();
+/// GetRuntimeId 的 SAFEARRAY 由调用方释放。缺任一分量即没有可验证的身份。
+pub(crate) fn element_runtime_id(element: &IUIAutomationElement) -> Vec<i32> {
+    use windows::Win32::System::Ole::{
+        SafeArrayDestroy, SafeArrayGetElement, SafeArrayGetLBound, SafeArrayGetUBound,
     };
-    if array.is_null() {
-        return Vec::new();
+
+    unsafe {
+        let Ok(array) = element.GetRuntimeId() else { return Vec::new() };
+        if array.is_null() { return Vec::new(); }
+        let read = || -> windows::core::Result<Vec<i32>> {
+            let indices = SafeArrayGetLBound(array, 1)?..=SafeArrayGetUBound(array, 1)?;
+            indices.map(|i| {
+                let mut value = 0i32;
+                SafeArrayGetElement(array, &i, (&mut value as *mut i32).cast())?;
+                Ok(value)
+            }).collect()
+        };
+        let id = read();
+        let _ = SafeArrayDestroy(array);
+        id.unwrap_or_default()
     }
-    let (Ok(lbound), Ok(ubound)) = (
-        SafeArrayGetLBound(array, 1),
-        SafeArrayGetUBound(array, 1),
-    ) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for i in lbound..=ubound {
-        let mut v = 0i32;
-        if SafeArrayGetElement(array, &i, &mut v as *mut _ as *mut _).is_ok() {
-            out.push(v);
-        }
-    }
-    out
 }
 
 /// 从 SAFEARRAY(double[4]) 读出矩形。

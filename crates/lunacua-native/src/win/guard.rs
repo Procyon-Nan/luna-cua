@@ -92,6 +92,8 @@ mod tests {
 
     fn node(role: &str, name: Option<&str>, value: Option<&str>, children: Vec<Node>) -> Node {
         Node {
+            sibling_index: 0,
+            runtime_id: Vec::new(),
             id: 0,
             role: role.into(),
             name: name.map(Into::into),

@@ -9,7 +9,10 @@
  * 3. **回执三态**。`possibly_sent` 的语义是「不能重试」，由调用方处理。
  */
 
-import { Transport, type TransportOptions } from './transport.js'
+import { RequestNotWritten, Transport, type TransportOptions } from './transport.js'
+import { ClickFailure } from './click-failure.js'
+export { ClickFailure } from './click-failure.js'
+import { bindWindow, type DesktopWindow } from './window.js'
 import type {
   AppSummary,
   Audio,
@@ -44,30 +47,25 @@ import type {
   WindowSummary,
 } from './types.js'
 
-export interface SessionOptions extends TransportOptions {
-  /**
-   * 自动重启 helper 并在重启后拒绝过期操作。
-   * 关闭时 helper 退出即视为会话结束。
-   */
-  autoRestart?: boolean
-}
+export type SessionOptions = TransportOptions
 
-/**
- * 一个 helper 进程的生命周期。
- */
+/** One Session owns one helper process. */
 export class Session {
-  private transport: Transport
-  private readonly options: SessionOptions
-  private cachedCapabilities: Capabilities | null = null
+  private readonly transport: Transport
+  private handshake?: Promise<Capabilities>
+  private helperEpoch: number | null = null
+  private generation = 0
+  private activeGeneration?: number
+  private inputRevision = 0
+  private closing?: Promise<void>
 
   constructor(options: SessionOptions) {
-    this.options = options
     this.transport = new Transport(options)
   }
 
   /** helper 的进程世代。每次重启都变。 */
   get epoch(): number | null {
-    return this.cachedCapabilities?.epoch ?? null
+    return this.helperEpoch
   }
 
   get alive(): boolean {
@@ -115,41 +113,87 @@ export class Session {
     }
   }
 
-  async capabilities(): Promise<Capabilities> {
-    const caps = await this.transport.request<Capabilities>('capabilities')
-    this.cachedCapabilities = caps
-    return caps
+  capabilities(): Promise<Capabilities> {
+    return this.handshake ??= this.transport.request<Capabilities>('capabilities').then(caps => {
+      if (caps?.protocolVersion !== 2) {
+        throw new Error(`incompatible luna-cua helper: expected protocol 2, received ${caps?.protocolVersion ?? 'unversioned'}`)
+      }
+      this.helperEpoch = caps.epoch
+      return caps
+    })
+  }
+
+  private async request<T>(method: string, params?: unknown): Promise<T> {
+    if (this.closing) throw new RequestNotWritten('session is closing')
+    if (this.helperEpoch === null) {
+      const generation = this.generation
+      try {
+        await this.capabilities()
+      } catch (cause) {
+        throw new RequestNotWritten(cause instanceof Error ? cause.message : String(cause), { cause })
+      }
+      if (this.generation !== generation) throw new RequestNotWritten('session or turn ended before request')
+    }
+    return this.transport.request<T>(method, params)
+  }
+
+  private input<T>(method: string, params?: unknown): Promise<T> {
+    this.inputRevision++
+    return this.request<T>(method, params)
+  }
+
+  private async open<T>(method: string, params: object): Promise<T> {
+    const generation = ++this.generation
+    const result = await this.request<T>(method, params)
+    if (this.generation === generation) this.activeGeneration = generation
+    return result
   }
 
   // ---------------------------------------------------------------- session
 
   async start(sessionId?: string): Promise<{ sessionId: string; epoch: number }> {
-    return this.transport.request('session.start', sessionId ? { sessionId } : {})
+    return this.open('session.start', sessionId ? { sessionId } : {})
   }
 
   async end(): Promise<void> {
-    await this.transport.request('session.end')
+    this.generation++
+    await this.request('session.end')
   }
 
   /** 等同物理 Escape，并让 helper 以 130 退出。 */
   async interrupt(): Promise<void> {
-    await this.transport.request('interrupt')
+    this.generation++
+    await this.request('interrupt')
   }
 
   // ---------------------------------------------------------------- discovery
 
   async listWindows(): Promise<WindowSummary[]> {
-    const result = await this.transport.request<{ windows: WindowSummary[] }>('list_windows')
+    const result = await this.request<{ windows: WindowSummary[] }>('list_windows')
     return result.windows
   }
 
+  /** 从实际枚举结果绑定窗口；引用在会话或回合结束时失效。 */
+  async windows(): Promise<DesktopWindow[]> {
+    const generation = this.generation
+    const assertCurrent = () => {
+      if (generation !== this.generation || generation !== this.activeGeneration || !this.alive) {
+        throw new Error('window requires an active session or turn')
+      }
+    }
+    assertCurrent()
+    const summaries = await this.listWindows()
+    assertCurrent()
+    return summaries.map(summary => bindWindow(summary, this, assertCurrent, () => this.inputRevision))
+  }
+
   async listApps(): Promise<AppSummary[]> {
-    const result = await this.transport.request<{ apps: AppSummary[] }>('list_apps')
+    const result = await this.request<{ apps: AppSummary[] }>('list_apps')
     return result.apps
   }
 
   async getWindow(windowId: string): Promise<WindowRef & { className?: string }> {
-    return this.transport.request('get_window', { windowId })
+    return this.request('get_window', { windowId })
   }
 
   /**
@@ -159,18 +203,18 @@ export class Session {
    * 不通过都会在应用启动**之前**返回错误。
    */
   async launchApp(app: string): Promise<LaunchReceipt> {
-    return this.transport.request<LaunchReceipt>('launch_app', { app })
+    return this.input<LaunchReceipt>('launch_app', { app })
   }
 
   // ---------------------------------------------------------------- policy
 
   async getPolicy(): Promise<PolicyState> {
-    return this.transport.request<PolicyState>('policy.get')
+    return this.request<PolicyState>('policy.get')
   }
 
   /** 替换策略。旧审批票据一并作废。 */
   async setPolicy(policy: Policy): Promise<PolicyState> {
-    return this.transport.request<PolicyState>('policy.set', { policy })
+    return this.request<PolicyState>('policy.set', { policy })
   }
 
   /**
@@ -183,14 +227,14 @@ export class Session {
     app: string,
     persistent = false,
   ): Promise<{ app: string; persistent: boolean; downgraded: boolean }> {
-    return this.transport.request('policy.approve', { app, persistent })
+    return this.request('policy.approve', { app, persistent })
   }
 
   // ---------------------------------------------------------------- turn
 
   /** 开始新回合。旧回合按住未放的键、覆盖层、光标抑制会先释放。 */
   async startTurn(turnId?: string): Promise<{ turnId: string; epoch: number }> {
-    return this.transport.request('turn.start', turnId ? { turnId } : {})
+    return this.open('turn.start', turnId ? { turnId } : {})
   }
 
   /**
@@ -200,55 +244,64 @@ export class Session {
    * 不是会话。不发这一步，下一个回合会接手一个脏桌面。
    */
   async endTurn(): Promise<{ ok: true; wasActive: boolean }> {
-    return this.transport.request('turn.end')
+    this.generation++
+    return this.request('turn.end')
   }
 
   async activateWindow(windowId: string): Promise<void> {
-    await this.transport.request('activate_window', { windowId })
+    await this.input('activate_window', { windowId })
   }
 
   // ---------------------------------------------------------------- observe
 
   async observe(params: ObserveParams): Promise<Observation> {
-    return this.transport.request<Observation>('observe', params)
+    return this.request<Observation>('observe', params)
   }
 
   async waitForStable(params: WaitParams): Promise<Stability> {
-    return this.transport.request<Stability>('wait_for_stable', params)
+    return this.request<Stability>('wait_for_stable', params)
   }
 
   // ---------------------------------------------------------------- actions
 
   async click(params: ClickParams): Promise<Receipt> {
-    return this.transport.request<Receipt>('click', params)
+    try {
+      const receipt = await this.input<Receipt>('click', params)
+      if (!receipt || !['sent', 'not_sent', 'possibly_sent'].includes(receipt.dispatched)) {
+        throw new Error('helper returned an invalid click receipt')
+      }
+      return receipt
+    } catch (error) {
+      throw new ClickFailure(error)
+    }
   }
 
   async typeText(params: TypeParams): Promise<Receipt> {
-    return this.transport.request<Receipt>('type_text', params)
+    return this.input<Receipt>('type_text', params)
   }
 
   async pressKey(params: KeyParams): Promise<Receipt> {
-    return this.transport.request<Receipt>('press_key', params)
+    return this.input<Receipt>('press_key', params)
   }
 
   async scroll(params: ScrollParams): Promise<Receipt> {
-    return this.transport.request<Receipt>('scroll', params)
+    return this.input<Receipt>('scroll', params)
   }
 
   async setValue(params: SetValueParams): Promise<Receipt> {
-    return this.transport.request<Receipt>('set_value', params)
+    return this.input<Receipt>('set_value', params)
   }
 
   async drag(params: DragParams): Promise<Receipt> {
-    return this.transport.request<Receipt>('drag', params)
+    return this.input<Receipt>('drag', params)
   }
 
   async performSecondaryAction(params: SecondaryActionParams): Promise<Receipt> {
-    return this.transport.request<Receipt>('perform_secondary_action', params)
+    return this.input<Receipt>('perform_secondary_action', params)
   }
 
   async paste(params: PasteParams): Promise<Receipt> {
-    return this.transport.request<Receipt>('paste', params)
+    return this.input<Receipt>('paste', params)
   }
 
   // ---------------------------------------------------------------- audio
@@ -259,12 +312,12 @@ export class Session {
    * 录的是机器上所有正在播放的声音，不是某个应用的。同一时刻只有一路。
    */
   async startAudioRecording(params: AudioParams = {}): Promise<{ recording: boolean; maxDurationMs: number }> {
-    return this.transport.request('start_audio_recording', params)
+    return this.request('start_audio_recording', params)
   }
 
   /** 停止录制并返回 WAV。没有进行中的录制时报 `-32602`。 */
   async stopAudioRecording(): Promise<Audio> {
-    return this.transport.request<Audio>('stop_audio_recording')
+    return this.request<Audio>('stop_audio_recording')
   }
 
   // ---------------------------------------------------------------- desktop
@@ -273,7 +326,7 @@ export class Session {
    * 整桌面截图。`windows_desktop` 会话的入口，不做窗口裁剪。
    */
   async captureDesktop(params: DesktopCaptureParams = {}): Promise<Screenshot> {
-    return this.transport.request<Screenshot>('capture_desktop', params)
+    return this.request<Screenshot>('capture_desktop', params)
   }
 
   // ---------------------------------------------------------------- desktop input
@@ -285,59 +338,59 @@ export class Session {
    * 且坐标落在截图覆盖的屏幕区域内。
    */
   async desktopClick(params: DesktopPointParams): Promise<DesktopReceipt> {
-    return this.transport.request('desktop_click', params)
+    return this.input('desktop_click', params)
   }
 
   /** 把指针移到屏幕坐标。 */
   async desktopMove(params: DesktopPointParams): Promise<DesktopReceipt> {
-    return this.transport.request('desktop_move', params)
+    return this.input('desktop_move', params)
   }
 
   /** 在屏幕坐标处滚轮，`deltaX` / `deltaY` 单位是一格。 */
   async desktopScroll(
     params: DesktopPointParams & { deltaX?: number; deltaY?: number },
   ): Promise<DesktopReceipt> {
-    return this.transport.request('desktop_scroll', params)
+    return this.input('desktop_scroll', params)
   }
 
   /** 按顺序拖过 `path` 里的点。少于两个点会被拒绝。 */
   async desktopDrag(params: DesktopDragParams): Promise<DesktopReceipt> {
-    return this.transport.request('desktop_drag', params)
+    return this.input('desktop_drag', params)
   }
 
   /** 在屏幕坐标处按下鼠标键并保持。与 `desktopMouseUp` 配对。 */
   async desktopMouseDown(params: DesktopPointParams): Promise<DesktopReceipt> {
-    return this.transport.request('desktop_mouse_down', params)
+    return this.input('desktop_mouse_down', params)
   }
 
   /** 抬起鼠标键。位置就是当前光标位置。 */
   async desktopMouseUp(params: { button?: MouseButton } = {}): Promise<DesktopReceipt> {
-    return this.transport.request('desktop_mouse_up', params)
+    return this.input('desktop_mouse_up', params)
   }
 
   /** 桌面级逐字输入。 */
   async desktopTypeText(params: { text: string }): Promise<DesktopReceipt> {
-    return this.transport.request('desktop_type_text', params)
+    return this.input('desktop_type_text', params)
   }
 
   /** 桌面级按键或 `+` 分隔的组合键。 */
   async desktopPressKey(params: { key: string }): Promise<DesktopReceipt> {
-    return this.transport.request('desktop_press_key', params)
+    return this.input('desktop_press_key', params)
   }
 
   /** 经剪贴板粘贴。中文与 emoji 的长文本只能走这条通道。 */
   async desktopPaste(params: { text: string }): Promise<DesktopReceipt> {
-    return this.transport.request('desktop_paste', params)
+    return this.input('desktop_paste', params)
   }
 
   /** 取消进行中的桌面操作：松开可能还按着的鼠标键。 */
   async desktopCancel(): Promise<{ ok: boolean }> {
-    return this.transport.request('desktop_cancel', {})
+    return this.input('desktop_cancel', {})
   }
 
   /** 关闭桌面会话。`stopped` 表示本次会话是否因 Escape 中断而结束。 */
   async desktopClose(): Promise<{ ok: boolean; stopped: boolean }> {
-    return this.transport.request('desktop_close', {})
+    return this.input('desktop_close', {})
   }
 
   // ---------------------------------------------------------------- cursor
@@ -349,12 +402,12 @@ export class Session {
    * 调用方不需要在异常路径上补偿。
    */
   async suppressSystemCursor(): Promise<{ suppressed: boolean; childPid?: number }> {
-    return this.transport.request('suppress_system_cursor')
+    return this.request('suppress_system_cursor')
   }
 
   /** 复原系统光标。没有抑制过时是空操作。 */
   async restoreSystemCursor(): Promise<{ suppressed: boolean }> {
-    return this.transport.request('restore_system_cursor')
+    return this.request('restore_system_cursor')
   }
 
   // ---------------------------------------------------------------- overlay
@@ -366,12 +419,12 @@ export class Session {
    * 时模型仍然能操作，只是用户看不见代理在动。
    */
   async startOverlay(): Promise<{ overlay: boolean; pid: number; bounds: Bounds }> {
-    return this.transport.request('start_overlay')
+    return this.request('start_overlay')
   }
 
   /** 关闭覆盖层。 */
   async stopOverlay(): Promise<{ overlay: boolean }> {
-    return this.transport.request('stop_overlay')
+    return this.request('stop_overlay')
   }
 
   /** 移动自绘光标。`pulse` 为真时画一次点击波纹。 */
@@ -381,15 +434,19 @@ export class Session {
     pressed?: boolean
     pulse?: boolean
   }): Promise<{ overlay: boolean; x: number; y: number }> {
-    return this.transport.request('overlay_cursor', params)
+    return this.request('overlay_cursor', params)
   }
 
   /** 设置状态条文本。省略 `text` 隐藏状态条。 */
   async overlayPill(params: { text?: string } = {}): Promise<{ overlay: boolean; visible: boolean }> {
-    return this.transport.request('overlay_pill', params)
+    return this.request('overlay_pill', params)
   }
 
-  async dispose(): Promise<void> {
-    await this.transport.dispose()
+  dispose(): Promise<void> {
+    if (!this.closing) {
+      this.generation++
+      this.closing = this.transport.dispose()
+    }
+    return this.closing
   }
 }

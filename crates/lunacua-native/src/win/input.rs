@@ -156,16 +156,37 @@ pub fn foreground_window() -> HWND {
 /// 校验 `SendInput` 返回的事件数是否等于请求数。不相等说明有事件被系统
 /// 丢弃（通常是 UIPI 或完整性级别不匹配），此时结果不可知。
 fn send(inputs: &[INPUT]) -> Result<()> {
+    send_tracked(inputs, &mut HELD_BUTTONS.lock().unwrap())
+}
+
+// All SendInput calls from this executor pass through send_tracked. Only the
+// prefix accepted by Windows may contribute a button that cleanup has to lift.
+static HELD_BUTTONS: std::sync::Mutex<u8> = std::sync::Mutex::new(0);
+const BUTTONS: [MouseButton; 3] = [MouseButton::Left, MouseButton::Right, MouseButton::Middle];
+
+fn record_buttons(held: &mut u8, accepted: &[INPUT]) {
+    for input in accepted.iter().filter(|input| input.r#type == INPUT_MOUSE) {
+        // SAFETY: the input type selects the mouse arm of the INPUT union.
+        let flags = unsafe { input.Anonymous.mi.dwFlags };
+        for (index, button) in BUTTONS.iter().enumerate() {
+            if flags.contains(button.down_flag()) { *held |= 1 << index; }
+            if flags.contains(button.up_flag()) { *held &= !(1 << index); }
+        }
+    }
+}
+
+fn send_tracked(inputs: &[INPUT], held: &mut u8) -> Result<()> {
     if inputs.is_empty() {
         return Ok(());
     }
     // SAFETY: inputs 是连续的有效数组，长度与 sizeof(INPUT) 都由 Rust 保证。
     let sent = unsafe { SendInput(inputs, std::mem::size_of::<INPUT>() as i32) };
+    let code = unsafe { windows::Win32::Foundation::GetLastError().0 };
+    record_buttons(held, &inputs[..sent as usize]);
     if sent as usize == inputs.len() {
         Ok(())
     } else {
         // 本机实测：INPUT 结构体大小写错时 sent=0 且 GetLastError()=0。
-        let code = unsafe { windows::Win32::Foundation::GetLastError().0 };
         Err(Error::InputOutcomeUnknown {
             detail: format!(
                 "SendInput sent {sent} of {} events; GetLastError={code}",
@@ -492,17 +513,25 @@ pub fn send_escape() -> Result<()> {
     press_vk(VK_ESCAPE)
 }
 
-/// 无条件释放三个鼠标键。
-///
-/// `SendInput` 没有「查询当前按键状态」的通道，所以退出路径上只能无条件补发。
-/// 抬起未按下的键不会产生任何效果，代价是零。
+/// 仅抬起当前执行器已派发按下、尚未派发抬起的按钮。
 pub fn release_buttons() -> Result<()> {
-    let inputs = [
-        mouse_input(MOUSEEVENTF_LEFTUP, 0, 0, 0),
-        mouse_input(MOUSEEVENTF_RIGHTUP, 0, 0, 0),
-        mouse_input(MOUSEEVENTF_MIDDLEUP, 0, 0, 0),
-    ];
-    send(&inputs)
+    release_held(&mut HELD_BUTTONS.lock().unwrap())
+}
+
+/// 父进程监视线程与输入线程可以同时运行；持锁至退出，避免清理后再次按下。
+pub fn exit_releasing_buttons(status: i32) -> ! {
+    let mut held = HELD_BUTTONS.lock().unwrap();
+    if let Err(e) = release_held(&mut held) {
+        eprintln!("lunacua-helper: mouse cleanup failed: {}", e.message());
+    }
+    std::process::exit(status)
+}
+
+fn release_held(held: &mut u8) -> Result<()> {
+    let inputs: Vec<_> = BUTTONS.iter().enumerate()
+        .filter(|(index, _)| *held & (1 << index) != 0)
+        .map(|(_, button)| mouse_input(button.up_flag(), 0, 0, 0)).collect();
+    send_tracked(&inputs, held)
 }
 
 // ---------------------------------------------------------------- 剪贴板
@@ -649,6 +678,20 @@ pub fn close_handle(handle: windows::Win32::Foundation::HANDLE) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cleanup_owns_only_the_accepted_down_without_a_matching_up() {
+        let click = [
+            mouse_input(MOUSEEVENTF_MOVE, 0, 0, 0),
+            mouse_input(MOUSEEVENTF_RIGHTDOWN, 0, 0, 0),
+            mouse_input(MOUSEEVENTF_RIGHTUP, 0, 0, 0),
+        ];
+        for (accepted, expected) in [(0, 0), (1, 0), (2, 2), (3, 0)] {
+            let mut held = 0;
+            record_buttons(&mut held, &click[..accepted]);
+            assert_eq!(held, expected);
+        }
+    }
 
     #[test]
     fn input_struct_is_40_bytes_on_x64() {

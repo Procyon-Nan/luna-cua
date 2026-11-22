@@ -23,6 +23,7 @@
     "build": "tsc -p tsconfig.build.json",
     "typecheck": "tsc --noEmit",
     "probe": "tsx src/probe.ts",
+    "test:click": "npm run build && node --test test/click-receipt.test.mjs test/chatluna-window.test.mjs",
     "probe:tools": "tsx src/probe-tools.ts"
   },
   "keywords": [

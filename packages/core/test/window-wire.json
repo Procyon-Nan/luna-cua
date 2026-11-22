@@ -1,0 +1,11 @@
+{
+  "capabilities": { "protocolVersion": 2, "epoch": 1 },
+  "element": { "observationId": "v", "elementId": "entry" },
+  "pixel": { "observationId": "v", "screenshotId": "frame", "point": { "x": 5, "y": 2 } },
+  "invalid": [
+    { "point": { "x": 5, "y": 2 } },
+    { "elementId": "entry", "point": {} },
+    { "screenshotId": "frame", "point": { "x": 1.5, "y": 2 } },
+    { "screenshotId": "frame", "point": { "x": -1, "y": 2 } }
+  ]
+}

@@ -44,11 +44,12 @@ try {
   }
   assert(windows.length > 0, 'at least one window must be visible')
 
-  // 找一个能读出树的窗口。
-  const target = windows.find((w) => w.title.length > 0) ?? windows[0]!
+  const target = windows.find(w => w.focused && w.windowId === process.env.LUNA_PROBE_WINDOW_ID)
+  assert(target, 'Use a dedicated test desktop and set LUNA_PROBE_WINDOW_ID to its foreground test window')
   const observation = await session.observe({
     windowId: target.windowId,
     includeTree: true,
+    includeScreenshot: true,
     includeDocumentText: true,
   })
   line('observe', observation.observationId)
@@ -67,12 +68,14 @@ try {
   })
   line('wait_for_stable', stability)
 
-  // 坐标点击：窗口中心。
+  const firstShot = observation.screenshots?.[0]
+  assert(firstShot?.width && firstShot.height, 'click requires an observed image')
   const receipt = await session.click({
     observationId: observation.observationId,
+    screenshotId: firstShot.id,
     point: {
-      x: Math.floor(target.bounds.width / 2),
-      y: Math.floor(target.bounds.height / 3),
+      x: Math.floor(firstShot.width / 2),
+      y: Math.floor(firstShot.height / 3),
     },
   })
   line('click', receipt)
@@ -80,18 +83,21 @@ try {
   assert(receipt.route === 'send_input', 'point click must use send_input')
 
   // 派发事件必须与回执一一对应。
-  await new Promise((r) => setTimeout(r, 100))
+  // helper 先写本次派发事件再处理下一次查询；用查询回执作为读取事件的边界。
+  await session.listWindows()
   assert(dispatches.length === 1, 'exactly one dispatch event is expected')
   const event = dispatches[0] as { kind: string; windowId: string }
   assert(event.kind === 'click', 'event kind must be click')
   assert(event.windowId === target.windowId, 'event must name the target window')
 
   // 旧观察必须被拒。
-  const second = await session.observe({ windowId: target.windowId })
+  const second = await session.observe({ windowId: target.windowId, includeScreenshot: true })
+  const secondShot = second.screenshots?.[0]
+  assert(secondShot, 'the second observation requires an image')
   line('reobserve', second.observationId)
   let staleCode = 0
   try {
-    await session.click({ observationId: observation.observationId, point: { x: 10, y: 10 } })
+    await session.click({ observationId: observation.observationId, screenshotId: firstShot.id, point: { x: 10, y: 10 } })
   } catch (error) {
     staleCode = (error as { code?: number }).code ?? 0
   }
@@ -101,7 +107,7 @@ try {
   // 越界坐标必须被拒。
   let outsideCode = 0
   try {
-    await session.click({ observationId: second.observationId, point: { x: 99_999, y: 5 } })
+    await session.click({ observationId: second.observationId, screenshotId: secondShot.id, point: { x: 99_999, y: 5 } })
   } catch (error) {
     outsideCode = (error as { code?: number }).code ?? 0
   }
@@ -173,7 +179,7 @@ try {
   line('desktop', `${desktop.width}x${desktop.height} ${desktop.bytes} bytes`)
   assert(desktop.mediaType === 'image/jpeg', 'desktop screenshot must be JPEG')
   assert(desktop.width !== undefined && desktop.width <= 1024, 'desktop must respect maxWidth')
-  assert(desktop.originX !== undefined, 'desktop screenshot must report its screen origin')
+  assert(desktop.originX !== undefined && desktop.originY !== undefined, 'desktop screenshot must report its screen origin')
 
   // --- 桌面级坐标动作 ---
   // 前置：必须先有桌面截图。未知 id 一律被拒绝。
@@ -186,18 +192,11 @@ try {
   line('desktop action with an unknown screenshot', desktopNoShotCode)
   assert(desktopNoShotCode === ErrorCode.InvalidParams, 'an unknown screenshotId must be rejected')
 
-  const moved = await session.desktopMove({
-    point: { x: 100, y: 100 },
-    screenshotId: desktop.id,
-  })
-  line('desktop move', moved)
-  assert(moved.dispatched === 'sent', 'desktop move must report dispatched input')
-
   // 超出截图覆盖范围的点必须被拒绝。
   let outsideShotCode = 0
   try {
     await session.desktopClick({
-      point: { x: 10_000, y: 10 },
+      point: { x: desktop.originX - 1, y: desktop.originY },
       screenshotId: desktop.id,
     })
   } catch (error) {
@@ -209,27 +208,6 @@ try {
     'a point outside the shot must be rejected',
   )
 
-  // --- 桌面原语：按下/抬起、路径拖拽、按钮别名 ---
-  // 按下与抬起分开，是为了让「拖到一半截图」成为可能。这里只验证它们各自
-  // 派发了，不验证拖拽效果——那取决于桌面上的东西。
-  const down = await session.desktopMouseDown({
-    point: { x: 100, y: 100 },
-    screenshotId: desktop.id,
-  })
-  assert(down.dispatched === 'sent', 'mouse down must be dispatched')
-  const up = await session.desktopMouseUp()
-  assert(up.dispatched === 'sent', 'mouse up must be dispatched')
-  line('desktop mouse down/up', `${down.dispatched} / ${up.dispatched}`)
-
-  // 单字母按钮别名是 Sky 的正式取值。
-  const aliasDown = await session.desktopMouseDown({
-    point: { x: 100, y: 100 },
-    screenshotId: desktop.id,
-    button: 'l',
-  })
-  assert(aliasDown.dispatched === 'sent', 'the "l" alias must be accepted')
-  await session.desktopMouseUp({ button: 'l' })
-
   // 一个点的拖拽没有意义，必须在客户端就被拒绝。
   let shortPathCode = 0
   try {
@@ -240,17 +218,16 @@ try {
   line('desktop drag with one point', shortPathCode)
   assert(shortPathCode === ErrorCode.InvalidParams, 'a one-point drag must be rejected')
 
-  // 路径拖拽：走一段再回来，落点与起点相同，不影响桌面状态。
-  const dragged = await session.desktopDrag({
-    path: [
-      { x: 100, y: 100 },
-      { x: 140, y: 100 },
-      { x: 100, y: 100 },
-    ],
-    screenshotId: desktop.id,
-  })
-  assert(dragged.dispatched === 'sent', 'a path drag must be dispatched')
-  line('desktop path drag', dragged.dispatched)
+  // 全桌面输入使用屏幕坐标，不受窗口目标约束。仅在专用测试桌面显式运行。
+  if (process.env.LUNA_PROBE_FULL_DESKTOP === '1') {
+    const point = { x: desktop.originX + 10, y: desktop.originY + 10 }
+    const start = { point, screenshotId: desktop.id }
+    assert((await session.desktopMove(start)).dispatched === 'sent', 'desktop move')
+    assert((await session.desktopMouseDown({ ...start, button: 'l' })).dispatched === 'sent', 'desktop down')
+    assert((await session.desktopMouseUp({ button: 'l' })).dispatched === 'sent', 'desktop up')
+    const drag = await session.desktopDrag({ screenshotId: desktop.id, path: [point, { x: point.x + 5, y: point.y }, point] })
+    assert(drag.dispatched === 'sent', 'desktop drag')
+  }
 
   // --- 选中元素 ---
   // 记事本没有选区；只有桌面上存在多选控件时才断言。构造一个测试窗口：
@@ -376,18 +353,19 @@ try {
     'browsers must be allowed by default',
   )
 
-  const approvalWindow = (await session.listWindows())[0]
-  assert(approvalWindow, 'a window is needed for the policy block')
-  const approvalObs = await session.observe({ windowId: approvalWindow.windowId })
+  const policyTarget = async () => {
+    const obs = await session.observe({ windowId: target.windowId, includeScreenshot: true, includeTree: false })
+    const shot = obs.screenshots?.[0]
+    assert(shot?.width && shot.height, 'policy check requires a current screenshot of the fixture')
+    return { observationId: obs.observationId, screenshotId: shot.id,
+      point: { x: Math.floor(shot.width / 2), y: Math.floor(shot.height / 3) } }
+  }
 
   await session.setPolicy({ defaultAppAccess: 'approve' })
   let approvalCode = 0
   let approvalApp = ''
   try {
-    await session.click({
-      observationId: approvalObs.observationId,
-      point: { x: 200, y: 200 },
-    })
+    await session.click(await policyTarget())
   } catch (error) {
     const e = error as { code?: number; data?: { approvalRequest?: { app: string } } }
     approvalCode = e.code ?? 0
@@ -402,20 +380,14 @@ try {
   // 默认策略 `allowPersistentApproval = false`，请求持久审批会被降级。
   assert(granted.downgraded === true, 'persistent approval must be downgraded by default')
 
-  const afterApproval = await session.click({
-    observationId: approvalObs.observationId,
-    point: { x: 200, y: 200 },
-  })
+  const afterApproval = await session.click(await policyTarget())
   line('click after approval', afterApproval.dispatched)
   assert(afterApproval.dispatched === 'sent', 'an approved app must be allowed through')
 
   await session.setPolicy({ defaultAppAccess: 'deny' })
   let deniedCode = 0
   try {
-    await session.click({
-      observationId: approvalObs.observationId,
-      point: { x: 200, y: 200 },
-    })
+    await session.click(await policyTarget())
   } catch (error) {
     deniedCode = (error as { code?: number }).code ?? 0
   }
@@ -425,10 +397,7 @@ try {
   await session.setPolicy({ enabled: false })
   let disabledCode = 0
   try {
-    await session.click({
-      observationId: approvalObs.observationId,
-      point: { x: 200, y: 200 },
-    })
+    await session.click(await policyTarget())
   } catch (error) {
     disabledCode = (error as { code?: number }).code ?? 0
   }
