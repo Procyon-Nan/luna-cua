@@ -1,0 +1,5 @@
+{
+  "name": "luna-cua-workspace",
+  "private": true,
+  "workspaces": ["packages/*"]
+}

@@ -24,12 +24,30 @@ crates/lunacua-native (Rust)    UIA / WGC / SendInput / WASAPI / DComp
 
 ```bash
 cargo build --release
-cd packages/core && npm install && npm run build
+npm ci
+# 在已安装 ChatLuna v2 的开发环境中，让 packages/core 可解析下述宿主依赖，再运行：
+npm run build --workspace @lunacua/core
 ```
 
 `npm run build` 产出 `packages/core/lib/`，这是其他包依赖本包的入口。Rust
 产物：`target/release/lunacua-helper.exe`、`target/release/lunacua-overlay.exe`
 （覆盖层与 helper 同目录，helper 按相对路径拉起它）。
+
+从源码构建核心包时，需要可解析的 ChatLuna v2 `@chatluna/agent`、`@chatluna/tool`、`@chatluna/schema` 和 `cordis`。本地模板项目使用开发链接提供这些类型；消费已打好的协议 SDK 不需要安装 ChatLuna。
+
+## Windows x64 安装包
+
+在 Windows 的仓库根目录打包：
+
+```bash
+mkdir -p target/npm/packages
+npm pack --workspace @lunacua/win32-x64 --pack-destination target/npm/packages
+npm pack --workspace @lunacua/core --pack-destination target/npm/packages
+```
+
+平台包按固定的 MSVC x64 目标和 Cargo.lock 构建，包含同目录的 helper 和覆盖层。核心包通过精确版本的可选依赖选取平台包；发布顺序是先平台包，后核心包。Windows x64 用户安装核心包时保留 npm 可选依赖即可。开发时可显式设置 `LUNA_HELPER_BIN`；路径无效会报错。macOS 尚无平台包。
+
+在仓库外新建 npm 项目，用 `npm install --ignore-scripts` 安装两个本地 tarball。将[安装验收脚本](scripts/probe-installed.mjs)复制到该项目，清除 `LUNA_HELPER_BIN` 与 `NODE_PATH` 后运行 `node probe-installed.mjs`。脚本核对握手和窗口枚举，短暂取得桌面租约，由 helper 启停覆盖层并检查子进程已退出。请在桌面未被其他回合占用时运行。
 
 ## 验证
 
@@ -47,7 +65,7 @@ LUNA_HELPER_BIN=../../target/release/lunacua-helper.exe npm run probe:tools  # �
 ```ts
 import * as computerUse from '@lunacua/core/chatluna'
 
-ctx.plugin(computerUse, { binaryPath: '/path/to/lunacua-helper.exe' })
+ctx.plugin(computerUse)
 ```
 
 `@chatluna/tool` 与 `@chatluna/schema` 是 optional peer 依赖。只用协议层的

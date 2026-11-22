@@ -232,27 +232,9 @@ fn start_event_reader(
     });
 }
 
-/// 默认路径：优先同目录（发布布局），再向上两级（`cargo` 把示例放在
-/// `target/<profile>/examples/`，同 profile 的二进制在 `target/<profile>/`）。
+/// 发布包中的 helper 与覆盖层共用一个目录。
 fn default_binary() -> Result<std::path::PathBuf, String> {
-    let name = "lunacua-overlay.exe";
-    let current = std::env::current_exe().map_err(|e| format!("resolve overlay exe path: {e}"))?;
-    let dir = current.parent().ok_or("executable has no parent directory")?;
-    let candidates = [
-        dir.join(name),
-        dir.parent().map(|p| p.join(name)).unwrap_or_default(),
-    ];
-    for candidate in &candidates {
-        if candidate.is_file() {
-            return Ok(candidate.clone());
-        }
-    }
-    let tried = candidates
-        .iter()
-        .map(|path| path.display().to_string())
-        .collect::<Vec<_>>()
-        .join(", ");
-    Err(format!(
-        "overlay binary not found (tried {tried}); build it with \"cargo build --release\""
-    ))
+    std::env::current_exe()
+        .map(|exe| exe.with_file_name("lunacua-overlay.exe"))
+        .map_err(|e| format!("resolve overlay exe path: {e}"))
 }

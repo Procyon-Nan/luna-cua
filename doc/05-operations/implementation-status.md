@@ -1,10 +1,14 @@
 # luna-cua 实现状态
 
-最后核对：2026-11-22
+最后核对：2026-11-23
 
 当前 ChatLuna 工具为 `computer_run`。Windows 的独占、持久 JS 和点击链路见[改造清单](../02-design/luna-cua-rework.md)；下列记录保留当时版本与探针的验证条件。
 
-## 构建
+## Windows x64 分发验收
+
+在仓库外的新 npm 项目中仅指定核心包 tarball，以本地 registry 提供平台包元数据。禁用安装脚本后，npm 按可选依赖安装了与本次打包 SHA-512 一致的 `@lunacua/win32-x64@0.1.0`。未设置 helper 路径或 NODE_PATH，安装目录内的 helper 返回协议 2、桌面独占和观察绑定动作能力，并枚举到 5 个窗口。通过 SDK 启动覆盖层、取得就绪后的子进程 PID，停止后确认该进程已退出。未向桌面投递输入。[复验入口](../../scripts/probe-installed.mjs)。
+
+## 历史构建记录（2026-11-22）
 
 ```
 cargo build --release                            # 无警告
@@ -19,8 +23,7 @@ cd packages/core && npm run build                # 产出 lib/
 本机的 ChatLuna 工作区里，`packages/core/node_modules/@chatluna/*` 与 `cordis`、
 `schemastery`，以及 LivingFairy 的 `node_modules/@lunacua/core`，都是手工建的符号
 链接，**只为类型检查与实际运行提供解析路径**，不是 `package.json` 声明的依赖。
-正式分发要么发布 `@lunacua/core` 到 npm，要么在 LivingFairy 的 `package.json`
-里声明 workspace 依赖。
+当前 Windows 的安装包和验收记录见上节。
 
 `tsc` 用 `moduleResolution: Bundler` 而不是 `NodeNext`：`@chatluna/tool` 的
 `lib/index.d.ts` 里 `export * from './types'` 没有扩展名，`NodeNext` 下这些再导出

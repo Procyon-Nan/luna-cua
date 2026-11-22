@@ -23,7 +23,7 @@
 | 8 | 【读到】[观察注册表](../../crates/lunacua-native/src/win/registry.rs) 从 1 分配 ID；[协议编码与会话结束](../../crates/lunacua-helper/src/protocol.rs) 使用不含世代的编号，结束时的 prune 保留各窗口最新记录。 | 用不同世代、相同序号验证旧句柄必定失效；会话结束后不能继续消费该会话的观察。 |
 | 9 | 【读到】[桌面动作](../../crates/lunacua-helper/src/protocol.rs) 更新本地覆盖层，未产生窗口动作已有的派发事件；[工具探针](../../packages/core/src/probe-tools.ts) 对事件数的断言允许零条。 | 宿主订阅不到部分实际动作。分别对窗口和整屏动作核对事件数量、目标及落点，覆盖点击和拖动。 |
 | 10 | 【读到】[service 启动握手](../../packages/core/src/service.ts) 完成后才接管 Session。 | 握手失败或期间卸载时，在途 helper 缺少统一回收。验收失败、重试及卸载路径均无遗留进程。 |
-| 11 | 【实测】[npm 清单](../../packages/core/package.json) 试打包包含 20 个文件、0 个 exe；[默认定位](../../packages/core/src/locate.ts) 查包内 bin 或仓库 target。【读到】[锁文件](../../packages/core/package-lock.json) 与当前清单依赖声明不同。 | 以不共享开发机链接、target 或 node_modules 的干净安装为准，验证编译、helper 和 overlay 启动。 |
+| 11 | 【实测】当时的 [npm 清单](../../packages/core/package.json) 试打包包含 20 个文件、0 个 exe；默认定位查包内 bin 或仓库 target。当时的锁文件与清单依赖声明不同。 | Windows x64 后续结果见[安装验收记录](implementation-status.md)。 |
 
 **平台范围。** [native crate](../../crates/lunacua-native/src/lib.rs) 仅在 Windows 编译，与项目的 Windows 首版范围一致。LivingFairy 的双平台目标仍需 macOS 后端及单独验收。
 

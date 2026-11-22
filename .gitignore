@@ -1,6 +1,7 @@
 /target
 /.codegraph/
 /packages/core/lib/
+/packages/win32-x64/bin/
 __pycache__/
 *.pyc
 node_modules

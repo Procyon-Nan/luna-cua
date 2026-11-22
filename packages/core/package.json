@@ -20,6 +20,7 @@
     "lib"
   ],
   "scripts": {
+    "prepack": "node scripts/clean.mjs && npm run build",
     "build": "tsc -p tsconfig.build.json",
     "typecheck": "tsc --noEmit",
     "probe": "tsx src/probe.ts",
@@ -37,6 +38,9 @@
     "@types/node": "^22.10.2",
     "tsx": "^4.23.15",
     "typescript": "^5.7.2"
+  },
+  "optionalDependencies": {
+    "@lunacua/win32-x64": "0.1.0"
   },
   "peerDependencies": {
     "@chatluna/schema": "^2.0.0-alpha.0",

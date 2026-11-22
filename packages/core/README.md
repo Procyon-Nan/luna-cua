@@ -6,6 +6,8 @@ luna-cua 的 TypeScript 侧：协议、会话、服务与 ChatLuna 工具。
 `@lunacua/core/chatluna` 子路径里，`@chatluna/tool` 与 `@chatluna/schema`
 是 optional peer 依赖：只用协议层的宿主不会加载它们。
 
+Windows x64 的 helper 和覆盖层由同版本的 `@lunacua/win32-x64` 随 npm 可选依赖安装。保持可选依赖启用即可；开发机指定其他构建时设置 `LUNA_HELPER_BIN` 或适配器的 `binaryPath`。核心包不从仓库 `target` 目录自动选取可执行文件。macOS 尚无平台包。
+
 窗口 SDK 使用协议 2。调用 `session.start()` 后从 `await session.windows()` 的实际结果选出窗口；用 `await window.observe({tree: true, screenshot: true})` 返回的 view 读取 `view.observation`。元素点击传 `view.click({element: id})`，其中 id 是这次观察返回的控件 ID；图像点击传 `view.click({x, y})`，单位是输出截图像素。切换窗口须显式激活；每次投递后重新观察。收到 `possibly_sent` 时先读回业务状态，禁止自动重发。
 
 在仓库根运行 `node scripts/probe-window-click.mjs --check` 可离线检查测试夹具。专用 Windows 测试桌面上的交互步骤见该脚本的 `--help`。
@@ -24,7 +26,7 @@ luna-cua 的 TypeScript 侧：协议、会话、服务与 ChatLuna 工具。
 ```ts
 import * as computerUse from '@lunacua/core/chatluna'
 
-ctx.plugin(computerUse, { binaryPath: '.../lunacua-helper.exe' })
+ctx.plugin(computerUse)
 ```
 
 通过 `ctx.plugin` 加载后，工具服务注册一个 `computer_run({code})`。首次调用取得桌面所有权；同回合的后续调用复用该 QuickJS 环境。示例中的三行可分三次调用：

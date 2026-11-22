@@ -4,6 +4,8 @@
 
 2026-11-22：Windows 的持久 JS 已接通枚举、显式切窗、观察、点击、文字输入、按键、滚动、拖动和读回。真实 helper 已核对能力握手、跨进程独占和无效输入拒绝；四类新增动作的 JS 调用、参数及读回由协议夹具验证。真实 Windows 控件写入与跨窗业务验收、整屏动作迁移、macOS 后端及平台分发尚待完成。
 
+2026-11-23：Windows x64 已建立独立 npm 平台包，见[安装验收记录](../05-operations/implementation-status.md)。macOS 后端与跨窗口写入仍待验收。
+
 | 顺序 | 改哪里 | 具体改动及交付条件 |
 |---|---|---|
 | 1. 协议与平台边界 | [helper 协议](../../crates/lunacua-helper/src/protocol.rs)、[TS 协议类型](../../packages/core/src/types.ts)、[会话客户端](../../packages/core/src/session.ts) | 从直接导入 HWND、UIA 和 Windows 截图器的 RPC 方法里拆出与操作系统无关的会话、窗口引用、观察、动作回执。规定 helper 握手返回协议版本与能力，版本不匹配在首次输入前失败。保留 [transport.ts](../../packages/core/src/transport.ts) 的帧传输。交付一组两端共用的协议样例：同一观察的树/图、过期观察、投递前拒绝、部分输入后断连。 |

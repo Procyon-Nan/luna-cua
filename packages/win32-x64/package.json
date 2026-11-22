@@ -1,0 +1,13 @@
+{
+  "name": "@lunacua/win32-x64",
+  "version": "0.1.0",
+  "description": "Windows x64 native executables for luna-cua",
+  "license": "MIT",
+  "os": ["win32"],
+  "cpu": ["x64"],
+  "exports": { "./helper": "./bin/lunacua-helper.exe" },
+  "files": ["bin/lunacua-helper.exe", "bin/lunacua-overlay.exe"],
+  "scripts": {
+    "prepack": "node scripts/prepack.mjs"
+  }
+}

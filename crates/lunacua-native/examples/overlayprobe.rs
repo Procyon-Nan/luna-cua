@@ -28,7 +28,10 @@ fn main() {
     let _ = lunacua_native::win::dpi::init_dpi_awareness();
 
     let started = Instant::now();
-    let mut overlay = match Overlay::spawn(None) {
+    // Cargo 将示例放在 <profile>/examples/，覆盖层放在 <profile>/。
+    let exe = std::env::current_exe().expect("locate Cargo example");
+    let binary = exe.ancestors().nth(2).expect("Cargo profile directory").join("lunacua-overlay.exe");
+    let mut overlay = match Overlay::spawn(Some(binary)) {
         Ok(overlay) => overlay,
         Err(e) => {
             println!("spawn failed: {e}");
