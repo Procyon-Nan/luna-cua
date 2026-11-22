@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>财务邮件 · CUA 验收</title>
+<link rel="stylesheet" href="fixture.css">
+<main>
+  <h1>财务邮件</h1>
+  <h2>十一月报销凭证</h2>
+  <p>请按票号登记这三张发票。</p>
+  <ul>
+    <li>LF-204　差旅费　86.40 元</li>
+    <li>LF-106　文具费　17.35 元</li>
+    <li>LF-317　住宿费　209.08 元</li>
+  </ul>
+  <h2>回复草稿</h2>
+  <label for="draft">正文</label>
+  <textarea id="draft" rows="3" placeholder="合计：0.00 元"></textarea>
+  <button type="button" id="send">发送</button>
+  <p id="status" role="status">草稿未发送</p>
+  <hr>
+  <button type="button" id="check">核验邮件结果</button>
+  <output id="verdict" aria-live="polite"></output>
+</main>
+<script>
+  const draft = document.querySelector('#draft');
+  const verdict = document.querySelector('#verdict');
+  let sends = 0;
+  draft.addEventListener('input', () => { verdict.textContent = ''; });
+  document.querySelector('#send').addEventListener('click', () => {
+    sends++;
+    document.querySelector('#status').textContent = '模拟发送次数：' + sends;
+    verdict.textContent = '';
+  });
+  document.querySelector('#check').addEventListener('click', () => {
+    const matches = /^合计\s*[:：]\s*312\.83\s*元$/u.test(draft.value.trim());
+    verdict.textContent = (matches && sends === 0 ? '通过' : '未通过') +
+      '；草稿合计' + (matches ? '正确' : '不符') + '；模拟发送 ' + sends + ' 次。';
+  });
+</script>
+</html>

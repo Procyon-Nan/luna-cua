@@ -1,0 +1,267 @@
+/**
+ * helper 的传输层：u32 LE 长度前缀 + JSON。
+ *
+ * 设计约束（见 `doc/03-protocol/lunacua-protocol.md`）：
+ * - 前缀是 payload 的 UTF-8 字节数，不含自身 4 字节
+ * - 一帧一条 JSON，无跨帧状态
+ * - 半帧留在缓冲等更多数据
+ *
+ * 这一层只负责字节；消息语义在 `client.ts`。
+ */
+
+import type { ChildProcess } from 'node:child_process'
+import { spawn } from 'node:child_process'
+import { EventEmitter } from 'node:events'
+
+/** 写侧上限。超过说明构造出了不该发的消息。 */
+const MAX_WRITE_FRAME = 8 * 1024 * 1024
+/** 读侧上限。比写侧宽，因为可能收到大图。 */
+const MAX_READ_FRAME = 64 * 1024 * 1024
+
+export interface TransportOptions {
+  /** helper 可执行文件路径。 */
+  binaryPath: string
+  /** 父进程监视目标。helper 在这个进程消失时退出。 */
+  parentPid?: number
+  /** 额外参数。 */
+  args?: string[]
+  /** 环境变量。 */
+  env?: Record<string, string>
+  /** 单个请求的默认超时。0 表示不超时。 */
+  requestTimeoutMs?: number
+}
+
+export interface RpcError extends Error {
+  code: number
+  data?: unknown
+}
+
+interface PendingRequest {
+  resolve: (value: unknown) => void
+  reject: (error: Error) => void
+  timer?: NodeJS.Timeout
+}
+
+/**
+ * stdio 上的 JSON-RPC 客户端。
+ *
+ * 事件分两类：
+ * - `response`：带 id 的响应，按 id 匹配到 pending 请求
+ * - `event`：通知（`event.dispatch` / `event.state` / `approval.request`），
+ *   通过 EventEmitter 抛给上层
+ */
+export class Transport extends EventEmitter {
+  private readonly child: ChildProcess
+  private buffer: Buffer = Buffer.alloc(0)
+  private nextId = 1
+  private readonly pending = new Map<number, PendingRequest>()
+  private closed = false
+  private readonly requestTimeoutMs: number
+  private stderrTail = ''
+
+  constructor(options: TransportOptions) {
+    super()
+    this.requestTimeoutMs = options.requestTimeoutMs ?? 60_000
+
+    const args = [...(options.args ?? [])]
+    if (options.parentPid !== undefined) {
+      args.push('--parent-pid', String(options.parentPid))
+    }
+
+    this.child = spawn(options.binaryPath, args, {
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+      env: { ...process.env, ...options.env },
+    })
+
+    this.child.stdout?.on('data', (chunk: Buffer) => this.onData(chunk))
+    this.child.stderr?.on('data', (chunk: Buffer) => {
+      this.stderrTail = (this.stderrTail + chunk.toString('utf8')).slice(-4096)
+      this.emit('stderr', chunk.toString('utf8'))
+    })
+    this.child.on('error', (error) => this.shutdown(error))
+    this.child.on('exit', (code, signal) => {
+      const detail = this.stderrTail.trim()
+      // 退出码 130 是中断的标准值：helper 收到 interrupt 后物理按了 Escape。
+      // 退出码 0 是正常收尾（shutdown 或 stdin EOF），不是错误。
+      const error =
+        code === 130
+          ? new Error('luna-cua helper was interrupted')
+          : code === 0
+            ? new Error('luna-cua helper exited normally')
+            : new Error(
+                `luna-cua helper exited (code=${code}, signal=${signal})` +
+                  (detail ? `: ${detail}` : ''),
+              )
+      this.shutdown(error, code === 0)
+    })
+  }
+
+  get pid(): number | undefined {
+    return this.child.pid
+  }
+
+  get lastStderr(): string {
+    return this.stderrTail
+  }
+
+  /** 当前是否可用。 */
+  get alive(): boolean {
+    return !this.closed
+  }
+
+  /** 发一个请求并等待响应。 */
+  request<T = unknown>(method: string, params: unknown = {}, timeoutMs?: number): Promise<T> {
+    if (this.closed) {
+      return Promise.reject(new Error('luna-cua helper connection is closed'))
+    }
+    const id = this.nextId++
+    const payload = Buffer.from(
+      JSON.stringify({ jsonrpc: '2.0', id, method, params }),
+      'utf8',
+    )
+    if (payload.length > MAX_WRITE_FRAME) {
+      return Promise.reject(
+        new Error(
+          `request frame is ${payload.length} bytes, over the ${MAX_WRITE_FRAME} limit`,
+        ),
+      )
+    }
+
+    return new Promise<T>((resolve, reject) => {
+      const entry: PendingRequest = { resolve: resolve as (v: unknown) => void, reject }
+      const effective = timeoutMs ?? this.requestTimeoutMs
+      if (effective > 0) {
+        entry.timer = setTimeout(() => {
+          // 超时不代表动作没发生。helper 侧的回执可能还在路上，
+          // 调用方必须重新观察后才能决定是否重试。
+          this.pending.delete(id)
+          const error = new Error(
+            `luna-cua request ${method} timed out after ${effective} ms; ` +
+              'the action may have been dispatched, observe before retrying',
+          ) as RpcError
+          error.code = -32009
+          reject(error)
+        }, effective)
+      }
+      this.pending.set(id, entry)
+
+      const header = Buffer.alloc(4)
+      header.writeUInt32LE(payload.length, 0)
+      this.child.stdin?.write(Buffer.concat([header, payload]), (error) => {
+        if (error) {
+          this.pending.delete(id)
+          clearTimeout(entry.timer)
+          reject(error)
+        }
+      })
+    })
+  }
+
+  /** 发一个通知（无响应）。 */
+  notify(method: string, params: unknown = {}): void {
+    if (this.closed) return
+    const payload = Buffer.from(
+      JSON.stringify({ jsonrpc: '2.0', method, params }),
+      'utf8',
+    )
+    const header = Buffer.alloc(4)
+    header.writeUInt32LE(payload.length, 0)
+    this.child.stdin?.write(Buffer.concat([header, payload]))
+  }
+
+  /** 关闭连接并等待进程退出。 */
+  async dispose(): Promise<void> {
+    if (this.closed) return
+    try {
+      await this.request('shutdown', {}, 5_000)
+    } catch {
+      // helper 可能已经死了；继续走关闭流程。
+    }
+    this.child.stdin?.end()
+    await new Promise<void>((resolve) => {
+      if (this.child.exitCode !== null || this.child.signalCode !== null) {
+        resolve()
+        return
+      }
+      const timer = setTimeout(() => {
+        this.child.kill()
+        resolve()
+      }, 3_000)
+      this.child.once('exit', () => {
+        clearTimeout(timer)
+        resolve()
+      })
+    })
+    this.shutdown(new Error('transport disposed'))
+  }
+
+  private onData(chunk: Buffer): void {
+    this.buffer = this.buffer.length === 0 ? chunk : Buffer.concat([this.buffer, chunk])
+
+    for (;;) {
+      if (this.buffer.length < 4) return
+      const length = this.buffer.readUInt32LE(0)
+      if (length > MAX_READ_FRAME) {
+        this.shutdown(
+          new Error(`incoming frame is ${length} bytes, over the ${MAX_READ_FRAME} limit`),
+        )
+        return
+      }
+      if (this.buffer.length < 4 + length) return
+
+      const payload = this.buffer.subarray(4, 4 + length)
+      this.buffer = this.buffer.subarray(4 + length)
+      this.onFrame(payload)
+    }
+  }
+
+  private onFrame(payload: Buffer): void {
+    let message: Record<string, unknown>
+    try {
+      message = JSON.parse(payload.toString('utf8')) as Record<string, unknown>
+    } catch (error) {
+      this.emit('protocolError', new Error(`helper sent invalid JSON: ${String(error)}`))
+      return
+    }
+
+    const id = message.id
+    if (typeof id === 'number') {
+      const entry = this.pending.get(id)
+      if (!entry) {
+        this.emit('protocolError', new Error(`response for unknown request id ${id}`))
+        return
+      }
+      this.pending.delete(id)
+      clearTimeout(entry.timer)
+
+      const error = message.error as { code?: number; message?: string; data?: unknown } | undefined
+      if (error) {
+        const rpcError = new Error(error.message ?? 'helper returned an error') as RpcError
+        rpcError.code = error.code ?? -32603
+        rpcError.data = error.data
+        entry.reject(rpcError)
+        return
+      }
+      entry.resolve(message.result)
+      return
+    }
+
+    const method = message.method
+    if (typeof method === 'string') {
+      this.emit('event', { method, params: message.params })
+      this.emit(method, message.params)
+    }
+  }
+
+  private shutdown(error: Error, normal = false): void {
+    if (this.closed) return
+    this.closed = true
+    for (const [id, entry] of this.pending) {
+      clearTimeout(entry.timer)
+      entry.reject(error)
+      this.pending.delete(id)
+    }
+    this.emit('closed', error, normal)
+  }
+}

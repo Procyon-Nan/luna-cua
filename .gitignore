@@ -1,0 +1,8 @@
+/target
+/.codegraph/
+/packages/core/lib/
+__pycache__/
+*.pyc
+node_modules
+*.log
+.DS_Store

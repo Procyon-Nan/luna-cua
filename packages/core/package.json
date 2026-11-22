@@ -1,0 +1,54 @@
+{
+  "name": "@lunacua/core",
+  "version": "0.1.0",
+  "description": "luna-cua computer-use transport and session client",
+  "type": "module",
+  "main": "./lib/index.js",
+  "types": "./lib/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./lib/index.d.ts",
+      "default": "./lib/index.js"
+    },
+    "./chatluna": {
+      "types": "./lib/chatluna/index.d.ts",
+      "default": "./lib/chatluna/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "lib"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit",
+    "probe": "tsx src/probe.ts",
+    "probe:tools": "tsx src/probe-tools.ts"
+  },
+  "keywords": [
+    "computer-use",
+    "chatluna",
+    "cordis"
+  ],
+  "license": "MIT",
+  "devDependencies": {
+    "@types/node": "^22.10.2",
+    "tsx": "^4.23.15",
+    "typescript": "^5.7.2"
+  },
+  "peerDependencies": {
+    "@chatluna/tool": "^2.0.0-alpha.0",
+    "@chatluna/schema": "^2.0.0-alpha.0"
+  },
+  "peerDependenciesMeta": {
+    "@chatluna/tool": {
+      "optional": true
+    },
+    "@chatluna/schema": {
+      "optional": true
+    }
+  },
+  "dependencies": {
+    "schemastery": "^3.18.0"
+  }
+}

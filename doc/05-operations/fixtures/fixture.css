@@ -1,0 +1,9 @@
+html { font: 17px/1.55 system-ui, sans-serif; color: #1c2833; background: white; }
+main { margin: 2rem auto; padding: 0 1rem; max-width: 42rem; }
+input, textarea, button { font: inherit; padding: .25rem .5rem; }
+textarea, output { display: block; margin: .5rem 0; }
+textarea { width: min(30rem, 90%); }
+table { border-collapse: collapse; }
+th, td { padding: .35rem; text-align: left; border-bottom: 1px solid #aaa; }
+input { width: 6rem; }
+output { font-weight: bold; }

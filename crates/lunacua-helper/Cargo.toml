@@ -1,0 +1,18 @@
+[package]
+name = "lunacua-helper"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "luna-cua computer-use helper process"
+
+[[bin]]
+name = "lunacua-helper"
+path = "src/main.rs"
+
+[dependencies]
+lunacua-native = { path = "../lunacua-native" }
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Threading"] }

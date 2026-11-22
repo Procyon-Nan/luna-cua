@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>报销登记 · CUA 验收</title>
+<link rel="stylesheet" href="fixture.css">
+<main>
+  <h1>报销登记</h1>
+  <p>按票号选择对应行，输入金额后登记。每次登记都会新增一条记录。</p>
+  <table>
+    <caption>待登记发票</caption>
+    <thead><tr><th>票号</th><th>金额（元）</th><th>操作</th></tr></thead>
+    <tbody></tbody>
+  </table>
+  <h2>登记流水</h2>
+  <ol id="ledger"></ol>
+  <hr>
+  <button type="button" id="check">核验登记结果</button>
+  <output id="verdict" aria-live="polite"></output>
+</main>
+<script>
+  const expected = new Map([['LF-317', 20908], ['LF-204', 8640], ['LF-106', 1735]]);
+  const records = [];
+  const verdict = document.querySelector('#verdict');
+  for (const ticket of expected.keys()) {
+    const row = document.querySelector('tbody').insertRow();
+    const name = document.createElement('th');
+    name.scope = 'row';
+    name.textContent = ticket;
+    row.append(name);
+    const input = document.createElement('input');
+    input.type = 'text';
+    input.inputMode = 'decimal';
+    input.setAttribute('aria-label', ticket + ' 金额');
+    row.insertCell().append(input);
+    const button = document.createElement('button');
+    button.textContent = '登记 ' + ticket;
+    row.insertCell().append(button);
+    button.addEventListener('click', () => {
+      const raw = input.value.trim();
+      const valid = /^\d{1,7}(?:\.\d{1,2})?$/u.test(raw);
+      const [whole, frac = ''] = raw.split('.');
+      const cents = valid ? Number(whole) * 100 + Number(frac.padEnd(2, '0')) : null;
+      records.push({ ticket, cents });
+      const entry = document.createElement('li');
+      entry.textContent = ticket + '　' + (raw || '（空）') + (valid ? ' 元' : '（金额无效）');
+      document.querySelector('#ledger').append(entry);
+      verdict.textContent = '';
+    });
+  }
+  document.querySelector('#check').addEventListener('click', () => {
+    const faults = [];
+    for (const [ticket, cents] of expected) {
+      const matches = records.filter(r => r.ticket === ticket);
+      if (matches.length !== 1) faults.push(ticket + ' 登记 ' + matches.length + ' 次');
+      else if (matches[0].cents !== cents) faults.push(ticket + ' 金额不符');
+    }
+    verdict.textContent = faults.length ? '未通过；' + faults.join('；') : '通过；三笔票号和金额逐项一致，各登记一次。';
+  });
+</script>
+</html>

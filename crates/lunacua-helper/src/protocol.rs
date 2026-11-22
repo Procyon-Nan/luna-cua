@@ -1,0 +1,1583 @@
+//! JSON-RPC 2.0 方法与业务状态。
+//!
+//! 方法表见 `doc/03-protocol/lunacua-protocol.md`。这里的关键约定：
+//!
+//! - **所有动作必须带 `observationId`**，服务端校验它属于该窗口的最新观察。
+//! - **窗口 id 是 `win32:0x<hex>`**，同时携带有 pid，用于识别句柄复用。
+//! - **元素 id 形如 `obs-7-12`**：观察序号 + 节点序号。前一段让「用了旧观察的
+//!   元素」变成显式错误，而不是静默点到别的地方。
+//! - **回执的 `dispatched` 在调用 OS API 那一刻确定**，不是事后推断。
+
+use serde_json::{json, Value};
+use windows::Win32::Foundation::HWND;
+
+use lunacua_native::error::{Error, Result};
+use lunacua_native::win::action::{self, Dispatched};
+use lunacua_native::win::apps;
+use lunacua_native::win::audio;
+use lunacua_native::win::capture::Capturer;
+use lunacua_native::win::cursor_manager::CursorManager;
+use lunacua_native::win::desktop::{self, Shots};
+use lunacua_native::win::input;
+use lunacua_native::win::overlay::client::Overlay;
+use lunacua_native::win::overlay::protocol::Pulse;
+use lunacua_native::win::registry::{ObservationId, Registry};
+use lunacua_native::win::policy::{self, Target};
+use lunacua_native::win::url_policy;
+use lunacua_native::win::session::{Guard, Turn, Verdict};
+use lunacua_native::win::settle;
+use lunacua_native::win::tree::{format_tree, ScrollDirection};
+use lunacua_native::win::uia::Uia;
+use lunacua_native::win::window::{self, Rect, WindowId};
+
+/// 点击波纹总时长。
+const PULSE_MS: u32 = 320;
+
+/// 树文本的字符预算。超过时截断并标记 `truncated`。
+///
+/// 依据：ChatLuna 后台结果截断阈值 8 KiB，而 ZCode 实测 Calculator 的 58 个
+/// 元素就有 9435 字符。预算取 64 KiB 是给同步调用留的余量，模型侧的实际可读
+/// 舒适区还要更小。
+const TREE_BUDGET: usize = 64 * 1024;
+
+/// 截图默认缩放宽度。2560 宽的原图 base64 后接近 400 KB，对模型是浪费；
+/// 1280 宽的文字仍然清晰。
+const DEFAULT_CAPTURE_WIDTH: u64 = 1280;
+
+/// 把动作层的派发回调转成 JSON-RPC 通知帧。
+///
+/// 借用 `Server` 的 pending 队列而不是直接写 stdout：动作在请求处理中途，
+/// 响应帧还没构造好。先攒起来，写完响应再按顺序发事件，调用方看到的顺序
+/// 才是「结果 + 它的事后事件」。
+struct DispatchCollector {
+    observation: ObservationId,
+    window: WindowId,
+    frames: Vec<Value>,
+    /// 最近一次带屏幕坐标的派发。覆盖层据此把光标画到「刚刚点的位置」。
+    last_point: Option<(i32, i32)>,
+}
+
+impl DispatchCollector {
+    fn new(observation: ObservationId, window: WindowId) -> Self {
+        DispatchCollector {
+            observation,
+            window,
+            frames: Vec::new(),
+            last_point: None,
+        }
+    }
+}
+
+impl lunacua_native::win::action::Observer for DispatchCollector {
+    fn dispatch(&mut self, info: lunacua_native::win::action::DispatchInfo) {
+        self.last_point = info.point;
+        let point = info.point.map(|(x, y)| json!({ "x": x, "y": y }));
+        self.frames.push(json!({
+            "jsonrpc": "2.0",
+            "method": "event.dispatch",
+            "params": {
+                "observationId": encode_observation(self.observation),
+                "kind": info.kind,
+                "route": info.route.as_str(),
+                "windowId": encode_window_id(self.window),
+                "point": point,
+            }
+        }));
+    }
+}
+
+pub struct Server {
+    pub uia: Uia,
+    pub registry: Registry,
+    pub capturer: Capturer,
+    /// 已开始但未结束的会话。
+    session: Option<String>,
+    /// 收到 interrupt 后置位。
+    pub interrupted: bool,
+    /// 正在进行的音频录制。同一时刻最多一个。
+    recorder: Option<audio::Recorder>,
+    /// 系统光标管理器。首次抑制时光标才启动子进程。
+    cursor: Option<CursorManager>,
+    /// 覆盖层进程。不可用时保持 `None`，所有展示调用退化为空操作。
+    overlay: Option<Overlay>,
+    /// 桌面截图注册表。桌面级坐标动作必须引用其中的一张。
+    shots: Shots,
+    /// 访问策略与审批票据。
+    guard: Guard,
+    /// 当前回合。物理状态的作用域。
+    turn: Turn,
+    /// 本次请求里产生的派发事件。分发结束时由调用方取出写回。
+    pending: Vec<Value>,
+}
+
+impl Server {
+    pub fn new() -> Result<Self> {
+        // DPI 感知必须在任何窗口查询之前设定，否则返回的坐标是被虚拟化的逻辑
+        // 像素，与 `SendInput` 的物理像素单位不一致。
+        // DPI 感知失败不阻止启动：已声明过的进程返回 ERROR_ACCESS_DENIED，
+        // 这是重复调用的正常结果，不是错误。
+        let _ = lunacua_native::win::dpi::init_dpi_awareness();
+        let uia = Uia::new()?;
+        let epoch = uia.epoch();
+        Ok(Server {
+            uia,
+            registry: Registry::new(epoch),
+            capturer: Capturer::new(),
+            session: None,
+            interrupted: false,
+            recorder: None,
+            cursor: None,
+            overlay: None,
+            shots: Shots::new(),
+            guard: Guard::load(),
+            turn: Turn::default(),
+            pending: Vec::new(),
+        })
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.registry.epoch()
+    }
+
+    /// 取出本次请求累积的派发事件。
+    pub fn take_pending(&mut self) -> Vec<Value> {
+        std::mem::take(&mut self.pending)
+    }
+
+    /// 把动作层收集到的派发事件并入本次请求的待发队列。
+    fn absorb(&mut self, collector: DispatchCollector) {
+        // 先把光标挪到派发点，再放行事件：用户看到的顺序应当是
+        // 「指针到了 → 按钮按下」。
+        if let Some((x, y)) = collector.last_point {
+            self.move_overlay_cursor(x, y, false);
+        }
+        self.pending.extend(collector.frames);
+    }
+
+
+    /// 分发一个方法。`Ok(value)` 是 result，`Err` 会变成 error。
+    pub fn dispatch(&mut self, method: &str, params: &Value) -> Result<Value> {
+        match method {
+            "capabilities" => Ok(self.capabilities()),
+            "session.start" => self.session_start(params),
+            "session.end" => self.session_end(),
+            "list_windows" => self.list_windows(),
+            "list_apps" => Ok(self.list_apps()),
+            "get_window" => self.get_window(params),
+            "launch_app" => self.launch_app(params),
+            "activate_window" => self.activate_window(params),
+            "observe" => self.observe(params),
+            "wait_for_stable" => self.wait_for_stable(params),
+            "click" => self.click(params),
+            "type_text" => self.type_text(params),
+            "press_key" => self.press_key(params),
+            "scroll" => self.scroll(params),
+            "set_value" => self.set_value(params),
+            "drag" => self.drag(params),
+            "perform_secondary_action" => self.secondary_action(params),
+            "paste" => self.paste(params),
+            "start_audio_recording" => self.start_audio_recording(params),
+            "stop_audio_recording" => self.stop_audio_recording(),
+            "suppress_system_cursor" => self.suppress_system_cursor(),
+            "start_overlay" => self.start_overlay(params),
+            "stop_overlay" => self.stop_overlay(),
+            "overlay_cursor" => self.overlay_cursor(params),
+            "overlay_pill" => self.overlay_pill(params),
+            "restore_system_cursor" => self.restore_system_cursor(),
+            "capture_desktop" => self.capture_desktop(params),
+            "desktop_click" => self.desktop_click(params),
+            "desktop_move" => self.desktop_move(params),
+            "desktop_scroll" => self.desktop_scroll(params),
+            "desktop_drag" => self.desktop_drag(params),
+            "desktop_mouse_down" => self.desktop_mouse_down(params),
+            "desktop_mouse_up" => self.desktop_mouse_up(params),
+            "desktop_type_text" => self.desktop_type_text(params),
+            "desktop_press_key" => self.desktop_press_key(params),
+            "desktop_paste" => self.desktop_paste(params),
+            "desktop_cancel" => self.desktop_cancel(params),
+            "desktop_close" => self.desktop_close(),
+            "interrupt" => self.interrupt(),
+            "policy.get" => Ok(self.policy_get()),
+            "policy.set" => self.policy_set(params),
+            "policy.approve" => self.policy_approve(params),
+            "turn.start" => self.turn_start(params),
+            "turn.end" => self.turn_end(),
+            "shutdown" => Ok(json!({"ok": true})),
+            other => Err(Error::UnknownMethod {
+                method: other.to_string(),
+            }),
+        }
+    }
+
+    fn capabilities(&self) -> Value {
+        json!({
+            "epoch": self.epoch(),
+            "platform": "windows",
+            "screenshot": lunacua_native::win::capture::capture_supported(),
+            "accessibility": true,
+            "input": "send_input",
+            "captureWidth": DEFAULT_CAPTURE_WIDTH,
+            "treeBudget": TREE_BUDGET,
+            "maxDepth": lunacua_native::win::tree::DEFAULT_MAX_DEPTH,
+            "childLimit": lunacua_native::win::tree::DEFAULT_CHILD_LIMIT,
+            // 音频默认关闭：录的是整机混音，等于录下用户听到的一切。
+            // Sky 用 `SKY_ENABLE_AUDIO=1` 控制；这里同名异名各一份，
+            // 便于按部署环境调整。
+            "audio": std::env::var("LUNA_ENABLE_AUDIO").as_deref() == Ok("1"),
+            // 光标抑制需要 `SetSystemCursor`，即对当前登录会话的系统光标有
+            // 写权限。默认开启：不抑制光标的话，模型的操作与用户的鼠标会同时
+            // 出现，用户无法判断哪个是真光标。
+            "systemCursor": true,
+            // 覆盖层是可选的展示层：它不影响 computer use 本身，只影响
+            // 用户能否看见代理在动。
+            "overlay": true,
+        })
+    }
+
+    // ---------------------------------------------------------------- session
+
+    fn session_start(&mut self, params: &Value) -> Result<Value> {
+        let id = params
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .unwrap_or("default")
+            .to_string();
+        self.session = Some(id.clone());
+        // 会话开始即进入第一个回合：调用方通常不会额外发 `turn.start`。
+        if !self.turn.is_active() {
+            self.turn.start(&id);
+        }
+        Ok(json!({ "sessionId": id, "epoch": self.epoch() }))
+    }
+
+    fn session_end(&mut self) -> Result<Value> {
+        // 释放跨调用物理状态。过期观察一并作废——新会话不该复用旧元素句柄。
+        action::release_all();
+        self.registry.prune();
+        self.session = None;
+        self.turn.end();
+        Ok(json!({ "ok": true }))
+    }
+
+    // ---------------------------------------------------------------- policy
+
+    fn policy_get(&self) -> Value {
+        json!({
+            "policy": self.guard.policy(),
+            "approvals": policy::describe_approvals(self.guard.approvals()),
+            "turn": {
+                "id": self.turn.id(),
+                "active": self.turn.is_active(),
+            },
+        })
+    }
+
+    /// 替换策略。传入的对象按 `Policy` 的结构解析，缺省字段走默认值。
+    fn policy_set(&mut self, params: &Value) -> Result<Value> {
+        let raw = params.get("policy").ok_or_else(|| Error::InvalidParams {
+            detail: "policy is required".into(),
+        })?;
+        let policy: policy::Policy =
+            serde_json::from_value(raw.clone()).map_err(|e| Error::InvalidParams {
+                detail: format!("policy does not parse: {e}"),
+            })?;
+        self.guard.set_policy(policy);
+        // 策略变了，旧票据的意义也变了——全部作废。
+        self.guard.clear_approvals();
+        Ok(self.policy_get())
+    }
+
+    /// 记一次审批。`app` 可以是 AUMID、完整路径或进程名。
+    fn policy_approve(&mut self, params: &Value) -> Result<Value> {
+        let app = params
+            .get("app")
+            .and_then(Value::as_str)
+            .ok_or_else(|| Error::InvalidParams {
+                detail: "app is required".into(),
+            })?;
+        let persistent = params
+            .get("persistent")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let granted = self.guard.approve(app, persistent);
+        Ok(json!({
+            "app": app,
+            "persistent": granted,
+            // 要求了持久审批但策略不允许时，这张票据只覆盖一次。
+            "downgraded": persistent && !granted,
+        }))
+    }
+
+    /// 开始一个新回合。旧回合的物理状态先释放。
+    fn turn_start(&mut self, params: &Value) -> Result<Value> {
+        let id = params
+            .get("turnId")
+            .and_then(Value::as_str)
+            .unwrap_or("turn")
+            .to_string();
+        self.release_turn_state();
+        self.turn.start(&id);
+        Ok(json!({ "turnId": id, "epoch": self.epoch() }))
+    }
+
+    /// 结束当前回合。
+    fn turn_end(&mut self) -> Result<Value> {
+        let was_active = self.turn.end();
+        self.release_turn_state();
+        Ok(json!({ "ok": true, "wasActive": was_active }))
+    }
+
+    /// 释放回合级物理状态。
+    ///
+    /// 三件事必须做，否则下一个回合会接手一个脏桌面：按住未放的鼠标键、
+    /// 覆盖层窗口、被抑制的系统光标。
+    fn release_turn_state(&mut self) {
+        action::release_all();
+        if let Some(mut overlay) = self.overlay.take() {
+            overlay.shutdown();
+        }
+        if let Some(manager) = self.cursor.as_ref() {
+            if manager.is_suppressed() {
+                let _ = manager.restore();
+            }
+        }
+    }
+
+    fn interrupt(&mut self) -> Result<Value> {
+        self.interrupted = true;
+        let _ = input::send_escape();
+        Ok(json!({ "ok": true }))
+    }
+
+    // ---------------------------------------------------------------- discovery
+
+    fn list_windows(&self) -> Result<Value> {
+        let foreground = input::foreground_window();
+        let windows = window::list_windows()?;
+        let items: Vec<Value> = windows
+            .iter()
+            .map(|w| {
+                json!({
+                    "windowId": encode_window_id(w.id),
+                    "app": w.process_name,
+                    "title": w.title,
+                    "className": w.class_name,
+                    "focused": w.id.hwnd == foreground.0 as isize,
+                    "minimized": window::is_minimized(HWND(w.id.hwnd as *mut _)),
+                    "bounds": rect_json(w.bounds),
+                })
+            })
+            .collect();
+        Ok(json!({ "windows": items }))
+    }
+
+    fn list_apps(&self) -> Value {
+        let entries: Vec<Value> = apps::list_apps()
+            .into_iter()
+            .map(|e| {
+                json!({
+                    "id": e.id,
+                    "displayName": e.display_name,
+                    "executable": e.executable.map(|p| p.display().to_string()),
+                    "source": e.source.as_str(),
+                    "useCount": e.use_count,
+                    "lastUsedUnix": e.last_used_unix,
+                })
+            })
+            .collect();
+        json!({ "apps": entries })
+    }
+
+    fn get_window(&self, params: &Value) -> Result<Value> {
+        let id = self.window_id(params)?;
+        let info = window::resolve(id)?;
+        Ok(json!({
+            "windowId": encode_window_id(info.id),
+            "app": info.process_name,
+            "title": info.title,
+            "className": info.class_name,
+            "bounds": rect_json(info.bounds),
+        }))
+    }
+
+    /// 启动一个应用。
+    ///
+    /// 顺序是固定的，每一步都不省略：
+    ///
+    /// 1. **解析**目标（`apps::resolve_launch`）：AUMID → 包清单里的可执行文件，
+    ///    裸名字 → `App Paths` / `PATH`。解析不出完整路径时拒绝——
+    ///    `app policy requires a resolved executable path`。
+    /// 2. **身份校验**（`win::app_identity`）：读版本资源的 `ProductName` 与签名
+    ///    主体。只有版本信息缺失才拒绝；签名缺失记进回执，由调用方判断。
+    /// 3. **策略判定**：与所有其它动作走同一套 `Guard`。
+    /// 4. **启动**：打包应用走 `ActivateApplication`，其余走 shell。
+    fn launch_app(&mut self, params: &Value) -> Result<Value> {
+        let app = params
+            .get("app")
+            .and_then(Value::as_str)
+            .ok_or_else(|| Error::InvalidParams {
+                detail: "app is required".into(),
+            })?;
+        let target = apps::resolve_launch(app)?;
+        let identity = match target.executable.as_deref() {
+            Some(path) => Some(lunacua_native::win::app_identity::inspect(path)?),
+            None => None,
+        };
+        let identity = identity.ok_or(Error::PolicyDenied {
+            reason: "app policy requires an executable launch target".into(),
+        })?;
+        if !identity.is_resolvable() {
+            return Err(Error::PolicyDenied {
+                reason: "app policy requires a resolved executable path".into(),
+            });
+        }
+        self.authorize(
+            &target.process,
+            target.executable.as_deref(),
+            target.aumid.as_deref(),
+            &target.display_name,
+        )?;
+        apps::launch(&target.id)?;
+        Ok(json!({
+            "ok": true,
+            "app": target.id,
+            "displayName": target.display_name,
+            "executable": target.executable.as_ref().map(|p| p.display().to_string()),
+            "productName": identity.product_name,
+            "version": identity.version,
+            "signer": identity.signer(),
+        }))
+    }
+
+    /// 对当前窗口做策略判定。
+    ///
+    /// 每个动作都要走这一步：策略是「哪些应用允许被操作」，而动作的目标是
+    /// 窗口——中间靠进程名与 AUMID 连起来。
+    fn authorize_window(&mut self, hwnd: HWND) -> Result<()> {
+        let pid = lunacua_native::win::process::pid_of_window(hwnd);
+        let process = lunacua_native::win::process::process_name_of_pid(pid);
+        let executable = lunacua_native::win::process::image_path_of_pid(pid).ok();
+        let aumid = lunacua_native::win::packages::aumid_of_pid(pid);
+        // 显示名取应用目录里的那条，取不到才退回进程名。窗口标题是**文档**的名字
+        // （`无标题 - 画图`），把它当成应用名会让审批界面说出错误的东西。
+        let display_name = apps::resolve(&process)
+            .map(|entry| entry.display_name)
+            .unwrap_or_else(|| process.clone());
+        self.authorize(
+            &process,
+            executable.as_deref().map(std::path::Path::new),
+            aumid.as_deref(),
+            &display_name,
+        )
+    }
+
+    /// 浏览器 URL 规则检查。
+    ///
+    /// 从这次观察记录的树里取 URL 再判定。取不到 URL 时放行——不是所有浏览器
+    /// 都暴露 `RootWebArea` 的值（实测 Firefox 的地址栏名称是 `Search with
+    /// Google or enter address`，不含「地址」），把「读不到」当成拒绝会让
+    /// Firefox 完全不可操作。
+    fn authorize_url(&self, observation: ObservationId) -> Result<()> {
+        let Some(record) = self.registry.latest_for_observation(observation) else {
+            return Ok(());
+        };
+        let Some(url) = record.url.as_deref() else {
+            return Ok(());
+        };
+        match self.guard.policy().browser_url_policy.evaluate(url) {
+            url_policy::Verdict::Allowed => Ok(()),
+            url_policy::Verdict::Denied => Err(Error::PolicyDenied {
+                reason: format!("browser URL {url} is blocked by the URL policy"),
+            }),
+        }
+    }
+
+    /// 策略判定的统一入口。
+    fn authorize(
+        &mut self,
+        process: &str,
+        executable: Option<&std::path::Path>,
+        aumid: Option<&str>,
+        display_name: &str,
+    ) -> Result<()> {
+        if lunacua_native::win::classify::is_blocked_process(process) {
+            return Err(Error::PolicyDenied {
+                reason: "Computer Use is not allowed on this app by policy".into(),
+            });
+        }
+        let target = Target {
+            process,
+            executable,
+            aumid,
+            is_browser: lunacua_native::win::classify::is_browser(process),
+        };
+        match self.guard.check(&target, display_name)? {
+            Verdict::Allowed => {}
+            Verdict::NeedsApproval(request) => {
+                // 审批走错误路径而不是「静默放行等调用方处理」：动作没有发生，
+                // 调用方必须显式批准后再重发。
+                let identifier = request.app.clone();
+                self.turn.note_denied(&identifier);
+                return Err(Error::ApprovalRequired { request: *request });
+            }
+        }
+        Ok(())
+    }
+
+    fn activate_window(&mut self, params: &Value) -> Result<Value> {
+        let id = self.window_id(params)?;
+        // 窗口可能已最小化。resolve 会把它报成 WindowMinimized，但
+        // activate_window 恰恰是把它叫回来的入口，所以这里先恢复再解析。
+        let hwnd = HWND(id.hwnd as *mut _);
+        window::restore(hwnd)?;
+        let info = window::resolve(id)?;
+        input::ensure_input_allowed(info.id.pid)?;
+        input::activate(HWND(info.id.hwnd as *mut _))?;
+        Ok(json!({ "ok": true }))
+    }
+
+    // ---------------------------------------------------------------- observe
+
+    fn observe(&mut self, params: &Value) -> Result<Value> {
+        let id = self.window_id(params)?;
+        let info = window::resolve(id)?;
+        let hwnd = HWND(info.id.hwnd as *mut _);
+
+        let result = settle::observe_and_record(
+            &mut self.uia,
+            &mut self.registry,
+            hwnd,
+            info.id,
+            info.bounds,
+            input::foreground_window().0 as isize,
+            params
+                .get("includeDocumentText")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        )?;
+        self.registry.prune();
+
+        let include_text = params
+            .get("includeTree")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let include_screenshot = params
+            .get("includeScreenshot")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let query = params.get("query").and_then(Value::as_str);
+
+        // 树里的 id 用与 `elements` 表相同的 `obs-<n>-<node>` 形式：
+        // 模型从树上读到 id 就能直接作为 `elementId` 用。
+        let element_prefix = format!("{}-", encode_observation(result.observation));
+        let mut tree_text = if include_text {
+            format_tree(&result.observed.root, &element_prefix)
+        } else {
+            String::new()
+        };
+        let mut truncated = false;
+        if let Some(needle) = query {
+            tree_text = filter_tree(&tree_text, needle);
+        }
+        if tree_text.len() > TREE_BUDGET {
+            let mut end = TREE_BUDGET;
+            while !tree_text.is_char_boundary(end) {
+                end -= 1;
+            }
+            tree_text.truncate(end);
+            truncated = true;
+        }
+
+        let elements: serde_json::Map<String, Value> = result
+            .observed
+            .root
+            .children
+            .iter()
+            .flat_map(|c| collect_nodes(c))
+            .chain(std::iter::once(&result.observed.root))
+            .filter(|n| !n.role.is_empty())
+            .map(|n| {
+                let key = encode_element_id(result.observation, n.id);
+                let meta = json!({
+                    "role": n.role,
+                    "name": n.name,
+                    "value": n.value,
+                    "states": n.states.describe(),
+                    "actions": n.secondary_actions,
+                    "bounds": n.bounds.map(rect_json),
+                });
+                (key, meta)
+            })
+            .collect();
+
+        let focused = result
+            .observed
+            .focused
+            .as_ref()
+            .map(|(role, name)| json!({ "role": role, "name": name }));
+
+        // 浏览器窗口要报出当前 URL：策略判定与「模型看到哪一页」都依赖它。
+        let browser = lunacua_native::win::classify::is_browser(&info.process_name);
+        let url = if browser {
+            lunacua_native::win::url_policy::current_url(&result.observed.root)
+        } else {
+            None
+        };
+        // 记进注册表：动作时的 URL 规则检查读这里，而不是重新观察一次——
+        // 动作要校验的是「模型基于哪一页做的决定」。
+        self.registry.record_url(result.observation, url.clone());
+
+        let mut payload = json!({
+            "observationId": encode_observation(result.observation),
+            "epoch": self.epoch(),
+            "window": {
+                "windowId": encode_window_id(info.id),
+                "app": info.process_name,
+                "title": info.title,
+                "bounds": rect_json(info.bounds),
+            },
+            "tree": tree_text,
+            "elements": elements,
+            "truncated": truncated,
+            "elapsedMs": result.observed.elapsed_ms,
+            "focusedElement": focused,
+            "selectedText": result.observed.selected_text,
+            "selectedElements": result
+                .observed
+                .selected_elements
+                .iter()
+                .map(|(role, name)| json!({ "role": role, "name": name }))
+                .collect::<Vec<_>>(),
+            "documentText": result.observed.document_text,
+            "url": url,
+        });
+
+        if include_screenshot {
+            // 截图是**显示器级**捕获加裁剪（与 Sky 一致），抓到的永远是屏幕上
+            // 实际可见的合成结果。目标被别的窗口盖住时，裁出来的区域是那个
+            // 窗口。所以截图前先把目标激活。
+            let activated = if input::foreground_window() == hwnd {
+                None
+            } else {
+                match input::activate(hwnd) {
+                    Ok(()) => Some("the target window was activated to capture it"),
+                    Err(_) => None,
+                }
+            };
+            // 焦点切换与合成完成都是异步的。WGC 的下一帧要等合成器推进，
+            // 因此必须等一帧再取，否则拿到的仍是切换前的画面。
+            std::thread::sleep(std::time::Duration::from_millis(120));
+            self.capturer.invalidate();
+            match self.capturer.capture_window(
+                hwnd,
+                params
+                    .get("maxWidth")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(DEFAULT_CAPTURE_WIDTH) as u32,
+            ) {
+                Ok(shot) => {
+                    // 几何按 Sky 的 `Screenshot` 契约给出：origin 是裁剪区域
+                    // 在屏幕上的物理像素原点，width/height 是编码后的像素尺寸。
+                    // 模型据此把截图坐标映射回屏幕坐标。
+                    payload["screenshots"] = json!([{
+                        "id": "shot-0",
+                        "zIndex": 0,
+                        "mediaType": "image/jpeg",
+                        "url": format!("data:image/jpeg;base64,{}", base64(&shot.jpeg)),
+                        "bytes": shot.jpeg.len(),
+                        "originX": shot.origin_x,
+                        "originY": shot.origin_y,
+                        "width": shot.width,
+                        "height": shot.height,
+                        "sourceWidth": shot.source_width,
+                        "sourceHeight": shot.source_height,
+                        "data": base64(&shot.jpeg),
+                    }]);
+                    self.registry
+                        .record_screenshot(result.observation, "shot-0");
+                    if let Some(note) = activated {
+                        payload["screenshotWarning"] = json!(note);
+                    }
+                }
+                Err(e) => {
+                    // 截图失败不中断观察——树才是主通道。把原因报给模型，
+                    // 让它决定要不要重试或改用坐标。
+                    payload["degraded"] = json!(format!("screenshot_unavailable: {}", e.message()));
+                }
+            }
+        }
+        Ok(payload)
+    }
+
+    fn wait_for_stable(&mut self, params: &Value) -> Result<Value> {
+        let id = self.window_id(params)?;
+        let info = window::resolve(id)?;
+        let timeout = params.get("timeoutMs").and_then(Value::as_u64).unwrap_or(5000);
+        let samples = params
+            .get("stableSamples")
+            .and_then(Value::as_u64)
+            .unwrap_or(2) as u32;
+        let stability = settle::wait_until_stable(
+            &mut self.uia,
+            HWND(info.id.hwnd as *mut _),
+            timeout,
+            samples,
+        )?;
+        Ok(json!({
+            "stable": stability.stable,
+            "elapsedMs": stability.elapsed_ms,
+            "samples": stability.samples,
+        }))
+    }
+
+    // ---------------------------------------------------------------- actions
+
+    fn click(&mut self, params: &Value) -> Result<Value> {
+        let target = self.prepare_target(params)?;
+        let button = parse_button(params)?;
+        let count = params.get("clickCount").and_then(Value::as_u64).unwrap_or(1) as u32;
+
+        let mut observer = DispatchCollector::new(target.observation, target.window);
+        let receipt = if let Some(element) = params.get("elementId").and_then(Value::as_str) {
+            let entry = self.resolve_element(&target, element)?;
+            action::click_element(
+                &self.registry,
+                &mut self.uia,
+                &target,
+                &entry,
+                button,
+                count,
+                &mut observer,
+            )?
+        } else {
+            let (x, y) = parse_point(params)?;
+            action::click_point(&target, (x, y), button, count, &mut observer)?
+        };
+        self.absorb(observer);
+        Ok(receipt_json(&receipt))
+    }
+
+    fn type_text(&mut self, params: &Value) -> Result<Value> {
+        let target = self.prepare_target(params)?;
+        let text = params
+            .get("text")
+            .and_then(Value::as_str)
+            .ok_or_else(|| Error::InvalidParams {
+                detail: "text is required".into(),
+            })?;
+        let mut observer = DispatchCollector::new(target.observation, target.window);
+        // 指定了元素就先点它——文本要进正确的输入框，而 `SendInput` 只进焦点。
+        if let Some(element) = params.get("elementId").and_then(Value::as_str) {
+            let entry = self.resolve_element(&target, element)?;
+            let click = action::click_element(
+                &self.registry,
+                &mut self.uia,
+                &target,
+                &entry,
+                input::MouseButton::Left,
+                1,
+                &mut observer,
+            )?;
+            if click.dispatched != Dispatched::Sent {
+                self.absorb(observer);
+                return Ok(receipt_json(&click));
+            }
+        }
+        let receipt = action::type_text(&target, text, &mut observer)?;
+        self.absorb(observer);
+        Ok(receipt_json(&receipt))
+    }
+
+    fn press_key(&mut self, params: &Value) -> Result<Value> {
+        let target = self.prepare_target(params)?;
+        let key = params
+            .get("key")
+            .and_then(Value::as_str)
+            .ok_or_else(|| Error::InvalidParams {
+                detail: "key is required".into(),
+            })?;
+        let mut observer = DispatchCollector::new(target.observation, target.window);
+        let receipt = action::press_key(&target, key, &mut observer)?;
+        self.absorb(observer);
+        Ok(receipt_json(&receipt))
+    }
+
+    fn scroll(&mut self, params: &Value) -> Result<Value> {
+        let target = self.prepare_target(params)?;
+        let element = match params.get("elementId").and_then(Value::as_str) {
+            Some(id) => Some(self.resolve_element(&target, id)?),
+            None => None,
+        };
+
+        // Sky 的契约是 `scrollX`/`scrollY` 两个百分比数值（负 = 左/上）。
+        // 给了它们就按任意量滚动；只给 `direction` 时退回按页滚动。
+        if params.get("scrollX").is_some() || params.get("scrollY").is_some() {
+            let x = params.get("scrollX").and_then(Value::as_f64).unwrap_or(0.0);
+            let y = params.get("scrollY").and_then(Value::as_f64).unwrap_or(0.0);
+            let mut observer = DispatchCollector::new(target.observation, target.window);
+            let receipt = action::scroll_delta(
+                &mut self.uia,
+                &target,
+                element.as_ref(),
+                x,
+                y,
+                &mut observer,
+            )?;
+            self.absorb(observer);
+            return Ok(receipt_json(&receipt));
+        }
+
+        let direction = match params.get("direction").and_then(Value::as_str) {
+            Some("up") => ScrollDirection::Up,
+            Some("down") => ScrollDirection::Down,
+            Some("left") => ScrollDirection::Left,
+            Some("right") => ScrollDirection::Right,
+            other => {
+                return Err(Error::InvalidParams {
+                    detail: format!("unknown scroll direction: {other:?}"),
+                })
+            }
+        };
+        let amount = params.get("amount").and_then(Value::as_u64).unwrap_or(3) as u32;
+        let mut observer = DispatchCollector::new(target.observation, target.window);
+        let receipt = action::scroll(
+            &mut self.uia,
+            &target,
+            element.as_ref(),
+            direction,
+            amount,
+            &mut observer,
+        )?;
+        self.absorb(observer);
+        Ok(receipt_json(&receipt))
+    }
+
+    fn set_value(&mut self, params: &Value) -> Result<Value> {
+        let target = self.prepare_target(params)?;
+        let element_id = params
+            .get("elementId")
+            .and_then(Value::as_str)
+            .ok_or_else(|| Error::InvalidParams {
+                detail: "elementId is required for set_value".into(),
+            })?;
+        let value = params
+            .get("value")
+            .and_then(Value::as_str)
+            .ok_or_else(|| Error::InvalidParams {
+                detail: "value is required".into(),
+            })?;
+        let entry = self.resolve_element(&target, element_id)?;
+        let mut observer = DispatchCollector::new(target.observation, target.window);
+        let receipt = action::set_value(&mut self.uia, &target, &entry, value, &mut observer)?;
+        self.absorb(observer);
+        Ok(receipt_json(&receipt))
+    }
+
+    fn drag(&mut self, params: &Value) -> Result<Value> {
+        let target = self.prepare_target(params)?;
+        let from = params
+            .get("from")
+            .and_then(parse_xy)
+            .ok_or_else(|| Error::InvalidParams {
+                detail: "from {x, y} is required".into(),
+            })?;
+        let to = params.get("to").and_then(parse_xy).ok_or_else(|| {
+            Error::InvalidParams {
+                detail: "to {x, y} is required".into(),
+            }
+        })?;
+        let mut observer = DispatchCollector::new(target.observation, target.window);
+        let receipt = action::drag(&target, from, to, parse_button(params)?, &mut observer)?;
+        self.absorb(observer);
+        Ok(receipt_json(&receipt))
+    }
+
+    fn secondary_action(&mut self, params: &Value) -> Result<Value> {
+        let target = self.prepare_target(params)?;
+        let element_id = params
+            .get("elementId")
+            .and_then(Value::as_str)
+            .ok_or_else(|| Error::InvalidParams {
+                detail: "elementId is required for perform_secondary_action".into(),
+            })?;
+        let verb = params
+            .get("action")
+            .and_then(Value::as_str)
+            .ok_or_else(|| Error::InvalidParams {
+                detail: "action is required".into(),
+            })?;
+        let entry = self.resolve_element(&target, element_id)?;
+        let mut observer = DispatchCollector::new(target.observation, target.window);
+        let receipt =
+            action::secondary_action(&mut self.uia, &target, &entry, verb, &mut observer)?;
+        self.absorb(observer);
+        Ok(receipt_json(&receipt))
+    }
+
+    fn paste(&mut self, params: &Value) -> Result<Value> {
+        let target = self.prepare_target(params)?;
+        let text = params
+            .get("text")
+            .and_then(Value::as_str)
+            .ok_or_else(|| Error::InvalidParams {
+                detail: "text is required".into(),
+            })?;
+        let mut observer = DispatchCollector::new(target.observation, target.window);
+        let receipt = action::paste(&target, text, &mut observer)?;
+        self.absorb(observer);
+        Ok(receipt_json(&receipt))
+    }
+
+    // ---------------------------------------------------------------- audio
+
+    /// 开始录制系统音频（WASAPI loopback）。已有一路录音时先停掉它。
+    fn start_audio_recording(&mut self, params: &Value) -> Result<Value> {
+        require_audio_enabled()?;
+        let max_duration = params.get("maxDurationMs").and_then(Value::as_u64);
+        // 先停掉旧的：同一时刻只允许一路录音，否则两路写同一台设备。
+        if let Some(previous) = self.recorder.take() {
+            let _ = previous.stop();
+        }
+        let recorder = audio::Recorder::start(max_duration)?;
+        let cap = max_duration
+            .unwrap_or(audio::DEFAULT_MAX_DURATION_MS)
+            .clamp(1, audio::MAX_DURATION_MS);
+        self.recorder = Some(recorder);
+        Ok(json!({ "recording": true, "maxDurationMs": cap }))
+    }
+
+    /// 停止录制并返回 WAV。
+    fn stop_audio_recording(&mut self) -> Result<Value> {
+        require_audio_enabled()?;
+        let Some(recorder) = self.recorder.take() else {
+            return Err(Error::InvalidParams {
+                detail: "no audio recording is in progress".into(),
+            });
+        };
+        let elapsed_ms = recorder.elapsed().as_millis() as u64;
+        let wav = recorder.stop();
+        // WAV 头 44 字节。只有头没有数据说明整段录制都没有声音。
+        let sample_bytes = wav.len().saturating_sub(44);
+        Ok(json!({
+            "mediaType": "audio/wav",
+            "bytes": wav.len(),
+            "elapsedMs": elapsed_ms,
+            "silent": sample_bytes == 0,
+            "dataUrl": format!("data:audio/wav;base64,{}", base64(&wav)),
+            "data": base64(&wav),
+            "filepath": Value::Null,
+        }))
+    }
+
+    // ---------------------------------------------------------------- desktop input
+
+    /// 桌面级点击。没有目标窗口，所以前置条件是 `screenshotId`。
+    fn desktop_click(&mut self, params: &Value) -> Result<Value> {
+        let (x, y) = parse_point(params)?;
+        let button = parse_button(params)?;
+        let count = params.get("clickCount").and_then(Value::as_u64).unwrap_or(1) as u32;
+        let shot = params.get("screenshotId").and_then(Value::as_str);
+        let dispatched = desktop::click(&self.shots, shot, x, y, button, count)?;
+        self.move_overlay_cursor(x, y, false);
+        Ok(json!({
+            "dispatched": dispatched.as_str(),
+            "route": "send_input",
+            "point": { "x": x, "y": y },
+        }))
+    }
+
+    fn desktop_move(&mut self, params: &Value) -> Result<Value> {
+        let (x, y) = parse_point(params)?;
+        let shot = params.get("screenshotId").and_then(Value::as_str);
+        let dispatched = desktop::move_pointer(&self.shots, shot, x, y)?;
+        self.move_overlay_cursor(x, y, false);
+        Ok(json!({
+            "dispatched": dispatched.as_str(),
+            "route": "send_input",
+            "point": { "x": x, "y": y },
+        }))
+    }
+
+    fn desktop_scroll(&mut self, params: &Value) -> Result<Value> {
+        let (x, y) = parse_point(params)?;
+        let shot = params.get("screenshotId").and_then(Value::as_str);
+        // Sky 的桌面滚动参数是 `delta_x` / `delta_y`（线上 camelCase 为
+        // `deltaX` / `deltaY`），120 是一格。`scrollX` / `scrollY` 是早期名字，
+        // 一并接受。
+        let vertical = read_i32(params, &["deltaY", "scrollY"]).unwrap_or(0);
+        let horizontal = read_i32(params, &["deltaX", "scrollX"]).unwrap_or(0);
+        let dispatched = desktop::scroll(&self.shots, shot, x, y, vertical, horizontal)?;
+        self.move_overlay_cursor(x, y, false);
+        Ok(json!({
+            "dispatched": dispatched.as_str(),
+            "route": "send_input",
+            "point": { "x": x, "y": y },
+        }))
+    }
+
+    fn desktop_drag(&mut self, params: &Value) -> Result<Value> {
+        let path = params
+            .get("path")
+            .and_then(Value::as_array)
+            .ok_or_else(|| Error::InvalidParams {
+                detail: "path is required".into(),
+            })?;
+        let points: Vec<(i32, i32)> = path
+            .iter()
+            .map(|value| {
+                parse_xy(value).ok_or_else(|| Error::InvalidParams {
+                    detail: "each path entry must be {x, y}".into(),
+                })
+            })
+            .collect::<Result<_>>()?;
+        let button = parse_button(params)?;
+        let shot = params.get("screenshotId").and_then(Value::as_str);
+        let dispatched = desktop::drag(&self.shots, shot, &points, button)?;
+        if let Some(&(x, y)) = points.last() {
+            self.move_overlay_cursor(x, y, false);
+        }
+        Ok(json!({
+            "dispatched": dispatched.as_str(),
+            "route": "send_input",
+            "points": path,
+        }))
+    }
+
+    /// 在 `{x, y}` 处按下鼠标键并保持。与 `desktop_mouse_up` 配对。
+    fn desktop_mouse_down(&mut self, params: &Value) -> Result<Value> {
+        let (x, y) = parse_point(params)?;
+        let button = parse_button(params)?;
+        let shot = params.get("screenshotId").and_then(Value::as_str);
+        let dispatched = desktop::mouse_down(&self.shots, shot, x, y, button)?;
+        self.move_overlay_cursor(x, y, true);
+        Ok(json!({
+            "dispatched": dispatched.as_str(),
+            "route": "send_input",
+            "held": button.as_str(),
+        }))
+    }
+
+    /// 抬起鼠标键。不带坐标：抬起作用于当前光标位置。
+    fn desktop_mouse_up(&mut self, params: &Value) -> Result<Value> {
+        let button = parse_button(params)?;
+        let dispatched = desktop::mouse_up(button)?;
+        Ok(json!({
+            "dispatched": dispatched.as_str(),
+            "route": "send_input",
+            "released": button.as_str(),
+        }))
+    }
+
+    /// 桌面级文本输入。与窗口级 `type_text` 的区别只在于没有目标窗口。
+    fn desktop_type_text(&mut self, params: &Value) -> Result<Value> {
+        let text = params
+            .get("text")
+            .and_then(Value::as_str)
+            .ok_or_else(|| Error::InvalidParams {
+                detail: "text is required".into(),
+            })?;
+        let dispatched = desktop::type_text(text)?;
+        Ok(json!({
+            "dispatched": dispatched.as_str(),
+            "route": "send_input",
+            "chars": text.chars().count(),
+        }))
+    }
+
+    fn desktop_press_key(&mut self, params: &Value) -> Result<Value> {
+        let key = params
+            .get("key")
+            .and_then(Value::as_str)
+            .ok_or_else(|| Error::InvalidParams {
+                detail: "key is required".into(),
+            })?;
+        let dispatched = desktop::press_key(key)?;
+        Ok(json!({
+            "dispatched": dispatched.as_str(),
+            "route": "send_input",
+            "key": key,
+        }))
+    }
+
+    /// 经剪贴板粘贴。中文与 emoji 的长文本只能走这条通道。
+    fn desktop_paste(&mut self, params: &Value) -> Result<Value> {
+        let text = params
+            .get("text")
+            .and_then(Value::as_str)
+            .ok_or_else(|| Error::InvalidParams {
+                detail: "text is required".into(),
+            })?;
+        let dispatched = desktop::paste(text)?;
+        Ok(json!({
+            "dispatched": dispatched.as_str(),
+            "route": "clipboard",
+            "chars": text.chars().count(),
+        }))
+    }
+
+    /// 取消一次进行中的桌面操作。
+    ///
+    /// 客户端在请求超时或收到 Escape 时调用它。这里做的是「把可能还按着的
+    /// 鼠标键松开」——除此之外没有别的状态需要回滚。
+    fn desktop_cancel(&mut self, _params: &Value) -> Result<Value> {
+        action::release_all();
+        Ok(json!({ "ok": true }))
+    }
+
+    /// 关闭桌面会话：释放输入状态，回复 `stopped` 表示是否因 Escape 中断。
+    fn desktop_close(&mut self) -> Result<Value> {
+        action::release_all();
+        if let Some(mut overlay) = self.overlay.take() {
+            overlay.shutdown();
+        }
+        Ok(json!({
+            "ok": true,
+            "stopped": std::mem::take(&mut self.interrupted),
+        }))
+    }
+
+    // ---------------------------------------------------------------- cursor
+
+    /// 抑制系统光标。用于「模型操作时屏幕上只留模型自己的指针」。
+    ///
+    /// 幂等：已抑制时直接返回。子进程在 helper 崩溃时会自行复原，
+    /// 调用方不需要在异常路径上补救。
+    fn suppress_system_cursor(&mut self) -> Result<Value> {
+        if self.cursor.as_ref().is_some_and(|c| c.is_suppressed()) {
+            return Ok(json!({ "suppressed": true }));
+        }
+        // 首次调用才启动子进程：不用鼠标的场景不应该多一个常驻进程。
+        let manager = match self.cursor.take() {
+            Some(manager) => manager,
+            None => CursorManager::spawn()?,
+        };
+        let result = manager.suppress();
+        self.cursor = Some(manager);
+        result?;
+        Ok(json!({
+            "suppressed": true,
+            "childPid": self.cursor.as_ref().map(|c| c.child_pid()),
+        }))
+    }
+
+    fn restore_system_cursor(&mut self) -> Result<Value> {
+        match self.cursor.as_ref() {
+            Some(manager) if manager.is_suppressed() => manager.restore()?,
+            _ => {}
+        }
+        Ok(json!({ "suppressed": false }))
+    }
+
+    // ---------------------------------------------------------------- overlay
+
+    /// 拉起覆盖层进程并按当前虚拟桌面尺寸铺满。
+    fn start_overlay(&mut self, _params: &Value) -> Result<Value> {
+        if let Some(mut overlay) = self.overlay.take() {
+            overlay.shutdown();
+        }
+        let mut overlay = Overlay::spawn(None).map_err(|e| Error::Internal { detail: e })?;
+        let (origin_x, origin_y, width, height) = virtual_desktop()?;
+        overlay
+            .resize(origin_x, origin_y, width, height)
+            .map_err(|e| Error::Internal { detail: e })?;
+        overlay
+            .pill(Some("Luna is using your computer · Esc to cancel"))
+            .map_err(|e| Error::Internal { detail: e })?;
+        let pid = overlay.pid();
+        self.overlay = Some(overlay);
+        Ok(json!({
+            "overlay": true,
+            "pid": pid,
+            "bounds": { "x": origin_x, "y": origin_y, "width": width, "height": height },
+        }))
+    }
+
+    fn stop_overlay(&mut self) -> Result<Value> {
+        if let Some(mut overlay) = self.overlay.take() {
+            overlay.shutdown();
+        }
+        Ok(json!({ "overlay": false }))
+    }
+
+    /// 移动自绘光标。`pulse: true` 时画一次点击波纹。
+    fn overlay_cursor(&mut self, params: &Value) -> Result<Value> {
+        let Some(overlay) = self.overlay.as_mut() else {
+            return Ok(json!({ "overlay": false }));
+        };
+        let x = params.get("x").and_then(Value::as_i64).unwrap_or(0) as i32;
+        let y = params.get("y").and_then(Value::as_i64).unwrap_or(0) as i32;
+        let pressed = params.get("pressed").and_then(Value::as_bool).unwrap_or(false);
+        let pulse = match params.get("pulse").and_then(Value::as_bool) {
+            Some(true) => Some(Pulse {
+                remaining_ms: PULSE_MS,
+                total_ms: PULSE_MS,
+            }),
+            _ => None,
+        };
+        overlay
+            .cursor(x, y, pressed, pulse)
+            .map_err(|e| Error::Internal { detail: e })?;
+        Ok(json!({ "overlay": true, "x": x, "y": y }))
+    }
+
+    fn overlay_pill(&mut self, params: &Value) -> Result<Value> {
+        let Some(overlay) = self.overlay.as_mut() else {
+            return Ok(json!({ "overlay": false }));
+        };
+        let text = params.get("text").and_then(Value::as_str);
+        overlay
+            .pill(text)
+            .map_err(|e| Error::Internal { detail: e })?;
+        Ok(json!({ "overlay": true, "visible": text.is_some() }))
+    }
+
+    /// 覆盖层内部用：把光标移到派发点。失败不影响动作本身。
+    fn move_overlay_cursor(&mut self, x: i32, y: i32, pressed: bool) {
+        if let Some(overlay) = self.overlay.as_mut() {
+            let _ = overlay.cursor(x, y, pressed, None);
+        }
+    }
+
+    // ---------------------------------------------------------------- desktop
+
+    /// 整桌面截图。Sky 的 `windows_desktop` 会话入口：不做窗口裁剪，
+    /// 抓的是主显示器上实际合成出来的全部内容。
+    fn capture_desktop(&mut self, params: &Value) -> Result<Value> {
+        let foreground = input::foreground_window();
+        let hwnd = if foreground.0.is_null() {
+            // 没有前台窗口时用桌面窗口定位显示器。
+            window::desktop_window()?
+        } else {
+            foreground
+        };
+        let area = lunacua_native::win::dpi::monitor_bounds(hwnd)
+            .map(|r| Rect {
+                x: r.left,
+                y: r.top,
+                width: r.right - r.left,
+                height: r.bottom - r.top,
+            })
+            .ok_or(Error::WindowNotUsable { id: 0 })?;
+        self.capturer.invalidate();
+        let shot = self.capturer.capture_rect(
+            hwnd,
+            area,
+            params
+                .get("maxWidth")
+                .and_then(Value::as_u64)
+                .unwrap_or(DEFAULT_CAPTURE_WIDTH) as u32,
+        )?;
+        // 登记截图：桌面级坐标动作必须引用它，否则模型给的坐标无法确认与
+        // 当前屏幕是同一套。
+        let id = self.shots.record(Rect {
+            x: shot.origin_x,
+            y: shot.origin_y,
+            width: shot.source_width as i32,
+            height: shot.source_height as i32,
+        });
+        Ok(json!({
+            "id": id.to_string(),
+            "mediaType": "image/jpeg",
+            "url": format!("data:image/jpeg;base64,{}", base64(&shot.jpeg)),
+            "bytes": shot.jpeg.len(),
+            "originX": shot.origin_x,
+            "originY": shot.origin_y,
+            "width": shot.width,
+            "height": shot.height,
+            "data": base64(&shot.jpeg),
+        }))
+    }
+
+    // ---------------------------------------------------------------- helpers
+
+    fn window_id(&self, params: &Value) -> Result<WindowId> {
+        let raw = params
+            .get("windowId")
+            .and_then(Value::as_str)
+            .ok_or_else(|| Error::InvalidParams {
+                detail: "windowId is required".into(),
+            })?;
+        decode_window_id(raw)
+    }
+
+    fn prepare_target(&mut self, params: &Value) -> Result<action::Target> {
+        let observation_raw = params
+            .get("observationId")
+            .and_then(Value::as_str)
+            .ok_or_else(|| Error::InvalidParams {
+                detail: "observationId is required; call observe before acting".into(),
+            })?;
+        let observation = decode_observation(observation_raw)?;
+        let Some(observation_record) = self.registry.latest_for_observation(observation) else {
+            // 区分两种失效：被新一次观察取代（正常流程，重新观察即可），
+            // 与 helper 重启或从未存在（世代已变）。
+            return Err(Error::ObservationInvalidated {
+                reason: if self.registry.was_recorded(observation) {
+                    "a newer observation superseded this one"
+                } else {
+                    "the observation belongs to a previous helper process or never existed"
+                },
+            });
+        };
+        let window = observation_record.window;
+        // 坐标类动作可能带 `screenshotId`：校验它确实来自这次观察，
+        // 否则拒绝——坐标基于哪张图是必须可追溯的。
+        let screenshot = params.get("screenshotId").and_then(Value::as_str);
+        self.registry.validate_screenshot(observation, screenshot)?;
+        // 策略检查在动作解析之前：被策略拒绝时不该产生任何副作用，
+        // 也不该因为窗口状态给出误导性的错误。
+        self.authorize_window(HWND(window.hwnd as *mut _))?;
+        // 浏览器还要过 URL 规则。检查放在这里而不是观察里：看一页被策略禁止的
+        // 页面本身不构成风险，**在它上面操作**才是。
+        self.authorize_url(observation)?;
+        action::prepare(&self.registry, window, observation)
+    }
+
+    fn resolve_element(
+        &self,
+        target: &action::Target,
+        raw: &str,
+    ) -> Result<lunacua_native::win::registry::ElementEntry> {
+        let (observation, node) = decode_element_id(raw)?;
+        if observation != target.observation {
+            return Err(Error::ElementStale {
+                element: node,
+                reason: "the element belongs to a different observation than the request",
+            });
+        }
+        self.registry.element(observation, node).cloned()
+    }
+}
+
+/// 音频录制是显式启用的能力。
+///
+/// 与 Sky 一致：`SKY_ENABLE_AUDIO=1` 时音频方法才存在，否则客户端拿到的
+/// 对象上根本没有这两个方法（Sky 的 JS 层在末尾删掉属性）。这里门控在服务端，
+/// 报出的文案与 Sky 相同，便于共用一个客户端。
+/// 虚拟桌面的屏幕原点与尺寸（多显示器时包含所有显示器的外接矩形）。
+fn virtual_desktop() -> Result<(i32, i32, u32, u32)> {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+        SM_YVIRTUALSCREEN,
+    };
+    // SAFETY: 只读系统度量。
+    let (x, y, width, height) = unsafe {
+        (
+            GetSystemMetrics(SM_XVIRTUALSCREEN),
+            GetSystemMetrics(SM_YVIRTUALSCREEN),
+            GetSystemMetrics(SM_CXVIRTUALSCREEN),
+            GetSystemMetrics(SM_CYVIRTUALSCREEN),
+        )
+    };
+    if width <= 0 || height <= 0 {
+        return Err(Error::Internal {
+            detail: "virtual desktop metrics are unavailable".into(),
+        });
+    }
+    Ok((x, y, width as u32, height as u32))
+}
+
+fn require_audio_enabled() -> Result<()> {
+    match std::env::var("LUNA_ENABLE_AUDIO").as_deref() {
+        Ok("1") => Ok(()),
+        _ => Err(Error::Unsupported {
+            feature: "computer audio recording (set LUNA_ENABLE_AUDIO=1 to enable it)",
+        }),
+    }
+}
+
+/// 把元素 id 编成 `obs-<n>-<node>`。
+fn encode_element_id(observation: ObservationId, node: u64) -> String {
+    format!("obs-{}-{}", observation.0, node)
+}
+
+fn decode_element_id(raw: &str) -> Result<(ObservationId, u64)> {
+    let rest = raw.strip_prefix("obs-").ok_or(Error::InvalidParams {
+        detail: format!("element id {raw} is not of the form obs-<n>-<node>"),
+    })?;
+    let (obs, node) = rest.split_once('-').ok_or(Error::InvalidParams {
+        detail: format!("element id {raw} is not of the form obs-<n>-<node>"),
+    })?;
+    let obs = obs.parse::<u64>().map_err(|_| Error::InvalidParams {
+        detail: format!("element id {raw} has a non-numeric observation"),
+    })?;
+    let node = node.parse::<u64>().map_err(|_| Error::InvalidParams {
+        detail: format!("element id {raw} has a non-numeric node"),
+    })?;
+    Ok((ObservationId(obs), node))
+}
+
+pub fn encode_observation(id: ObservationId) -> String {
+    format!("obs-{}", id.0)
+}
+
+fn decode_observation(raw: &str) -> Result<ObservationId> {
+    raw.strip_prefix("obs-")
+        .and_then(|s| s.parse::<u64>().ok())
+        .map(ObservationId)
+        .ok_or(Error::InvalidParams {
+            detail: format!("observation id {raw} is not of the form obs-<n>"),
+        })
+}
+
+/// 窗口 id 形如 `win32:0x00041A0C@1234`：句柄 + 进程 id，用于识别句柄复用。
+pub fn encode_window_id(id: WindowId) -> String {
+    format!("win32:{:#010x}@{}", id.hwnd, id.pid)
+}
+
+fn decode_window_id(raw: &str) -> Result<WindowId> {
+    let rest = raw.strip_prefix("win32:").ok_or(Error::InvalidParams {
+        detail: format!("window id {raw} does not start with win32:"),
+    })?;
+    let (handle, pid) = rest.split_once('@').ok_or(Error::InvalidParams {
+        detail: format!("window id {raw} is missing the process id"),
+    })?;
+    let hwnd = isize::from_str_radix(handle.trim_start_matches("0x"), 16).map_err(|_| {
+        Error::InvalidParams {
+            detail: format!("window id {raw} has a non-hex handle"),
+        }
+    })?;
+    let pid = pid.parse::<u32>().map_err(|_| Error::InvalidParams {
+        detail: format!("window id {raw} has a non-numeric process id"),
+    })?;
+    Ok(WindowId { hwnd, pid })
+}
+
+fn rect_json(r: Rect) -> Value {
+    json!({ "x": r.x, "y": r.y, "width": r.width, "height": r.height })
+}
+
+fn receipt_json(receipt: &action::Receipt) -> Value {
+    let mut out = json!({
+        "dispatched": receipt.dispatched.as_str(),
+        "route": receipt.route.as_str(),
+        "elapsedMs": receipt.elapsed_ms,
+    });
+    if let Some(warning) = &receipt.warning {
+        out["warning"] = json!(warning);
+    }
+    out
+}
+
+fn parse_button(params: &Value) -> Result<input::MouseButton> {
+    // Sky 的 `MouseButton` 是 `"left" | "right" | "middle" | "l" | "r" | "m"`，
+    // 单字母是正式别名，不是缩写容错。
+    match params.get("button").and_then(Value::as_str) {
+        None | Some("left" | "l") => Ok(input::MouseButton::Left),
+        Some("right" | "r") => Ok(input::MouseButton::Right),
+        Some("middle" | "m") => Ok(input::MouseButton::Middle),
+        Some(other) => Err(Error::InvalidParams {
+            detail: format!("unsupported mouse_button: {other}"),
+        }),
+    }
+}
+
+/// 从若干候选键里读一个整数。前一个键缺失时读下一个。
+fn read_i32(params: &Value, keys: &[&str]) -> Option<i32> {
+    keys.iter()
+        .find_map(|key| params.get(*key).and_then(Value::as_i64))
+        .map(|value| value as i32)
+}
+
+fn parse_xy(value: &Value) -> Option<(i32, i32)> {
+    Some((
+        value.get("x")?.as_i64()? as i32,
+        value.get("y")?.as_i64()? as i32,
+    ))
+}
+
+fn parse_point(params: &Value) -> Result<(i32, i32)> {
+    params
+        .get("point")
+        .and_then(parse_xy)
+        .ok_or_else(|| Error::InvalidParams {
+            detail: "either elementId or point {x, y} is required".into(),
+        })
+}
+
+fn collect_nodes(node: &lunacua_native::win::tree::Node) -> Vec<&lunacua_native::win::tree::Node> {
+    lunacua_native::win::tree::flatten(node)
+}
+
+/// 按关键词过滤树。
+///
+/// 保留匹配行及其祖先链（用缩进深度判断父子关系），不匹配的兄弟子树整段丢弃。
+/// 这比「只留匹配行」有用得多：模型看到的是一个完整路径，而不是一堆断线的行。
+fn filter_tree(tree: &str, needle: &str) -> String {
+    let needle = needle.to_lowercase();
+    let lines: Vec<&str> = tree.lines().collect();
+    let mut keep = vec![false; lines.len()];
+    let mut keep_below: Option<usize> = None;
+
+    for (i, line) in lines.iter().enumerate() {
+        let depth = line.chars().take_while(|c| *c == '\t').count();
+        // 上一行匹配后，它下面的整棵子树都保留。
+        if let Some(kept_depth) = keep_below {
+            if depth > kept_depth {
+                keep[i] = true;
+                continue;
+            }
+            keep_below = None;
+        }
+        if line.to_lowercase().contains(&needle) {
+            keep[i] = true;
+            keep_below = Some(depth);
+        }
+    }
+
+    // 补上匹配行的祖先链。
+    for i in (0..lines.len()).rev() {
+        if !keep[i] {
+            continue;
+        }
+        let depth = lines[i].chars().take_while(|c| *c == '\t').count();
+        if depth == 0 {
+            continue;
+        }
+        // 往上找第一个深度严格更小的行。
+        for j in (0..i).rev() {
+            let d = lines[j].chars().take_while(|c| *c == '\t').count();
+            if d < depth {
+                keep[j] = true;
+                if d == 0 {
+                    break;
+                }
+            }
+        }
+    }
+
+    lines
+        .iter()
+        .zip(keep.iter())
+        .filter(|(_, k)| **k)
+        .map(|(line, _)| *line)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Base64 编码。只用于截图 payload。
+pub fn base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let packed = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[(packed >> 18) as usize & 63] as char);
+        out.push(TABLE[(packed >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[(packed >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[packed as usize & 63] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+

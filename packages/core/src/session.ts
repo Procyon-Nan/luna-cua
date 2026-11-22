@@ -1,0 +1,395 @@
+/**
+ * 会话客户端：把协议方法收成有类型的方法，并维护世代一致性。
+ *
+ * 三条不变量，都来自 `doc/02-design/architecture.md`：
+ *
+ * 1. **动作必须带 observationId**。这里不提供「省略观察直接动作」的重载。
+ * 2. **世代不符即拒绝**。helper 重启后 epoch 变化，旧元素 id 全部失效，
+ *    客户端主动报错而不是把请求发过去等它对。
+ * 3. **回执三态**。`possibly_sent` 的语义是「不能重试」，由调用方处理。
+ */
+
+import { Transport, type TransportOptions } from './transport.js'
+import type {
+  AppSummary,
+  Audio,
+  Bounds,
+  AudioParams,
+  DesktopCaptureParams,
+  DesktopDragParams,
+  DesktopPointParams,
+  DesktopReceipt,
+  Capabilities,
+  ClickParams,
+  DispatchEvent,
+  DragParams,
+  KeyParams,
+  LaunchReceipt,
+  MouseButton,
+  Observation,
+  ObserveParams,
+  Policy,
+  PolicyState,
+  PasteParams,
+  Receipt,
+  Screenshot,
+  ScrollParams,
+  SecondaryActionParams,
+  SetValueParams,
+  Stability,
+  StatePhase,
+  TypeParams,
+  WaitParams,
+  WindowRef,
+  WindowSummary,
+} from './types.js'
+
+export interface SessionOptions extends TransportOptions {
+  /**
+   * 自动重启 helper 并在重启后拒绝过期操作。
+   * 关闭时 helper 退出即视为会话结束。
+   */
+  autoRestart?: boolean
+}
+
+/**
+ * 一个 helper 进程的生命周期。
+ */
+export class Session {
+  private transport: Transport
+  private readonly options: SessionOptions
+  private cachedCapabilities: Capabilities | null = null
+
+  constructor(options: SessionOptions) {
+    this.options = options
+    this.transport = new Transport(options)
+  }
+
+  /** helper 的进程世代。每次重启都变。 */
+  get epoch(): number | null {
+    return this.cachedCapabilities?.epoch ?? null
+  }
+
+  get alive(): boolean {
+    return this.transport.alive
+  }
+
+  /**
+   * 订阅派发事件。
+   *
+   * 这是桌宠的接入点：事件在 helper 调用 OS 输入 API 那一刻产生，
+   * 客户端只做转发。
+   */
+  onDispatch(listener: (event: DispatchEvent) => void): () => void {
+    const handler = (params: unknown) => listener(params as DispatchEvent)
+    this.transport.on('event.dispatch', handler)
+    return () => this.transport.off('event.dispatch', handler)
+  }
+
+  /** 订阅状态事件。 */
+  onState(listener: (phase: StatePhase) => void): () => void {
+    const handler = (params: unknown) => {
+      const phase = (params as { phase?: StatePhase })?.phase
+      if (phase) listener(phase)
+    }
+    this.transport.on('event.state', handler)
+    return () => this.transport.off('event.state', handler)
+  }
+
+  /**
+   * 订阅底层错误。
+   *
+   * 正常退出（`shutdown` 后的进程收尾）不会触发——把它当错误上报会让宿主
+   * 在每次正常关闭时都打印一条无意义的告警。
+   */
+  onError(listener: (error: Error) => void): () => void {
+    const onClosed = (error: Error, normal?: boolean) => {
+      if (!normal) listener(error)
+    }
+    const onProtocol = (error: Error) => listener(error)
+    this.transport.on('closed', onClosed)
+    this.transport.on('protocolError', onProtocol)
+    return () => {
+      this.transport.off('closed', onClosed)
+      this.transport.off('protocolError', onProtocol)
+    }
+  }
+
+  async capabilities(): Promise<Capabilities> {
+    const caps = await this.transport.request<Capabilities>('capabilities')
+    this.cachedCapabilities = caps
+    return caps
+  }
+
+  // ---------------------------------------------------------------- session
+
+  async start(sessionId?: string): Promise<{ sessionId: string; epoch: number }> {
+    return this.transport.request('session.start', sessionId ? { sessionId } : {})
+  }
+
+  async end(): Promise<void> {
+    await this.transport.request('session.end')
+  }
+
+  /** 等同物理 Escape，并让 helper 以 130 退出。 */
+  async interrupt(): Promise<void> {
+    await this.transport.request('interrupt')
+  }
+
+  // ---------------------------------------------------------------- discovery
+
+  async listWindows(): Promise<WindowSummary[]> {
+    const result = await this.transport.request<{ windows: WindowSummary[] }>('list_windows')
+    return result.windows
+  }
+
+  async listApps(): Promise<AppSummary[]> {
+    const result = await this.transport.request<{ apps: AppSummary[] }>('list_apps')
+    return result.apps
+  }
+
+  async getWindow(windowId: string): Promise<WindowRef & { className?: string }> {
+    return this.transport.request('get_window', { windowId })
+  }
+
+  /**
+   * 启动一个应用，返回启动前校验到的身份。
+   *
+   * 服务端在启动前做三件事：解析完整路径、读版本资源与签名、过策略。任何一步
+   * 不通过都会在应用启动**之前**返回错误。
+   */
+  async launchApp(app: string): Promise<LaunchReceipt> {
+    return this.transport.request<LaunchReceipt>('launch_app', { app })
+  }
+
+  // ---------------------------------------------------------------- policy
+
+  async getPolicy(): Promise<PolicyState> {
+    return this.transport.request<PolicyState>('policy.get')
+  }
+
+  /** 替换策略。旧审批票据一并作废。 */
+  async setPolicy(policy: Policy): Promise<PolicyState> {
+    return this.transport.request<PolicyState>('policy.set', { policy })
+  }
+
+  /**
+   * 记一次审批。
+   *
+   * `persistent` 只在策略允许「一直允许」时生效；否则返回 `persistent: false`
+   * 且 `downgraded: true`，票据只覆盖一次调用。
+   */
+  async approveApp(
+    app: string,
+    persistent = false,
+  ): Promise<{ app: string; persistent: boolean; downgraded: boolean }> {
+    return this.transport.request('policy.approve', { app, persistent })
+  }
+
+  // ---------------------------------------------------------------- turn
+
+  /** 开始新回合。旧回合按住未放的键、覆盖层、光标抑制会先释放。 */
+  async startTurn(turnId?: string): Promise<{ turnId: string; epoch: number }> {
+    return this.transport.request('turn.start', turnId ? { turnId } : {})
+  }
+
+  /**
+   * 结束当前回合。
+   *
+   * 物理状态（按住的鼠标键、覆盖层窗口、被抑制的系统光标）的作用域是回合，
+   * 不是会话。不发这一步，下一个回合会接手一个脏桌面。
+   */
+  async endTurn(): Promise<{ ok: true; wasActive: boolean }> {
+    return this.transport.request('turn.end')
+  }
+
+  async activateWindow(windowId: string): Promise<void> {
+    await this.transport.request('activate_window', { windowId })
+  }
+
+  // ---------------------------------------------------------------- observe
+
+  async observe(params: ObserveParams): Promise<Observation> {
+    return this.transport.request<Observation>('observe', params)
+  }
+
+  async waitForStable(params: WaitParams): Promise<Stability> {
+    return this.transport.request<Stability>('wait_for_stable', params)
+  }
+
+  // ---------------------------------------------------------------- actions
+
+  async click(params: ClickParams): Promise<Receipt> {
+    return this.transport.request<Receipt>('click', params)
+  }
+
+  async typeText(params: TypeParams): Promise<Receipt> {
+    return this.transport.request<Receipt>('type_text', params)
+  }
+
+  async pressKey(params: KeyParams): Promise<Receipt> {
+    return this.transport.request<Receipt>('press_key', params)
+  }
+
+  async scroll(params: ScrollParams): Promise<Receipt> {
+    return this.transport.request<Receipt>('scroll', params)
+  }
+
+  async setValue(params: SetValueParams): Promise<Receipt> {
+    return this.transport.request<Receipt>('set_value', params)
+  }
+
+  async drag(params: DragParams): Promise<Receipt> {
+    return this.transport.request<Receipt>('drag', params)
+  }
+
+  async performSecondaryAction(params: SecondaryActionParams): Promise<Receipt> {
+    return this.transport.request<Receipt>('perform_secondary_action', params)
+  }
+
+  async paste(params: PasteParams): Promise<Receipt> {
+    return this.transport.request<Receipt>('paste', params)
+  }
+
+  // ---------------------------------------------------------------- audio
+
+  /**
+   * 开始录制系统音频（WASAPI loopback，24 kHz 双声道）。
+   *
+   * 录的是机器上所有正在播放的声音，不是某个应用的。同一时刻只有一路。
+   */
+  async startAudioRecording(params: AudioParams = {}): Promise<{ recording: boolean; maxDurationMs: number }> {
+    return this.transport.request('start_audio_recording', params)
+  }
+
+  /** 停止录制并返回 WAV。没有进行中的录制时报 `-32602`。 */
+  async stopAudioRecording(): Promise<Audio> {
+    return this.transport.request<Audio>('stop_audio_recording')
+  }
+
+  // ---------------------------------------------------------------- desktop
+
+  /**
+   * 整桌面截图。`windows_desktop` 会话的入口，不做窗口裁剪。
+   */
+  async captureDesktop(params: DesktopCaptureParams = {}): Promise<Screenshot> {
+    return this.transport.request<Screenshot>('capture_desktop', params)
+  }
+
+  // ---------------------------------------------------------------- desktop input
+
+  /**
+   * 桌面级点击。
+   *
+   * 与窗口级 `click` 的区别：没有目标窗口。helper 要求至少截过一次图，
+   * 且坐标落在截图覆盖的屏幕区域内。
+   */
+  async desktopClick(params: DesktopPointParams): Promise<DesktopReceipt> {
+    return this.transport.request('desktop_click', params)
+  }
+
+  /** 把指针移到屏幕坐标。 */
+  async desktopMove(params: DesktopPointParams): Promise<DesktopReceipt> {
+    return this.transport.request('desktop_move', params)
+  }
+
+  /** 在屏幕坐标处滚轮，`deltaX` / `deltaY` 单位是一格。 */
+  async desktopScroll(
+    params: DesktopPointParams & { deltaX?: number; deltaY?: number },
+  ): Promise<DesktopReceipt> {
+    return this.transport.request('desktop_scroll', params)
+  }
+
+  /** 按顺序拖过 `path` 里的点。少于两个点会被拒绝。 */
+  async desktopDrag(params: DesktopDragParams): Promise<DesktopReceipt> {
+    return this.transport.request('desktop_drag', params)
+  }
+
+  /** 在屏幕坐标处按下鼠标键并保持。与 `desktopMouseUp` 配对。 */
+  async desktopMouseDown(params: DesktopPointParams): Promise<DesktopReceipt> {
+    return this.transport.request('desktop_mouse_down', params)
+  }
+
+  /** 抬起鼠标键。位置就是当前光标位置。 */
+  async desktopMouseUp(params: { button?: MouseButton } = {}): Promise<DesktopReceipt> {
+    return this.transport.request('desktop_mouse_up', params)
+  }
+
+  /** 桌面级逐字输入。 */
+  async desktopTypeText(params: { text: string }): Promise<DesktopReceipt> {
+    return this.transport.request('desktop_type_text', params)
+  }
+
+  /** 桌面级按键或 `+` 分隔的组合键。 */
+  async desktopPressKey(params: { key: string }): Promise<DesktopReceipt> {
+    return this.transport.request('desktop_press_key', params)
+  }
+
+  /** 经剪贴板粘贴。中文与 emoji 的长文本只能走这条通道。 */
+  async desktopPaste(params: { text: string }): Promise<DesktopReceipt> {
+    return this.transport.request('desktop_paste', params)
+  }
+
+  /** 取消进行中的桌面操作：松开可能还按着的鼠标键。 */
+  async desktopCancel(): Promise<{ ok: boolean }> {
+    return this.transport.request('desktop_cancel', {})
+  }
+
+  /** 关闭桌面会话。`stopped` 表示本次会话是否因 Escape 中断而结束。 */
+  async desktopClose(): Promise<{ ok: boolean; stopped: boolean }> {
+    return this.transport.request('desktop_close', {})
+  }
+
+  // ---------------------------------------------------------------- cursor
+
+  /**
+   * 抑制系统光标，让模型自己的指针成为屏幕上唯一的指针。
+   *
+   * 幂等。抑制由 helper 的专职子进程持有；helper 崩溃时子进程会自行复原，
+   * 调用方不需要在异常路径上补偿。
+   */
+  async suppressSystemCursor(): Promise<{ suppressed: boolean; childPid?: number }> {
+    return this.transport.request('suppress_system_cursor')
+  }
+
+  /** 复原系统光标。没有抑制过时是空操作。 */
+  async restoreSystemCursor(): Promise<{ suppressed: boolean }> {
+    return this.transport.request('restore_system_cursor')
+  }
+
+  // ---------------------------------------------------------------- overlay
+
+  /**
+   * 拉起覆盖层，按整个虚拟桌面铺满，并显示状态条。
+   *
+   * 覆盖层是独立进程，画自绘光标与提示条。它不影响动作能否执行；覆盖层不可用
+   * 时模型仍然能操作，只是用户看不见代理在动。
+   */
+  async startOverlay(): Promise<{ overlay: boolean; pid: number; bounds: Bounds }> {
+    return this.transport.request('start_overlay')
+  }
+
+  /** 关闭覆盖层。 */
+  async stopOverlay(): Promise<{ overlay: boolean }> {
+    return this.transport.request('stop_overlay')
+  }
+
+  /** 移动自绘光标。`pulse` 为真时画一次点击波纹。 */
+  async overlayCursor(params: {
+    x: number
+    y: number
+    pressed?: boolean
+    pulse?: boolean
+  }): Promise<{ overlay: boolean; x: number; y: number }> {
+    return this.transport.request('overlay_cursor', params)
+  }
+
+  /** 设置状态条文本。省略 `text` 隐藏状态条。 */
+  async overlayPill(params: { text?: string } = {}): Promise<{ overlay: boolean; visible: boolean }> {
+    return this.transport.request('overlay_pill', params)
+  }
+
+  async dispose(): Promise<void> {
+    await this.transport.dispose()
+  }
+}
