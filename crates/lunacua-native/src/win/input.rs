@@ -19,7 +19,7 @@ use windows::Win32::System::DataExchange::{
 };
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT,
+    GetLastInputInfo, LASTINPUTINFO, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT,
     KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN,
     MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE,
     MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL,
@@ -30,6 +30,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::error::{Error, Result};
+
+pub(crate) fn last_input_time() -> Option<u32> {
+    let mut last = LASTINPUTINFO {
+        cbSize: size_of::<LASTINPUTINFO>() as u32,
+        dwTime: 0,
+    };
+    unsafe { GetLastInputInfo(&mut last).as_bool().then_some(last.dwTime) }
+}
 
 /// 鼠标按键。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -315,6 +323,11 @@ pub fn click_at(screen_x: i32, screen_y: i32, button: MouseButton, count: u32) -
     for _ in 0..count {
         inputs.push(mouse_input(button.down_flag(), 0, 0, 0));
         inputs.push(mouse_input(button.up_flag(), 0, 0, 0));
+    }
+    if let Some(time) = super::window::handoff_click_time()? {
+        for event in &mut inputs {
+            event.Anonymous.mi.time = time;
+        }
     }
     send(&inputs)
 }

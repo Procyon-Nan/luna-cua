@@ -372,7 +372,7 @@ impl Session {
     pub fn keyboard_focus(&self, hwnd: HWND) -> Option<KeyboardFocus> {
         use windows::Win32::UI::Accessibility::{
             IUIAutomationTextRange, TextPatternRangeEndpoint_End as End, TextPatternRangeEndpoint_Start as Start,
-            UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId, UIA_HyperlinkControlTypeId,
+            UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId, UIA_EditControlTypeId, UIA_HyperlinkControlTypeId,
             UIA_IsReadOnlyAttributeId, UIA_RadioButtonControlTypeId,
         };
         unsafe {
@@ -395,12 +395,13 @@ impl Session {
                 let ranges = pattern.GetSelection().ok()?;
                 if ranges.Length().ok()? != 1 { return None; }
                 let range = ranges.GetElement(0).ok()?;
-                let before = pattern.DocumentRange().ok()?;
+                let doc = pattern.DocumentRange().ok()?;
+                let before = doc.Clone().ok()?;
                 before.MoveEndpointByRange(End, &range, Start).ok()?;
-                let after = pattern.DocumentRange().ok()?;
+                let after = doc.Clone().ok()?;
                 after.MoveEndpointByRange(Start, &range, End).ok()?;
                 // Reject truncation: two different carets beyond the limit must never compare equal.
-                let read = |r: IUIAutomationTextRange| {
+                let read = |r: &IUIAutomationTextRange| {
                     let text = r.GetText(DOCUMENT_TEXT_LIMIT + 1).ok()?;
                     (text.len() <= DOCUMENT_TEXT_LIMIT as usize).then(|| text.to_vec())
                 };
@@ -409,7 +410,19 @@ impl Session {
                     let _ = VariantClear(&mut value);
                     readonly
                 }) == Some(false);
-                Some(EditSelection { before: read(before)?, after: read(after)?, selected: read(range)?, writable })
+                let mut edit = EditSelection { before: read(&before)?, selected: read(&range)?, after: read(&after)?, writable };
+                // Chrome can expose text outside an empty edit as the tail of DocumentRange.
+                // Only a collapsed caret at the start of a confirmed empty value has no tail.
+                if edit.writable && edit.before.is_empty() && edit.selected.is_empty() && !edit.after.is_empty()
+                    && element.CurrentControlType().ok()? == UIA_EditControlTypeId
+                    && element.CurrentFrameworkId().is_ok_and(|id| id == "Chrome")
+                    && range.CompareEndpoints(Start, &range, End).ok()? == 0
+                    && range.CompareEndpoints(Start, &doc, Start).ok()? == 0
+                    && matches!(self.current_value(&element), Ok(None))
+                {
+                    edit.after.clear();
+                }
+                Some(edit)
             } else {
                 // These single controls have no editable caret or independent list selection.
                 if ![UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId, UIA_RadioButtonControlTypeId, UIA_HyperlinkControlTypeId]

@@ -8,6 +8,7 @@ let buffered = Buffer.alloc(0)
 let count = 0
 let foreground = 'sheet'
 let observedWindow
+let desktopObservation = 0
 const events = []
 function write(message) {
   const frame = Buffer.from(JSON.stringify({ jsonrpc: '2.0', ...message }))
@@ -66,18 +67,38 @@ for await (const chunk of process.stdin) {
         events.push([method, params])
         body = { result: { dispatched: 'sent', route: 'send_input', elapsedMs: 1 } }
       }
+    } else if (method === 'shell_show') {
+      if (params.expectedForeground !== foreground) body = focusError
+      else { foreground = 'desktop'; body = { result: { surfaceId: foreground } } }
+    } else if (method === 'shell_icons') {
+      const observationId = String(++desktopObservation)
+      body = { result: { surfaceId:'desktop', observationId, icons:[{id:observationId + '-1',name:'Launcher'}] } }
+    } else if (method === 'shell_open') {
+      if (foreground !== 'desktop' || params.observationId !== String(desktopObservation) || params.elementId !== desktopObservation + '-1') body = focusError
+      else {
+        foreground = 'mail'
+        body = { result: { dispatched:'sent', route:'send_input', elapsedMs:1,
+          ...(process.env.FIXTURE_UNVERIFIED_HANDOFF ? { foregroundChanged:true } : { handoffWindowId:foreground }) } }
+      }
     } else if (method === 'capabilities') {
-      body = { result: { ...wire.capabilities, desktopLease: process.env.FIXTURE_NO_LEASE !== '1',
+      body = { result: { ...wire.capabilities, desktopIcons:true, desktopLease: process.env.FIXTURE_NO_LEASE !== '1',
         observedActions: process.env.FIXTURE_OLD_ACTIONS !== '1', protocolVersion: Number(process.env.FIXTURE_PROTOCOL ?? wire.capabilities.protocolVersion) } }
     } else if (method === 'activate_window') {
-      if (params.expectedForeground && params.expectedForeground !== foreground) {
+      if (process.env.FIXTURE_APP_APPROVAL && params.approvalId !== 'fixture-challenge') {
+        body = { error: { code: -32012, message: 'application approval required', data: {
+          kind: 'approval_required', dispatched: 'not_sent', approvalId: 'fixture-challenge', approvalRequest: {
+            app: 'fixture.exe', displayName: 'Fixture', riskLevel: 'low', kinds: [], allowPersistentApproval: false
+          }
+        } } }
+      } else if (params.expectedForeground && params.expectedForeground !== foreground) {
         body = focusError
       } else {
         foreground = params.windowId
         body = { result: {} }
       }
     } else if (method === 'list_windows') {
-      body = { result: { windows: windows.map(w => ({ ...w, focused: w.windowId === foreground })) } }
+      body = { result: { foregroundId: process.env.FIXTURE_NO_FOREGROUND ? null : foreground,
+        windows: windows.map(w => ({ ...w, focused: w.windowId === foreground })) } }
     } else if (method === 'observe' && params.includeScreenshot && params.windowId !== foreground) {
       body = focusError
     } else if (method === 'observe') {

@@ -148,7 +148,7 @@ fn main() {
             Err(e) => {
                 let mut data = json!({ "kind": error_kind(&e) });
                 // 观察绑定动作的投递后错误必须保留不确定状态。
-                if matches!(method.as_str(), "click" | "view_type" | "view_press" | "view_scroll" | "view_drag") {
+                if matches!(method.as_str(), "click" | "view_type" | "view_press" | "view_scroll" | "view_drag" | "shell_show" | "shell_open") {
                     data["dispatched"] = json!(match e {
                         lunacua_native::Error::InputOutcomeUnknown { .. } => "possibly_sent",
                         _ => "not_sent",
@@ -158,6 +158,8 @@ fn main() {
                 // 能否一直允许」，并在 `policy.approve` 里回填 `app`。塞进
                 // `message` 只能给人读，机器无法可靠解析。
                 if let lunacua_native::Error::ApprovalRequired { request } = &e {
+                    data["dispatched"] = json!("not_sent");
+                    data["approvalId"] = json!(server.approval_id());
                     data["approvalRequest"] = serde_json::to_value(request)
                         .unwrap_or(serde_json::Value::Null);
                 }

@@ -27,6 +27,7 @@ use lunacua_native::win::policy::{self, Target};
 use lunacua_native::win::url_policy;
 use lunacua_native::win::session::{Guard, Turn, Verdict};
 use lunacua_native::win::settle;
+use lunacua_native::win::shell_desktop::{self, Icon, Surface};
 use lunacua_native::win::tree::{format_tree, ScrollDirection};
 use lunacua_native::win::uia::Uia;
 use lunacua_native::win::window::{self, Rect, WindowId};
@@ -87,6 +88,16 @@ impl lunacua_native::win::action::Observer for DispatchCollector {
     }
 }
 
+struct PendingApproval { id: String, method: String, params: Value, app: String }
+
+impl PendingApproval {
+    fn matches(&self, method: &str, params: &Value, id: &Value) -> bool {
+        let (Some(actual), Some(original)) = (params.as_object(), self.params.as_object()) else { return false };
+        id.as_str() == Some(self.id.as_str()) && method == self.method && actual.len() == original.len() + 1
+            && original.iter().all(|(key, value)| actual.get(key) == Some(value))
+    }
+}
+
 pub struct Server {
     pub uia: Uia,
     pub registry: Registry,
@@ -101,8 +112,12 @@ pub struct Server {
     overlay: Option<Overlay>,
     /// 桌面截图注册表。桌面级坐标动作必须引用其中的一张。
     shots: Shots,
+    icons: Option<(ObservationId, Surface, Vec<Icon>)>,
     /// 访问策略与审批票据。
     guard: Guard,
+    // Trusted host approval for this one dispatch. Never retained while awaiting the next frame.
+    approved_app: Option<String>,
+    challenge: Option<PendingApproval>,
     /// 当前回合。物理状态的作用域。
     turn: Turn,
     /// 本次请求里产生的派发事件。分发结束时由调用方取出写回。
@@ -136,7 +151,10 @@ impl Server {
             cursor: None,
             overlay: None,
             shots: Shots::new(),
+            icons: None,
             guard: Guard::load(),
+            approved_app: None,
+            challenge: None,
             turn: Turn::default(),
             pending: Vec::new(),
         })
@@ -164,6 +182,28 @@ impl Server {
 
     /// 分发一个方法。`Ok(value)` 是 result，`Err` 会变成 error。
     pub fn dispatch(&mut self, method: &str, params: &Value) -> Result<Value> {
+        let previous = self.challenge.take();
+        if let Some(id) = params.get("approvalId") {
+            let pending = previous.filter(|pending| pending.matches(method, params, id))
+                .ok_or_else(|| Error::PolicyDenied { reason: "application approval expired or does not match this operation".into() })?;
+            self.approved_app = Some(pending.app);
+            let result = self.dispatch_inner(method, &pending.params);
+            self.approved_app = None;
+            return result;
+        }
+        let result = self.dispatch_inner(method, params);
+        if let Err(Error::ApprovalRequired { request }) = &result {
+            let nonce = unsafe { windows::Win32::System::Com::CoCreateGuid() }
+                .map_err(|e| Error::HResult { call: "CoCreateGuid", hr: e.code().0 })?;
+            self.challenge = Some(PendingApproval { id: format!("{nonce:?}"), method: method.into(),
+                params: params.clone(), app: request.app.clone() });
+        }
+        result
+    }
+
+    pub fn approval_id(&self) -> Option<&str> { self.challenge.as_ref().map(|pending| pending.id.as_str()) }
+
+    fn dispatch_inner(&mut self, method: &str, params: &Value) -> Result<Value> {
         let action: fn(&mut Self, &Value) -> Result<Value> = match method {
             "capabilities" => return Ok(self.capabilities()),
             "session.start" => return self.session_start(params),
@@ -173,6 +213,9 @@ impl Server {
             "get_window" => return self.get_window(params),
             "launch_app" => Self::launch_app,
             "activate_window" => Self::activate_window,
+            "shell_show" => Self::shell_show,
+            "shell_icons" => Self::shell_icons,
+            "shell_open" => Self::shell_open,
             "observe" => Self::observe,
             "wait_for_stable" => Self::wait_for_stable,
             "click" => Self::click,
@@ -227,6 +270,8 @@ impl Server {
             "protocolVersion": VERSION,
             "desktopLease": true,
             "observedActions": true,
+            "desktopIcons": true,
+            "foregroundHandoff": true,
             "epoch": self.epoch(),
             "platform": "windows",
             "screenshot": lunacua_native::win::capture::capture_supported(),
@@ -354,6 +399,7 @@ impl Server {
     }
 
     pub fn finish_turn(&mut self) -> bool {
+        self.challenge = None;
         if self.turn.is_active() {
             self.release_turn_state();
         }
@@ -365,9 +411,11 @@ impl Server {
     /// 三件事必须做，否则下一个回合会接手一个脏桌面：按住未放的鼠标键、
     /// 覆盖层窗口、被抑制的系统光标。
     fn release_turn_state(&mut self) {
+        self.guard.clear_approvals();
         action::release_all();
         self.registry.clear();
         self.shots.clear();
+        self.icons = None;
         self.recorder = None;
         self.overlay = None;
         self.cursor = None;
@@ -398,7 +446,49 @@ impl Server {
                 })
             })
             .collect();
-        Ok(json!({ "windows": items }))
+        Ok(json!({ "windows": items, "foregroundId": shell_desktop::foreground_id(foreground).map(encode_window_id) }))
+    }
+
+    fn shell_show(&mut self, params: &Value) -> Result<Value> {
+        let expected = decode_window_id(params["expectedForeground"].as_str().unwrap_or(""))?;
+        let surface = shell_desktop::surface()?;
+        self.authorize_window(HWND(surface.window.hwnd as _))?;
+        self.registry.clear();
+        self.icons = None;
+        surface.show(expected)?;
+        Ok(json!({ "surfaceId": encode_window_id(surface.window) }))
+    }
+
+    fn shell_icons(&mut self, _: &Value) -> Result<Value> {
+        let surface = shell_desktop::surface()?;
+        self.authorize_window(HWND(surface.window.hwnd as _))?;
+        let icons = surface.observe()?;
+        let bounds = window::window_bounds(HWND(surface.window.hwnd as _))?;
+        let id = self.registry.record_observation(surface.window, bounds, None);
+        let items: Vec<_> = icons.iter().map(|i| json!({
+            "id": format!("{id}-{}", i.child), "name": i.name, "bounds": rect_json(i.bounds),
+        })).collect();
+        self.icons = Some((id, surface, icons));
+        Ok(json!({ "observationId": id.to_string(), "surfaceId": encode_window_id(surface.window), "icons": items }))
+    }
+
+    fn shell_open(&mut self, params: &Value) -> Result<Value> {
+        let id = decode_observation(params["observationId"].as_str().unwrap_or(""))?;
+        let (parent, child) = decode_element_id(params["elementId"].as_str().unwrap_or(""))?;
+        let (surface, icon) = self.icons.as_ref().filter(|(snapshot, _, _)| *snapshot == id && parent == id)
+            .and_then(|(_, surface, icons)| icons.iter().find(|i| i.child as u64 == child).map(|icon| (*surface, icon.clone())))
+            .ok_or(Error::ElementNotObserved { element: child })?;
+        self.registry.validate(surface.window, id)?;
+        self.authorize_window(HWND(surface.window.hwnd as _))?;
+        let foreground = input::foreground_window();
+        if !surface.owns_foreground(foreground) { return Err(Error::ForegroundChanged); }
+        let executable = surface.target_executable(&icon)?;
+        let watch = window::ForegroundHandoff::begin(foreground, &executable)?;
+        self.icons = None;
+        let mut observer = DispatchCollector::new(id, surface.window);
+        let receipt = surface.double_click(&icon, &mut observer)?;
+        self.absorb(observer);
+        Ok(handoff_receipt(&receipt, watch))
     }
 
     fn list_apps(&self) -> Value {
@@ -538,8 +628,14 @@ impl Server {
             aumid,
             is_browser: lunacua_native::win::classify::is_browser(process),
         };
+        if let Some(approved) = self.approved_app.as_deref() {
+            if !target.preferred_id().eq_ignore_ascii_case(approved) {
+                return Err(Error::PolicyDenied { reason: "application identity changed during approval".into() });
+            }
+        }
         match self.guard.check(&target, display_name)? {
-            Verdict::Allowed => {}
+            Verdict::Allowed => self.guard.consume(&target),
+            Verdict::NeedsApproval(_) if self.approved_app.is_some() => {}
             Verdict::NeedsApproval(request) => {
                 // 审批走错误路径而不是「静默放行等调用方处理」：动作没有发生，
                 // 调用方必须显式批准后再重发。
@@ -561,8 +657,10 @@ impl Server {
         self.authorize_window(hwnd)?;
         input::ensure_input_allowed(id.pid)?;
         if let Some(expected) = params.get("expectedForeground").and_then(Value::as_str) {
-            let expected = window::resolve(decode_window_id(expected)?)?;
-            action::ensure_foreground(HWND(expected.id.hwnd as *mut _))?;
+            let expected = decode_window_id(expected)?;
+            let foreground = input::foreground_window();
+            if shell_desktop::foreground_id(foreground) != Some(expected) { return Err(Error::ForegroundChanged); }
+            action::ensure_foreground(foreground)?;
         }
         self.registry.clear();
         window::restore(hwnd)?;
@@ -577,6 +675,7 @@ impl Server {
         let id = self.window_id(params)?;
         let info = window::resolve(id)?;
         let hwnd = HWND(info.id.hwnd as *mut _);
+        self.authorize_window(hwnd)?;
 
         let include_text = params
             .get("includeTree")
@@ -599,6 +698,9 @@ impl Server {
         } else {
             None
         };
+        let url = observed.as_ref().filter(|_| browser)
+            .and_then(|o| lunacua_native::win::url_policy::current_url(&o.root));
+        self.authorize_url(url.as_deref())?;
         // 读取浏览器 URL 所需的树不授予模型元素点击能力。
         let root = observed.as_ref().filter(|_| include_text).map(|o| &o.root);
         let observation = self.registry.record_observation(info.id, info.bounds, root);
@@ -649,8 +751,6 @@ impl Server {
             .collect();
 
         let observed = observed.as_ref();
-        let url = observed.filter(|_| browser)
-            .and_then(|o| lunacua_native::win::url_policy::current_url(&o.root));
         self.registry.record_url(observation, url.clone());
 
         let mut payload = json!({
@@ -763,6 +863,10 @@ impl Server {
             },
         };
 
+        let handoff = params.get("expectApp").map(|value| {
+            let app = value.as_str().ok_or_else(|| Error::InvalidParams { detail: "expectApp must be an app name".into() })?;
+            window::ForegroundHandoff::for_app(target.hwnd, app)
+        }).transpose()?;
         let mut observer = DispatchCollector::new(target.observation, target.window);
         let receipt = match location {
             ClickTarget::Element(element) => {
@@ -779,7 +883,7 @@ impl Server {
         // 发出输入后界面可能已经变化；断连后即使迟到的调用再次引用此观察也拒绝。
         self.registry.invalidate(target.observation, "the click consumed this observation; observe again");
         self.absorb(observer);
-        Ok(receipt_json(&receipt))
+        Ok(match handoff { Some(watch) => handoff_receipt(&receipt, watch), None => receipt_json(&receipt) })
     }
 
     fn view_type(&mut self, params: &Value) -> Result<Value> {
@@ -1533,6 +1637,23 @@ fn receipt_json(receipt: &action::Receipt) -> Value {
     out
 }
 
+fn handoff_receipt(receipt: &action::Receipt, watch: window::ForegroundHandoff) -> Value {
+    let mut result = receipt_json(receipt);
+    match if receipt.dispatched == Dispatched::Sent { watch.finish() } else { Err("click dispatch was incomplete") } {
+        Ok(window::LaunchWindow::Foreground(window)) => result["handoffWindowId"] = json!(encode_window_id(window)),
+        Ok(window::LaunchWindow::Available(window)) => {
+            result["availableWindowId"] = json!(encode_window_id(window));
+            result["warning"] = json!("target window exists in the background; enumerate and activate it explicitly, do not repeat the click");
+        }
+        Err(reason) => {
+            result["foregroundChanged"] = json!(true);
+            let warning = receipt.warning.as_deref().map(|s| format!("{s}; ")).unwrap_or_default();
+            result["warning"] = json!(format!("{warning}{reason}; stop input and read back, do not repeat the click"));
+        }
+    }
+    result
+}
+
 fn parse_button(params: &Value) -> Result<input::MouseButton> {
     // Sky 的 `MouseButton` 是 `"left" | "right" | "middle" | "l" | "r" | "m"`，
     // 单字母是正式别名，不是缩写容错。
@@ -1669,6 +1790,25 @@ pub fn base64(bytes: &[u8]) -> String {
         });
     }
     out
+}
+
+#[cfg(test)]
+mod approval_tests {
+    use super::*;
+
+    #[test]
+    fn resumed_action_binds_the_original_observation_element_and_foreground() {
+        let pending = PendingApproval { id: "nonce".into(), method: "activate_window".into(), app: "app".into(),
+            params: json!({ "windowId": "new", "expectedForeground": "old" }) };
+        let retry = json!({ "windowId": "new", "expectedForeground": "old", "approvalId": "nonce" });
+        assert!(pending.matches("activate_window", &retry, &retry["approvalId"]));
+        assert!(!pending.matches("click", &retry, &retry["approvalId"]));
+        for drift in [json!({ "windowId": "other", "expectedForeground": "old", "approvalId": "nonce" }),
+                      json!({ "windowId": "new", "approvalId": "nonce" }),
+                      json!({ "windowId": "new", "expectedForeground": "old", "approvalId": "stale" })] {
+            assert!(!pending.matches("activate_window", &drift, &drift["approvalId"]));
+        }
+    }
 }
 
 #[cfg(test)]

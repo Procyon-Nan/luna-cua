@@ -4,7 +4,7 @@
 
 2026-11-22：Windows 的持久 JS 已接通枚举、显式切窗、观察、点击、文字输入、按键、滚动、拖动和读回。真实 helper 已核对能力握手、跨进程独占和无效输入拒绝；四类新增动作的 JS 调用、参数及读回由协议夹具验证。真实 Windows 控件写入与跨窗业务验收、整屏动作迁移、macOS 后端及平台分发尚待完成。
 
-2026-11-23：Windows x64 已建立独立 npm 平台包，见[安装验收记录](../05-operations/implementation-status.md)。macOS 后端与跨窗口写入仍待验收。
+2026-11-23：Windows x64 已建立独立 npm 平台包，见[安装验收记录](../05-operations/implementation-status.md)。双窗口登记与草稿读回已通过脚本验收；另有一次 ChatLuna 模型回合完成从桌面经启动器打开应用，详见[验收记录](../05-operations/computer-use-acceptance.md)。双窗口登记的模型回合、整屏动作迁移和 macOS 后端仍待完成。
 
 | 顺序 | 改哪里 | 具体改动及交付条件 |
 |---|---|---|

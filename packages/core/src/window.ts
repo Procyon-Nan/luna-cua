@@ -9,10 +9,11 @@ export interface ViewOptions {
   maxWidth?: number
 }
 
-export type ViewClick = { element: string } | Point
+export type ViewClick = ({ element: string } | Point) & { clickCount?: 1 | 2; expectApp?: string }
 export interface ViewScroll extends Point { deltaX: number; deltaY: number }
 
 export type ObservedInput =
+  | { method: 'shell_open'; observationId: string; elementId: string }
   | ({ method: 'click' } & ClickParams)
   | { method: 'view_type'; observationId: string; text: string }
   | { method: 'view_press'; observationId: string; key: string }
@@ -95,15 +96,21 @@ export function bindWindow(
         observation,
         click: target => act(() => {
           if (!target || typeof target !== 'object') throw new Error('click expects {element} or {x,y}')
-          const fields = Object.keys(target).length
-          if ('element' in target) {
-            if (fields !== 1 || !elements.has(target.element)) {
+          const { clickCount, expectApp, ...location } = target
+          if (clickCount !== undefined && clickCount !== 1 && clickCount !== 2)
+            throw new Error('clickCount must be 1 or 2')
+          if (expectApp !== undefined && (typeof expectApp !== 'string' || !expectApp.trim() || expectApp.length > 260))
+            throw new Error('expectApp requires the exact installed app name')
+          const fields = Object.keys(location).length
+          const options = { clickCount, expectApp }
+          if ('element' in location) {
+            if (fields !== 1 || !elements.has(location.element)) {
               throw new Error('select one element from this observation')
             }
-            return { method: 'click', observationId, elementId: target.element }
+            return { method: 'click', observationId, elementId: location.element, ...options }
           }
           if (fields !== 2) throw new Error('click expects {element} or {x,y}')
-          return { method: 'click', observationId, screenshotId: frame(), point: pixel(target) }
+          return { method: 'click', observationId, screenshotId: frame(), point: pixel(location), ...options }
         }, ClickFailure),
         type: text => act(() => {
           if (!canType) throw new Error('observe a focused writable text selection with tree:true before typing')

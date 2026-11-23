@@ -2,7 +2,7 @@ import { once } from 'node:events'
 import { Worker } from 'node:worker_threads'
 
 type Invoke = (method: string, args: unknown[]) => Promise<unknown>
-type Active = { invoke: Invoke; finish: (error?: Error) => void; calls: number }
+type Active = { invoke: Invoke; finish: (error?: Error) => void; calls: number; pause: () => void; resume: () => void }
 
 // Each turn gets its own QuickJS heap; Node and the desktop live outside it.
 export class ComputerKernel {
@@ -22,6 +22,14 @@ export class ComputerKernel {
 
   get isClosed(): boolean {
     return this.closed
+  }
+
+  /** Only trusted host permission UI pauses the execution budget. Cancellation stays live. */
+  async awaitApproval(ask: () => Promise<void>): Promise<void> {
+    const cell = this.active
+    if (!cell) throw new Error('computer cell ended before approval')
+    cell.pause()
+    try { await ask() } finally { if (this.active === cell) cell.resume() }
   }
 
   static async create(signal?: AbortSignal): Promise<ComputerKernel> {
@@ -57,9 +65,17 @@ export class ComputerKernel {
     if (Buffer.byteLength(code) > 64 * 1024) throw new Error('Code exceeds 64 KiB')
     return new Promise<void>((resolve, reject) => {
       const abort = () => this.close(new Error('Computer cell aborted', { cause: signal.reason }))
-      const timer = setTimeout(() => this.close(new Error('Computer cell timed out')), 30_000)
+      let remaining = 30_000, started = performance.now()
+      const timeout = () => this.close(new Error('Computer cell timed out'))
+      let timer = setTimeout(timeout, remaining)
       signal.addEventListener('abort', abort, { once: true })
-      this.active = { invoke, calls: 0, finish: error => {
+      this.active = { invoke, calls: 0, pause: () => {
+        clearTimeout(timer)
+        remaining -= performance.now() - started
+      }, resume: () => {
+        started = performance.now()
+        timer = setTimeout(timeout, remaining)
+      }, finish: error => {
         clearTimeout(timer)
         signal.removeEventListener('abort', abort)
         this.active = undefined

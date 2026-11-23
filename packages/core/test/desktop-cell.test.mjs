@@ -11,6 +11,24 @@ const start = (config = {}, env) => {
   return { session, cell: DesktopCell.start(session, config, 'fixture', signal) }
 }
 
+test('desktop icon references expire; only verified launches can continue in the destination', async t => {
+  for (const verified of [true, false]) {
+    const cell = await start({}, verified ? {} : { FIXTURE_UNVERIFIED_HANDOFF:'1' }).cell
+    t.after(() => cell.close())
+    const run = code => cell.run(code, signal)
+    await run('var first = await computer.desktop()')
+    await assert.rejects(() => run('first.open(first.icons[0].id)'), /show the desktop/)
+    await run('await computer.showDesktop(); var d = await computer.desktop()')
+    await assert.rejects(() => run('first.open(first.icons[0].id)'), /expired/)
+    await run('await computer.windows(); d.open(d.icons[0].id)')
+    await assert.rejects(() => run('d.open(d.icons[0].id)'), /expired/)
+    await run('var mail = (await computer.windows()).find(w => w.focused); var v = await mail.observe({tree:true})')
+    if (verified) await run('v.click({element:"entry"})')
+    else await assert.rejects(() => run('v.click({element:"entry"})'), /only read back/)
+    await cell.close()
+  }
+})
+
 test('two windows and JS bindings persist across tool calls; image, dispatch and read-back use the wire', async t => {
   const { cell: opening, session } = start()
   const cell = await opening
@@ -40,6 +58,9 @@ test('two windows and JS bindings persist across tool calls; image, dispatch and
 })
 
 test('read-only, old helpers, and closed cells cannot dispatch', async t => {
+  const unfocused = await start({}, { FIXTURE_NO_FOREGROUND: '1' }).cell
+  t.after(() => unfocused.close())
+  await assert.rejects(unfocused.run('var [w] = await computer.windows(); w.activate()', signal), /only read back/)
   await assert.rejects(start({}, { FIXTURE_NO_LEASE: '1' }).cell, /desktopLease/)
   await assert.rejects(start({}, { FIXTURE_OLD_ACTIONS: '1' }).cell, /observedActions/)
   const cell = await start({ enableWrites: false }).cell

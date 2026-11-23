@@ -12,6 +12,13 @@ async function start(t, env) {
 
 const refused = error => error instanceof ActionFailure && error.dispatched === 'not_sent'
 
+test('a helper without handoff support must not receive a launch click', async t => {
+  const { window } = await start(t, { FIXTURE_OLD_ACTIONS:'1' })
+  const view = await window.observe({ tree:true })
+  await assert.rejects(view.click({ element:'entry', clickCount:2, expectApp:'Ledger' }), refused)
+  assert.equal((await window.observe()).observation.documentText, '0')
+})
+
 test('pointer paths use only the original screenshot geometry; legacy helpers never receive new actions', async t => {
   const { window } = await start(t)
   const tree = await window.observe({ tree:true, screenshot:false })

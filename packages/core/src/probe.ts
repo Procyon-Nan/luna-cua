@@ -361,11 +361,12 @@ try {
       point: { x: Math.floor(shot.width / 2), y: Math.floor(shot.height / 3) } }
   }
 
+  const policyClick = await policyTarget()
   await session.setPolicy({ defaultAppAccess: 'approve' })
   let approvalCode = 0
   let approvalApp = ''
   try {
-    await session.click(await policyTarget())
+    await session.click(policyClick)
   } catch (error) {
     const e = error as { code?: number; data?: { approvalRequest?: { app: string } } }
     approvalCode = e.code ?? 0
@@ -380,7 +381,7 @@ try {
   // 默认策略 `allowPersistentApproval = false`，请求持久审批会被降级。
   assert(granted.downgraded === true, 'persistent approval must be downgraded by default')
 
-  const afterApproval = await session.click(await policyTarget())
+  const afterApproval = await session.click(policyClick)
   line('click after approval', afterApproval.dispatched)
   assert(afterApproval.dispatched === 'sent', 'an approved app must be allowed through')
 

@@ -100,7 +100,11 @@ unsafe fn enumerate_inner() -> Result<Vec<AppEntry>> {
             out.push(AppEntry {
                 id: aumid,
                 display_name,
-                executable: None,
+                executable: read_string(&item2, &PROPERTYKEY {
+                    // PKEY_Link_TargetParsingPath; a desktop shortcut's actual target.
+                    fmtid: GUID::from_u128(0xb9b4b3fc_2b51_4a42_b5d8_324146afcf25), pid: 2,
+                }).map(std::path::PathBuf::from).filter(|p| p.is_absolute()
+                    && p.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))),
                 source: AppSource::ShellApp,
                 // 使用统计在 `list_apps` 里统一补齐：那里能一次读取
                 // `UserAssist`，不必每个来源各读一遍。

@@ -163,7 +163,7 @@ impl Guard {
         persistent
     }
 
-    /// 动作派发成功后消费票据。
+    /// 策略通过后为本次请求消费票据；即使后续前台校验失败也不能挪作他用。
     pub fn consume(&mut self, target: &Target<'_>) {
         self.approvals.consume_once(target);
     }

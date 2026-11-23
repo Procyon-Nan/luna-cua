@@ -10,7 +10,7 @@ luna-cua 自己的传输协议。设计依据见 [../03-protocol/sky-transport.m
 | 信封 | 自定义 `{id, method, params, meta}` | **JSON-RPC 2.0** |
 | 回合 | `meta.session_id` + `meta.turn_id` | 显式 `session.start` / `session.end` |
 | 预算 | `meta["x-oai-cua-request-budget-ms"]` | JSON-RPC 默认超时机制 |
-| 审批 | 响应内嵌 `approvalRequest` + 重发 | 服务端主动发 `approval.request` 通知 |
+| 审批 | 响应内嵌 `approvalRequest` + 重发 | 错误回执携带应用信息和单次 `approvalId`，宿主取得同意后恢复原请求 |
 | 展示事件 | 无（覆盖层在独立进程） | **协议一等公民** `event.dispatch` |
 
 ## 帧格式
@@ -55,9 +55,7 @@ JSON-RPC 2.0 三种：
 
 ## 方法全集
 
-共 45 个方法：能力 1、会话 2、策略 3、回合 2、发现 5、观察 2、动作 8、
-音频 2、光标 2、覆盖层 4、桌面 12、控制 1（`interrupt`），外加 `shutdown`。
-名称全集见 `crates/lunacua-helper/src/protocol.rs` 的 `Server::dispatch`。
+方法清单以 [helper 的协议分发实现](../../crates/lunacua-helper/src/protocol.rs)为准。以下按用途说明请求及返回值。
 
 ### 策略与回合
 
@@ -137,8 +135,10 @@ JSON-RPC 2.0 三种：
 {"app": "notepad.exe" | "Microsoft.WindowsNotepad_8wekyb3d8bbwe!App" | "C:\\path\\app.exe"}
 
 // activate_window
-{"windowId": "win32:0x00041A0C"}
+{"windowId": "<目标窗口 ID>", "expectedForeground": "<此前确认的前台 ID>"}
 ```
+
+`list_windows` 在同一响应中返回窗口列表和 `foregroundId`。Explorer 桌面返回桌面表面 ID；明确返回 `null` 时，本回合只读。
 
 `launch_app` 返回启动前校验到的身份：
 
@@ -389,27 +389,27 @@ JSON-RPC 2.0 三种：
 
 ### 审批
 
-服务端主动发通知：
+列出窗口只返回元数据。读取窗口内容、激活窗口或向窗口输入，先检查目标应用策略；需要审批时，原请求返回错误：
 
 ```jsonc
 {
   "jsonrpc": "2.0",
-  "method": "approval.request",
-  "params": {
-    "requestId": "appr_9b2c",
-    "app": "notepad.exe",
-    "displayName": "记事本",
-    "riskLevel": "low",
-    "allowPersistentApproval": true
+  "id": 3,
+  "error": {
+    "code": -32012, "message": "computer use needs approval for notepad.exe (low)",
+    "data": {
+      "kind": "approval_required", "dispatched": "not_sent", "approvalId": "<nonce>",
+      "approvalRequest": { "app": "notepad.exe", "displayName": "记事本", "riskLevel": "low",
+                           "allowPersistentApproval": false, "kinds": [] }
+    }
   }
 }
 ```
 
-客户端回请求：
+ChatLuna 适配器为此操作请求 `computer:application` 人工审批，绑定发起者、回合、应用、操作和目标。应用的 `riskLevel` 随请求展示；宿主使用 ChatLuna 的 `critical` 审批语义，低于 3 级的发起者直接拒绝，其他发起者遵循权限规则并由人批准单次操作。批准后，宿主以同一方法和相同参数追加 `approvalId` 发送一次。helper 校验请求内容和实际应用身份，按原观察及前台条件重新执行预检。票据在使用、下一条不同请求或回合结束时失效。拒绝、取消或等待超时均不投递输入。审批不会重新执行整段 JS；`possibly_sent` 不触发重试。
 
 ```jsonc
-{"jsonrpc": "2.0", "id": "appr_9b2c", "result": {"approved": true, "persist": "session" | "always"}}
-{"jsonrpc": "2.0", "id": "appr_9b2c", "result": {"approved": false}}
+{"jsonrpc":"2.0","id":4,"method":"activate_window","params":{"windowId":"<原窗口>","expectedForeground":"<原前台>","approvalId":"<nonce>"}}
 ```
 
 ### 展示事件
@@ -523,3 +523,11 @@ tree 文本    > 128 KiB  → 截断并标记 truncated: true
 1. `event.dispatch` 里的 `point` 是屏幕坐标还是窗口相对坐标？倾向屏幕坐标（展示层直接用），但需要确认多显示器场景。
 2. 截图是否一并发送 bytes，还是只给 data URL？考虑 base64 开销（增大 33%）。
 3. 是否需要 `observation.diff` 作为可选能力？目前决定不做，但大树场景可能需要。
+
+## Windows 桌面图标与启动器
+
+协议 2 的 Windows helper 使用 `desktopIcons` 声明 Explorer 桌面图标能力。`shell_show({expectedForeground})` 显式显示桌面；`shell_icons({})` 返回 `surfaceId`、`observationId` 和带名称、边界、ID 的图标。`shell_open({observationId,elementId})` 只双击这一观察中的可执行程序或其快捷方式。上述操作使用同一回合租约和 Explorer 应用策略。它们不通过程序路径直接启动应用。
+
+窗口内的 `click` 支持可选的 `clickCount` 和 `expectApp`。预期应用从 Windows 应用目录的唯一显示名解析；桌面快捷方式则从原图标解析目标。声明交接的点击投递后，`handoffWindowId` 表示核实的目标前台窗口，仅用于后续重新观察；获得窗口引用不授予读取或输入权。不能确认交接时保留投递状态，返回警告，当前 JS 回合只读，不重放点击。
+
+若点击后原窗口一直持有前台，且能从程序路径定位唯一的后台窗口，返回 `availableWindowId`。这能用于枚举后显式激活已有窗口；不能据此宣称程序是新启动的。启动器自动隐藏期间，允许焦点经过 Explorer 桌面或任务栏；只有源面板确已隐藏、期间没有其他输入且最终前台属于预期程序，才确认交接。

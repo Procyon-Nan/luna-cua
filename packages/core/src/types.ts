@@ -32,6 +32,13 @@ export interface WindowSummary extends WindowRef {
   minimized: boolean
 }
 
+/** One Explorer icon surface; IDs resolve only against this snapshot. */
+export interface DesktopIcons {
+  observationId: string
+  surfaceId: string
+  icons: { id: string; name: string; bounds: Bounds }[]
+}
+
 export interface AppSummary {
   id: string
   displayName: string
@@ -107,6 +114,8 @@ export interface Capabilities {
   protocolVersion: number
   desktopLease?: boolean
   observedActions?: boolean
+  foregroundHandoff?: boolean
+  desktopIcons?: boolean
   epoch: number
   platform: string
   screenshot: boolean
@@ -164,6 +173,9 @@ export interface Receipt {
   warning?: string
   /** 输入进行期间检测到前台被切走；本回合停止写入。 */
   foregroundChanged?: boolean
+  /** Exact executable and foreground change verified after an observed launch click. */
+  handoffWindowId?: string
+  availableWindowId?: string
 }
 
 export interface Stability {
@@ -276,6 +288,8 @@ export interface ClickParams {
   point?: { x: number; y: number }
   button?: MouseButton
   clickCount?: number
+  /** Exact installed app display name whose foreground is expected after this click. */
+  expectApp?: string
   /**
    * 坐标点击必须提供产生该像素坐标的截图 ID；元素点击省略。
    */

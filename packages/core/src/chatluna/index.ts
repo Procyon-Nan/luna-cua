@@ -9,7 +9,7 @@ import { DesktopCell, type ChatlunaConfig } from './desktop-cell.js'
 import { DesktopTurns } from './turns.js'
 
 export const name = 'lunacua-chatluna'
-export const inject = ['tools'] as const
+export const inject = ['tools', 'permissions'] as const
 
 declare module 'cordis' {
   interface Events {
@@ -28,6 +28,10 @@ export const Config: Schema<ChatlunaConfig> = Schema.object({
 type CellResult = Awaited<ReturnType<DesktopCell['run']>>
 
 export function apply(ctx: Context, config: ChatlunaConfig = {}) {
+  const appPermission = 'computer:application'
+  ctx.permissions.define(appPermission, {
+    description: '允许本次 Computer Use 操作访问指定应用。', ask: 3, grant: 4,
+  })
   const report = (error: unknown) => ctx.logger.warn('Desktop cleanup failed: %s', error)
   const turns = new DesktopTurns(
     (key, signal, onExpired) => DesktopCell.open({
@@ -50,6 +54,10 @@ export function apply(ctx: Context, config: ChatlunaConfig = {}) {
     description: [
       'Run JavaScript on the local desktop. Top-level variables persist across calls within this agent turn.',
       'Start with var wins = await computer.windows(); show(wins). Select a window from that result.',
+      'To open a desktop shortcut through the UI: await computer.showDesktop(); var desk = await computer.desktop(); show(desk.icons). Then show(await desk.open(id)) with the exact observed icon id; open double-clicks the icon.',
+      'If the receipt has availableWindowId, match that ID in computer.windows() and explicitly activate that window before observing it. Do not repeat the launch.',
+      'To launch through an app panel, inspect its tree or screenshot, then view.click({element:id,expectApp:name}) or use {x,y,expectApp:name} with the exact installed app name. Use clickCount:2 for double-click. Read the receipt and enumerate windows again; handoffWindowId identifies the verified foreground.',
+      'When asked only to open an app, stop once the requested UI path and resulting foreground are verified. Do not inspect the app contents or use shell commands for a UI-only task.',
       'Save it as win. Use await win.activate(); var view = await win.observe({tree:true,screenshot:true}); show(view).',
       'show() returns text and screenshots to your next model step. Inspect them before choosing a target.',
       'Click with view.click({element:id}) from the tree or view.click({x,y}) in screenshot pixels.',
@@ -61,7 +69,18 @@ export function apply(ctx: Context, config: ChatlunaConfig = {}) {
     args: ToolSchema.args({ code: ToolSchema.string().required().description('JavaScript desktop cell') }),
     traits,
     permission: () => ({ name: 'tool:computer_run', risk: 'dangerous' }),
-    run: ({ code }, call) => turns.run(call, code),
+    run: ({ code }, call) => turns.run(call, code, signal => async (request, method, target) => {
+      const result = await ctx.permissions.authorizeTool({
+        name: appPermission, tool: 'computer_run',
+        target: { app: request.app, displayName: request.displayName, method, target, riskLevel: request.riskLevel },
+        // Native policy requested an explicit approval. Critical questions are human-only and never remembered.
+        risk: 'critical', ask: true,
+        reason: `允许对 ${request.displayName} 执行本次 ${method} 操作？`,
+        actor: call.actor, speakers: call.speakers ?? [], location: call.location, routeId: call.routeId,
+        agent: call.agent, turn: call.turn, origin: call.origin, signal,
+      })
+      if (!result.ok) throw new Error(`application approval denied: ${result.reason}`)
+    }),
     render: {
       result: (_args, value) => ({ kind: 'generic', content: (value as CellResult).content }),
     },

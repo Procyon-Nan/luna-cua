@@ -57,7 +57,10 @@ const setup = `
     const list = call('windows', null, [])
     for (let i = 0; i < list.length; i++) list[i] = window(list[i])
     return list
-  } }) })
+  }, desktop() {
+    const {ref, icons} = call('desktop', null, [])
+    return freeze({icons, open: id => call('openIcon', ref, [id])})
+  }, showDesktop: () => call('showDesktop', null, []) }) })
   defineProperty(globalThis, 'show', { value(value) {
     const ref = getView(value)
     if (ref !== undefined) call('showView', ref, [])

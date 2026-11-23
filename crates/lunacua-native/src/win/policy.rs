@@ -276,8 +276,7 @@ impl Approvals {
         &self.persistent
     }
 
-    /// 该应用是否已有票据。单次票据在这里**不消费**——调用方先查、
-    /// 确认动作真的派发了再 `consume_once`。
+    /// 只查询是否已有票据；授权本次请求后由调用方消费单次票据。
     pub fn allows(&self, target: &Target<'_>) -> bool {
         let ids = target.identifiers();
         if ids
@@ -292,7 +291,7 @@ impl Approvals {
         }
     }
 
-    /// 消费单次票据。动作派发成功后调用。
+    /// 为一次已通过策略校验的请求消费对应票据。
     pub fn consume_once(&mut self, target: &Target<'_>) {
         let ids = target.identifiers();
         if self

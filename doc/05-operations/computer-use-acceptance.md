@@ -28,4 +28,10 @@
 - Windows：核查 [SendInput](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-sendinput) 的输入投递数量及完整性级别限制、[SetForegroundWindow](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setforegroundwindow) 的前台约束。测试真实 Windows 应用、UAC/锁屏和不同 DPI；拒绝输入或捕获不可用是有效的阻塞结果。
 - macOS：分别核查 [ScreenCaptureKit](https://developer.apple.com/documentation/screencapturekit) 的捕获权限和图像尺寸、[AXUIElement](https://developer.apple.com/documentation/applicationservices/axuielement) 的窗口和焦点、[CGEvent](https://developer.apple.com/documentation/coregraphics/cgevent) 的输入投递。用实际签名和分发身份验证拒绝、授予及撤销权限，覆盖 Retina 与外接屏。API 存在并不能证明窗口关联正确或输入与前台校验是原子的。
 
-**执行状态**：2026-11-22 已在 Windows 无头 Chrome 检查离线夹具的成功与失败判定；新契约的 Windows 原生输入、接管、异常回收和完整 ChatLuna 回合待验收。macOS 无实机记录。
+**场景 02 执行记录（2026-11-23）**：Windows 11 x64（26100），Chrome 157.0.8103.79，两个独立进程及临时配置，UIA 树观察，回合标识 `cross-window-invoices`。修复前，空金额框的 ValuePattern 报告空值，TextPattern 在折叠光标后额外报告一个字符；首字符投递后该尾部消失，helper 返回 `possibly_sent` 并停写。修复后，开发 helper 与 Windows 平台包中的 release helper 分别用新窗口通过。观察邮件读出 LF-204 / 86.40、LF-106 / 17.35、LF-317 / 209.08，按票号输入并读回，页面独立核验三笔各一次、草稿合计 312.83 元、模拟发送 0 次。执行者为[脚本](../../scripts/probe-cross-window.mjs)驱动的生产 DesktopCell，无模型参与。
+
+场景 02 的 ChatLuna 模型回合、意外切窗与异常回收等场景需分别验收。macOS 无实机记录。
+
+**启动器实测（2026-11-23，Windows 11 x64）**：经生产 DesktopCell 从 Explorer 读到 Maye Lite、双击桌面图标、核对启动器前台；该面板的 UIA 树只有根节点。按窗口截图辨认 RustDesk 项目并双击（本机 Maye Lite 开启“双击运行项目”），观察到此前未运行的 RustDesk 进程及其前台主窗口。此样本中点击回执为 `sent`，helper 在焦点中转时停止了后续输入；前台结果由独立只读查询核对。随后补充了启动器隐藏时经系统外壳的交接判定和回归测试；复验遇到前台变化，在显示桌面前停写。
+
+**启动器模型回合（同日 09:57–09:58）**：本地 ChatLuna 会话记录显示，模型仅调用 `computer_run`，共 7 次。从 Explorer 桌面双击 Maye Lite 后，另行枚举窗口、激活并查看面板截图。首次面板点击将来源误填为预期应用；随后省略 `expectApp` 双击 RustDesk，通过窗口枚举核对前台并回复用户。此回合验证了指定的界面路径；到 RustDesk 的自动交接未获验证。

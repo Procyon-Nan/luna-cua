@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { resolveHelperPath } from '../locate.js'
-import { ActionFailure, Session } from '../session.js'
-import type { DispatchEvent, Observation, Receipt } from '../types.js'
+import { ActionFailure, Session, type ApproveAction } from '../session.js'
+import type { DesktopIcons, DispatchEvent, Observation, Receipt } from '../types.js'
 import type { DesktopWindow, ViewOptions, WindowView } from '../window.js'
 import { ComputerKernel } from './kernel.js'
 
@@ -51,6 +51,7 @@ function applyViewAction(view: WindowView, method: string, arg: unknown): Promis
 export class DesktopCell {
   private readonly windows = new Map<string, DesktopWindow>()
   private readonly views = new Map<string, WindowView>()
+  private icons?: DesktopIcons
   // Set the baseline once; rediscovery after external focus changes cannot authorize taking it back.
   private foreground?: string | null
 
@@ -94,8 +95,7 @@ export class DesktopCell {
     return this.foreground
   }
 
-  private updateWindows(current: DesktopWindow[]) {
-    const focused = current.find(w => w.focused)?.windowId ?? null
+  private updateWindows({ windows: current, foregroundId: focused }: Awaited<ReturnType<Session['windowSnapshot']>>) {
     if (this.foreground === undefined) this.foreground = focused
     else if (this.foreground !== focused) this.foreground = null
 
@@ -111,7 +111,12 @@ export class DesktopCell {
     })
   }
 
-  async run(code: string, signal: AbortSignal): Promise<Result> {
+  private afterClick(receipt: Receipt) {
+    if (receipt.dispatched === 'possibly_sent' || receipt.foregroundChanged) this.foreground = null
+    else if (receipt.dispatched === 'sent' && receipt.handoffWindowId) this.foreground = receipt.handoffWindowId
+  }
+
+  async run(code: string, signal: AbortSignal, approve?: ApproveAction): Promise<Result> {
     const content: Block[] = []
     const receipts: string[] = []
     let textLeft = 32_768, imageLeft = 8 * 1024 * 1024, filesLeft = 4
@@ -133,16 +138,45 @@ export class DesktopCell {
       try {
         if (method === 'show') { print(ref); return null }
         if (method === 'windows') {
-          const current = await this.session.windows()
+          const current = await this.session.windowSnapshot()
           check()
           return this.updateWindows(current)
         }
+        if (method === 'desktop' || method === 'showDesktop') {
+          if (!(await this.session.capabilities()).desktopIcons) throw new Error('this helper lacks desktop icon support')
+          if (this.foreground === undefined) this.updateWindows(await this.session.windowSnapshot())
+          if (method === 'showDesktop') {
+            const expected = this.foregroundForInput()
+            this.icons = undefined
+            inputInFlight = method
+            this.foreground = (await this.session.showDesktop(expected)).surfaceId
+            receipts.push('desktop shown')
+            return null
+          }
+          const snapshot = await this.session.desktopIcons()
+          check()
+          this.icons = snapshot
+          return { ref: snapshot.observationId, icons: snapshot.icons }
+        }
         if (typeof ref !== 'string') throw new Error('invalid desktop reference')
+        if (method === 'openIcon') {
+          const snap = this.icons
+          if (snap?.observationId !== ref) throw new Error('desktop observation expired')
+          if (this.foregroundForInput() !== snap.surfaceId) throw new Error('show the desktop and observe its icons before opening one')
+          if (typeof arg !== 'string' || !snap.icons.some(icon => icon.id === arg)) throw new Error('select an icon from this observation')
+          this.icons = undefined
+          inputInFlight = method
+          const receipt = await this.session.openDesktopIcon(snap.observationId, arg)
+          this.afterClick(receipt)
+          receipts.push('desktop double-click: ' + describeReceipt(receipt))
+          return receipt
+        }
         if (method === 'activate' || method === 'observe') {
           const w = this.windows.get(ref)
           if (!w) throw new Error('window expired; enumerate again')
           if (method === 'activate') {
             const expected = this.foregroundForInput()
+            this.icons = undefined
             inputInFlight = 'activate'
             await w.activate(expected)
             this.foreground = w.windowId
@@ -174,14 +208,16 @@ export class DesktopCell {
         if (this.foregroundForInput() !== view.observation.window.windowId) throw new Error('activate this window and observe it before input')
         inputInFlight = method
         const receipt = await applyViewAction(view, method, arg)
-        if (receipt.foregroundChanged || (keyboard && receipt.dispatched === 'possibly_sent')) this.foreground = null
-        receipts.push(method + ': ' + receipt.dispatched + (receipt.warning ? '; ' + receipt.warning : ''))
+        if (method === 'click') this.afterClick(receipt)
+        else if (receipt.foregroundChanged || (keyboard && receipt.dispatched === 'possibly_sent')) this.foreground = null
+        receipts.push(method + ': ' + describeReceipt(receipt))
         return receipt
       } catch (error) {
         if (error instanceof ActionFailure) receipts.push(method + ': ' + error.dispatched)
         const data = (error as { data?: { kind?: string } } | null)?.data
         if (data?.kind === 'foreground_changed' || data?.kind === 'keyboard_focus_changed' ||
-            (keyboard && error instanceof ActionFailure && error.dispatched === 'possibly_sent')) {
+            ((keyboard || method === 'click' || method === 'openIcon' || method === 'showDesktop') &&
+              error instanceof ActionFailure && error.dispatched === 'possibly_sent')) {
           if (method === 'observe' && this.windows.get(ref as string)?.windowId !== this.foreground) {
             throw new Error('cannot capture a background window; request its tree or activate it first', { cause: error })
           }
@@ -191,7 +227,11 @@ export class DesktopCell {
       } finally { inputInFlight = undefined }
     }
     try {
-      await this.kernel.run(code, invoke, signal)
+      await this.session.withApproval(approve && (async (...args) => {
+        check()
+        await this.kernel.awaitApproval(() => approve(...args))
+        check()
+      }), () => this.kernel.run(code, invoke, signal))
     } catch (error) {
       // Preserve completed dispatch evidence even when a later line of JS fails.
       if (inputInFlight) receipts.push(inputInFlight + ': possibly_sent; observe before further input')
@@ -209,4 +249,10 @@ export class DesktopCell {
     this.views.clear()
     return this.session.dispose()
   }
+}
+
+function describeReceipt(receipt: Receipt) {
+  const window = receipt.handoffWindowId ? '; verified foreground: ' + receipt.handoffWindowId
+    : receipt.availableWindowId ? '; verified background candidate: ' + receipt.availableWindowId : ''
+  return receipt.dispatched + window + (receipt.warning ? '; ' + receipt.warning : '')
 }

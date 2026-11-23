@@ -18,6 +18,7 @@ pub mod registry;
 pub mod session;
 pub mod settle;
 pub mod shell_apps;
+pub mod shell_desktop;
 pub mod tree;
 pub mod url_policy;
 pub mod user_assist;

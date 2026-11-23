@@ -215,6 +215,7 @@ try {
   assert(policyText.includes('defaultAppAccess: allow'), 'policy get must report the default')
 
   // 切到审批制：动作必须被拒绝，再审批放行。
+  const policyClick = { ...await editTarget(), action: 'click' }
   const deniedPolicy = textOf(
     await policy.handler({ action: 'set', policy: { defaultAppAccess: 'approve' } }, {}),
   )
@@ -222,7 +223,7 @@ try {
 
   let approvalApp = ''
   try {
-    await clickEdit()
+    await act.handler(policyClick, {})
   } catch (error) {
     const e = error as { code?: number; data?: { approvalRequest?: { app: string } } }
     assert(e.code === -32012, `an unapproved app must be rejected with approval_required, got ${e.code}`)
@@ -241,7 +242,7 @@ try {
     'a downgraded approval must be reported as such',
   )
 
-  const afterApproval = await clickEdit()
+  const afterApproval = await act.handler(policyClick, {})
   assert(
     textOf(afterApproval).includes('dispatched: sent'),
     'an approved app must be allowed through',

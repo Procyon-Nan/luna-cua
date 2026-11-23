@@ -50,7 +50,7 @@ interface PendingRequest {
  *
  * 事件分两类：
  * - `response`：带 id 的响应，按 id 匹配到 pending 请求
- * - `event`：通知（`event.dispatch` / `event.state` / `approval.request`），
+ * - `event`：通知（`event.dispatch` / `event.state`），
  *   通过 EventEmitter 抛给上层
  */
 export class Transport extends EventEmitter {

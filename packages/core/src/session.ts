@@ -15,10 +15,12 @@ export { ActionFailure, ClickFailure } from './click-failure.js'
 import { bindWindow, type DesktopWindow, type ObservedInput } from './window.js'
 import type {
   AppSummary,
+  ApprovalRequest,
   Audio,
   Bounds,
   AudioParams,
   DesktopCaptureParams,
+  DesktopIcons,
   DesktopDragParams,
   DesktopPointParams,
   DesktopReceipt,
@@ -48,6 +50,7 @@ import type {
 } from './types.js'
 
 export type SessionOptions = TransportOptions
+export type ApproveAction = (request: ApprovalRequest, method: string, target: string) => Promise<void>
 
 /** One Session owns one helper process. */
 export class Session {
@@ -58,6 +61,14 @@ export class Session {
   private activeGeneration?: number
   private inputRevision = 0
   private closing?: Promise<void>
+  private approve?: ApproveAction
+
+  /** Scoped to the serialized cell; the guest never receives this capability. */
+  async withApproval<T>(approve: ApproveAction | undefined, run: () => Promise<T>): Promise<T> {
+    if (this.approve) throw new Error('another cell owns application approval')
+    this.approve = approve
+    try { return await run() } finally { this.approve = undefined }
+  }
 
   constructor(options: SessionOptions) {
     this.transport = new Transport(options)
@@ -124,7 +135,7 @@ export class Session {
     })
   }
 
-  private async request<T>(method: string, params?: unknown): Promise<T> {
+  private async request<T>(method: string, params: unknown = {}): Promise<T> {
     if (this.closing) throw new RequestNotWritten('session is closing')
     if (!this.helper) {
       const generation = this.generation
@@ -135,7 +146,30 @@ export class Session {
       }
       if (this.generation !== generation) throw new RequestNotWritten('session or turn ended before request')
     }
-    return this.transport.request<T>(method, params)
+    const approve = this.approve
+    const generation = this.generation
+    const revision = this.inputRevision
+    try {
+      return await this.transport.request<T>(method, params)
+    } catch (error) {
+      const failure = error as { code?: number; data?: { kind?: string; dispatched?: string; approvalId?: string; approvalRequest?: ApprovalRequest } }
+      const request = failure.data?.approvalRequest
+      if (!approve || failure.code !== -32012 || failure.data?.kind !== 'approval_required' ||
+          failure.data.dispatched !== 'not_sent' || !failure.data.approvalId || !request || typeof request.app !== 'string' || !request.app ||
+          !params || typeof params !== 'object') throw error
+      const target = 'windowId' in params ? params.windowId : 'observationId' in params ? params.observationId : undefined
+      try {
+        await approve(request, method, typeof target === 'string' ? target : '')
+      } catch (cause) {
+        throw new RequestNotWritten(cause instanceof Error ? cause.message : String(cause), { cause })
+      }
+      if (this.approve !== approve || this.closing || this.generation !== generation || this.inputRevision !== revision) {
+        throw new RequestNotWritten('desktop request changed while waiting for application approval')
+      }
+      // A single retry of the refused RPC with the original IDs and foreground preconditions.
+      // The helper rechecks the app identity and never stores this grant for another request.
+      return this.transport.request<T>(method, { ...params, approvalId: failure.data.approvalId })
+    }
   }
 
   private input<T>(method: string, params?: unknown): Promise<T> {
@@ -169,13 +203,21 @@ export class Session {
 
   // ---------------------------------------------------------------- discovery
 
+  private windowList() {
+    return this.request<{ windows: WindowSummary[]; foregroundId?: string | null }>('list_windows')
+  }
+
   async listWindows(): Promise<WindowSummary[]> {
-    const result = await this.request<{ windows: WindowSummary[] }>('list_windows')
-    return result.windows
+    return (await this.windowList()).windows
   }
 
   /** 从实际枚举结果绑定窗口；引用在会话或回合结束时失效。 */
   async windows(): Promise<DesktopWindow[]> {
+    return (await this.windowSnapshot()).windows
+  }
+
+  /** Bind windows and their foreground baseline from the same helper response. */
+  async windowSnapshot() {
     const generation = this.generation
     const assertCurrent = () => {
       if (generation !== this.generation || generation !== this.activeGeneration || !this.alive) {
@@ -183,15 +225,29 @@ export class Session {
       }
     }
     assertCurrent()
-    const summaries = await this.listWindows()
+    const { windows, foregroundId = windows.find(w => w.focused)?.windowId ?? null } = await this.windowList()
     assertCurrent()
-    return summaries.map(summary => bindWindow(summary, this, assertCurrent, () => this.inputRevision,
-      input => this.observedInput(input)))
+    return { foregroundId, windows: windows.map(summary => bindWindow(summary, this, assertCurrent,
+      () => this.inputRevision, input => this.observedInput(input))) }
   }
 
   async listApps(): Promise<AppSummary[]> {
     const result = await this.request<{ apps: AppSummary[] }>('list_apps')
     return result.apps
+  }
+
+  async desktopIcons(): Promise<DesktopIcons> {
+    return this.request('shell_icons')
+  }
+
+  async showDesktop(expectedForeground: string): Promise<{ surfaceId: string }> {
+    try {
+      return await this.input('shell_show', { expectedForeground })
+    } catch (error) { throw new ActionFailure(error) }
+  }
+
+  async openDesktopIcon(observationId: string, elementId: string): Promise<Receipt> {
+    return this.observedInput({ method: 'shell_open', observationId, elementId })
   }
 
   async getWindow(windowId: string): Promise<WindowRef & { className?: string }> {
@@ -267,6 +323,8 @@ export class Session {
   // ---------------------------------------------------------------- actions
 
   private async observedInput({ method, ...params }: ObservedInput): Promise<Receipt> {
+    if (method === 'click' && 'expectApp' in params && params.expectApp !== undefined && this.helper?.foregroundHandoff !== true)
+      throw new ClickFailure('helper does not support foreground handoff', true)
     if (method !== 'click' && this.helper?.observedActions !== true) {
       throw new ActionFailure('helper does not support observed window actions', true)
     }

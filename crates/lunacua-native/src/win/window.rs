@@ -13,11 +13,17 @@ use windows::Win32::Graphics::Dwm::{
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumChildWindows, EnumWindows, GetAncestor, GetClassNameW, GetDesktopWindow, GetWindow,
     GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, IsIconic,
-    IsWindowVisible, GA_ROOT, GWL_EXSTYLE, GW_OWNER, WS_EX_TOOLWINDOW,
+    IsWindowVisible, GA_ROOT, GWL_EXSTYLE, GW_OWNER, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TRANSPARENT,
 };
 
 use crate::error::{Error, Result};
 use crate::win::process;
+
+#[path = "foreground_handoff.rs"]
+mod foreground_handoff;
+pub use foreground_handoff::{ForegroundHandoff, LaunchWindow};
+pub(crate) use foreground_handoff::handoff_click_time;
 
 /// 窗口的稳定标识。
 ///
@@ -92,6 +98,10 @@ const NOISE_CLASSES: &[&str] = &[
     "Input Occlusion Window",
     "Backstop Window",
     "Program Manager",
+    "Progman",
+    "WorkerW",
+    "Shell_TrayWnd",
+    "Shell_SecondaryTrayWnd",
     "Taskbar",
     "Windows.UI.Core.CoreWindow",
     "Windows.UI.Core.AppWindow",
@@ -208,9 +218,13 @@ fn is_visible_top_level(hwnd: HWND, allow_minimized: bool) -> bool {
         if !allow_minimized && IsIconic(hwnd).as_bool() {
             return false;
         }
-        // 工具窗口不是任务栏应用，通常也不是用户目标。
+        // Launchers can legitimately use WS_EX_TOOLWINDOW to stay out of the taskbar.
+        // Keep named, enabled, activatable panels; leave overlays and the shell out.
         let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
-        if ex_style & WS_EX_TOOLWINDOW.0 != 0 {
+        if ex_style & WS_EX_TOOLWINDOW.0 != 0 && (ex_style & (WS_EX_TRANSPARENT.0 | WS_EX_NOACTIVATE.0) != 0
+            || !windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(hwnd).as_bool()
+            || windows::Win32::Graphics::Gdi::MonitorFromWindow(hwnd, windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONULL).is_invalid()
+            || window_title(hwnd).trim().is_empty()) {
             return false;
         }
         // 有 owner 的窗口是对话框/弹出窗口，由所属窗口单独处理。

@@ -1,4 +1,5 @@
 import type { DesktopCell } from './desktop-cell.js'
+import type { ApproveAction } from '../session.js'
 
 interface Turn {
   agent: object
@@ -42,6 +43,7 @@ export class DesktopTurns {
   async run(
     call: { agent?: object; turn?: string; signal: AbortSignal },
     code: string,
+    approve?: (signal: AbortSignal) => ApproveAction,
   ) {
     const turn = call.agent && this.turns.get(call.agent)
     if (!turn || turn.key !== call.turn || this.disposed) {
@@ -59,7 +61,7 @@ export class DesktopTurns {
       const runtime = await cell
       controller.signal.throwIfAborted()
       try {
-        const value = await runtime.run(code, controller.signal)
+        const value = await runtime.run(code, controller.signal, approve?.(controller.signal))
         controller.signal.throwIfAborted()
         return value
       } finally {
