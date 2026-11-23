@@ -115,7 +115,7 @@ pub enum LaunchWindow {
 impl ForegroundHandoff {
     /// Resolve an exact display name through the local Shell catalog before clicking.
     /// The name is not matched to a window title and never used as a launch command.
-    pub fn for_app(source: HWND, name: &str) -> Result<Self> {
+    pub fn resolve_app(name: &str) -> Result<PathBuf> {
         if name.trim().is_empty() || name.len() > 260 {
             return Err(Error::InvalidParams {
                 detail: "expectApp requires an installed app name".into(),
@@ -124,14 +124,13 @@ impl ForegroundHandoff {
         let mut matched = shell_apps::enumerate()?
             .into_iter()
             .filter(|app| app.display_name.eq_ignore_ascii_case(name));
-        let executable = matched
+        matched
             .next()
             .and_then(|app| app.executable)
-            .filter(|_| matched.next().is_none())
+            .filter(|path| matched.next().is_none() && path.is_file())
             .ok_or_else(|| Error::InvalidParams {
                 detail: format!("no unique Shell executable for app {name}"),
-            })?;
-        Self::begin(source, &executable)
+            })
     }
 
     pub fn begin(source: HWND, expected_executable: &Path) -> Result<Self> {

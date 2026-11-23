@@ -20,11 +20,20 @@ test('desktop icon references expire; only verified launches can continue in the
     await assert.rejects(() => run('first.open(first.icons[0].id)'), /show the desktop/)
     await run('await computer.showDesktop(); var d = await computer.desktop()')
     await assert.rejects(() => run('first.open(first.icons[0].id)'), /expired/)
-    await run('await computer.windows(); d.open(d.icons[0].id)')
+    const opened = await run(`
+      var r = await d.open(d.icons[0].id);
+      var wins = await computer.windows(), mail = wins.find(w => w.windowId === r.handoffWindowId && w.focused);
+      if (mail) { var v = await mail.observe(); show(v) } else show(wins);
+    `)
+    assert.equal(opened.content.filter(b => b.type === 'file').length, verified ? 1 : 0)
+    if (verified) assert.equal(JSON.parse(opened.content[0].text).window.windowId, 'mail')
     await assert.rejects(() => run('d.open(d.icons[0].id)'), /expired/)
-    await run('var mail = (await computer.windows()).find(w => w.focused); var v = await mail.observe({tree:true})')
-    if (verified) await run('v.click({element:"entry"})')
-    else await assert.rejects(() => run('v.click({element:"entry"})'), /only read back/)
+    if (verified) {
+      const terminal = await run('await v.click({x:5,y:2,clickCount:2,expectApp:"Sheet"})')
+      assert.deepEqual(terminal.content, [{ type:'text', text:'click: sent; verified foreground: sheet' }])
+    } else {
+      await assert.rejects(() => run('(await computer.windows()).find(w => w.focused).activate()'), /only read back/)
+    }
     await cell.close()
   }
 })
@@ -41,8 +50,9 @@ test('two windows and JS bindings persist across tool calls; image, dispatch and
   const view = await run('await mail.activate(); var v = await mail.observe({tree:true}); await show(v)')
   assert(!JSON.stringify(view.filter(b => b.type === 'text')).includes('Y3Vh'))
   assert.deepEqual(view.find(b => b.type === 'file'), {type:'file', mediaType:'image/png', data:{type:'data', data:'Y3Vh'}})
-  const result = await run('await v.click({element:"entry"}); var after = await mail.observe({tree:true}); await show(after.documentText)')
-  assert.equal(result[0].text, '1')
+  const result = await run('await v.click({x:5,y:2}); var after = await mail.observe({tree:true}); show(after)')
+  assert.equal(JSON.parse(result[0].text).documentText, '1')
+  assert.equal(result.filter(b => b.type === 'file').length, 1)
   assert.match(result.at(-1).text, /click: sent/)
   await assert.rejects(() => run('await after.click({element:"entry"}); throw Error("later line failed")'),
     error => /later line failed/.test(error.message) && /click: sent/.test(error.message))

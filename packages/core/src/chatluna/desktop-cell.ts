@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { resolveHelperPath } from '../locate.js'
-import { ActionFailure, Session, type ApproveAction } from '../session.js'
+import { ActionFailure, Session } from '../session.js'
 import type { DesktopIcons, DispatchEvent, Observation, Receipt } from '../types.js'
 import type { DesktopWindow, ViewOptions, WindowView } from '../window.js'
 import { ComputerKernel } from './kernel.js'
@@ -75,6 +75,11 @@ export class DesktopCell {
       if (!caps.desktopLease || !caps.observedActions) throw new Error('computer_run requires a helper with desktopLease and observedActions support')
       signal.throwIfAborted()
       await session.start(turn)
+      // Tool authorization satisfies the default app prompt for this private helper only.
+      const { policy } = await session.getPolicy()
+      if (policy.defaultAppAccess === 'approve') {
+        await session.setPolicy({ ...policy, defaultAppAccess: 'allow' })
+      }
       kernel = await ComputerKernel.create(signal)
       signal.throwIfAborted()
       return new DesktopCell(session, kernel, config.enableWrites !== false)
@@ -116,7 +121,7 @@ export class DesktopCell {
     else if (receipt.dispatched === 'sent' && receipt.handoffWindowId) this.foreground = receipt.handoffWindowId
   }
 
-  async run(code: string, signal: AbortSignal, approve?: ApproveAction): Promise<Result> {
+  async run(code: string, signal: AbortSignal): Promise<Result> {
     const content: Block[] = []
     const receipts: string[] = []
     let textLeft = 32_768, imageLeft = 8 * 1024 * 1024, filesLeft = 4
@@ -176,6 +181,13 @@ export class DesktopCell {
           if (!w) throw new Error('window expired; enumerate again')
           if (method === 'activate') {
             const expected = this.foregroundForInput()
+            if (w.windowId === expected) {
+              // An old focused flag cannot authorize taking focus back from another window.
+              this.updateWindows(await this.session.windowSnapshot())
+              this.foregroundForInput()
+              receipts.push('already foreground: ' + w.windowId)
+              return null
+            }
             this.icons = undefined
             inputInFlight = 'activate'
             await w.activate(expected)
@@ -227,11 +239,7 @@ export class DesktopCell {
       } finally { inputInFlight = undefined }
     }
     try {
-      await this.session.withApproval(approve && (async (...args) => {
-        check()
-        await this.kernel.awaitApproval(() => approve(...args))
-        check()
-      }), () => this.kernel.run(code, invoke, signal))
+      await this.kernel.run(code, invoke, signal)
     } catch (error) {
       // Preserve completed dispatch evidence even when a later line of JS fails.
       if (inputInFlight) receipts.push(inputInFlight + ': possibly_sent; observe before further input')

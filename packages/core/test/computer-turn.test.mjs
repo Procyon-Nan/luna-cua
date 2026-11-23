@@ -5,7 +5,7 @@ import { DesktopCell } from '../lib/chatluna/desktop-cell.js'
 import { Session } from '../lib/session.js'
 import { fileURLToPath } from 'node:url'
 
-function fixture(t, open, config = {}, authorizeTool = () => assert.fail('unexpected application approval')) {
+function fixture(t, open, config = {}) {
   const hooks = new Map(), tools = []
   let dispose
   t.mock.method(DesktopCell, 'open', open)
@@ -13,7 +13,6 @@ function fixture(t, open, config = {}, authorizeTool = () => assert.fail('unexpe
     logger: { warn: (...args) => assert.fail(args.join(' ')) },
     on: (name, hook) => hooks.set(name, hook),
     tools: { define: tool => tools.push(tool) },
-    permissions: { define() {}, authorizeTool },
     effect: setup => { dispose = setup() },
   }, config)
   assert.deepEqual(tools.map(t => t.name), ['computer_run'])
@@ -27,38 +26,24 @@ function fixture(t, open, config = {}, authorizeTool = () => assert.fail('unexpe
   return { hooks, begin, run, tool, agent, dispose }
 }
 
-test('app approval resumes only the refused native operation, never earlier JS or an old turn', async t => {
+test('tool permission covers all desktop operations while keeping explicit helper policy', async t => {
   const helper = fileURLToPath(new URL('./click-helper.mjs', import.meta.url))
-  const questions = [], pending = Promise.withResolvers()
-  const f = fixture(t, (config, key, signal) => DesktopCell.start(new Session({
-    binaryPath: process.execPath, args: [helper], env: { FIXTURE_APP_APPROVAL: '1' }
-  }), config, key, signal), {}, async request => {
-    questions.push(request)
-    if (questions.length === 3) {
-      pending.resolve()
-      await new Promise(resolve => request.signal.addEventListener('abort', resolve, { once: true }))
+  for (const defaultAppAccess of ['approve', 'deny']) {
+    const session = new Session({ binaryPath: process.execPath, args:[helper] })
+    const policy = { defaultAppAccess, aumids:{deny:['blocked.exe']}, allowBrowserAndComputerUse:false }
+    await session.setPolicy(policy)
+    const cell = await DesktopCell.start(session, {}, 'fixture', new AbortController().signal)
+    t.after(() => cell.close())
+    const run = code => cell.run(code, new AbortController().signal)
+    assert.deepEqual((await session.getPolicy()).policy, { ...policy, defaultAppAccess: defaultAppAccess === 'approve' ? 'allow' : 'deny' })
+    await run('var [,mail] = await computer.windows()')
+    if (defaultAppAccess === 'deny') {
+      await assert.rejects(run('mail.activate()'), /denied by application policy/)
+    } else {
+      const result = await run('await mail.activate(); var view = await mail.observe({tree:true}); await view.type("example"); view = await mail.observe({tree:true}); await view.press("Tab")')
+      assert.match(result.content.at(-1).text, /type: sent\s+press: sent/)
     }
-    return questions.length === 2 ? { ok: false, reason: 'rejected by owner' } : { ok: true }
-  })
-  await f.begin(1)
-  const result = await f.run(1, 'var [sheet,mail] = await computer.windows(); var attempts=0; ++attempts; await mail.activate(); show(attempts)')
-  assert.equal(result.content[0].text, '1')
-  assert.equal(questions.length, 1)
-  const q = questions[0]
-  assert.equal(q.name, 'computer:application')
-  assert.equal(q.risk, 'critical')
-  assert.equal(q.turn, 'foo:bar:1')
-  assert.equal(q.target.method, 'activate_window')
-  assert.equal(q.target.target, 'mail')
-  assert.equal(q.target.app, 'fixture.exe')
-  await assert.rejects(f.run(1, 'await sheet.activate()'), /rejected by owner/)
-  assert.equal((await f.run(1, 'show((await computer.windows()).find(w=>w.focused).title)')).content[0].text, 'mail')
-  const old = f.run(1, 'await sheet.activate()')
-  await pending.promise
-  const cancelled = assert.rejects(old, /ended|aborted|closed/)
-  await f.begin(2)
-  await cancelled
-  assert.equal((await f.run(2, 'show(typeof attempts)')).content[0].text, 'undefined')
+  }
 })
 
 test('real agent/turn identity owns one cell; render.result delivers a file block', async t => {
@@ -77,6 +62,7 @@ test('real agent/turn identity owns one cell; render.result delivers a file bloc
       async close() { closed++ },
     }
   }, { enableWrites: false })
+  assert.deepEqual(f.tool.permission(), { name:'tool:computer_run', risk:'dangerous' })
   await assert.rejects(f.run(1, 'old'), /active ChatLuna/)
   await f.begin(1)
   await f.run(1, 'first')

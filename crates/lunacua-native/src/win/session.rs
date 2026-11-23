@@ -108,14 +108,13 @@ pub enum Verdict {
 
 impl Guard {
     /// 从默认位置加载策略。
-    pub fn load() -> Self {
-        let policy = policy::default_path()
-            .and_then(|path| Policy::load(&path).ok())
-            .unwrap_or_default();
-        Guard {
-            policy,
+    pub fn load() -> Result<Self> {
+        let path = policy::default_path().filter(|p| p.is_absolute())
+            .ok_or_else(|| Error::Internal { detail: "LOCALAPPDATA must identify the policy directory".into() })?;
+        Ok(Guard {
+            policy: Policy::load(&path)?,
             approvals: Approvals::new(),
-        }
+        })
     }
 
     pub fn policy(&self) -> &Policy {
@@ -170,12 +169,6 @@ impl Guard {
 
     pub fn clear_approvals(&mut self) {
         self.approvals.clear();
-    }
-}
-
-impl Default for Guard {
-    fn default() -> Self {
-        Self::load()
     }
 }
 

@@ -237,6 +237,11 @@ export class Transport extends EventEmitter {
     }
 
     const id = message.id
+    const error = message.error as { code?: number; message?: string; data?: unknown } | undefined
+    if (id === null && error) {
+      this.fail(new Error(error.message ?? 'helper failed before responding to a request'))
+      return
+    }
     if (typeof id === 'number') {
       const entry = this.pending.get(id)
       if (!entry) {
@@ -246,7 +251,6 @@ export class Transport extends EventEmitter {
       this.pending.delete(id)
       clearTimeout(entry.timer)
 
-      const error = message.error as { code?: number; message?: string; data?: unknown } | undefined
       if (error) {
         const rpcError = new Error(error.message ?? 'helper returned an error') as RpcError
         rpcError.code = error.code ?? -32603

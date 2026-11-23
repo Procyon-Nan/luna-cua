@@ -34,9 +34,9 @@ ctx.plugin(computerUse)
 ```js
 var wins = await computer.windows(); show(wins)
 // 根据实际列表选择目标后：
-var target = wins[0]; await target.activate(); var view = await target.observe({tree:true}); show(view)
-// 根据上一次返回的控件树选择实际 ID；点击后独立读回：
-await view.click({element:"obs-3-12"}); show(await target.observe({tree:true}))
+var target = wins[0]; if (!target.focused) await target.activate(); var view = await target.observe({tree:true}); show(view)
+// 下一次调用：使用刚展示的控件 ID，点击与返回新观察在同一次调用内完成。
+await view.click({element:"obs-3-12"}); view = await target.observe({tree:true}); show(view)
 ```
 
 观察选项包括 `tree`、`screenshot`、`documentText`、`maxWidth`。截图默认开启；只取树时传 `{tree:true,screenshot:false}`。JS 可读元数据；图像字节只随 `show(view)` 的工具结果返回。回合结束、失败、取消或插件卸载时回收环境与 helper。另一个使用新版 helper 的进程争用桌面时立即收到 `desktop_busy`。
@@ -47,7 +47,9 @@ await view.click({element:"obs-3-12"}); show(await target.observe({tree:true}))
 | `enableWrites` | `true` | 关闭时保留枚举和观察，拒绝切窗及所有键盘、指针输入。 |
 | `requestTimeoutMs` | 60000 | 单个 helper RPC 的超时，单位毫秒。 |
 
-Windows helper 在启动时读取 `%LOCALAPPDATA%/luna-cua/policy.json`。例如，测试桌面可使用 `{"defaultAppAccess":"deny","aumids":{"allow":["notepad.exe"]}}` 限定写入目标。默认未列出的应用需要审批；JS 无权修改策略或自行批准。派发事件经 Cordis 的 `lunacua/dispatch` 发出。
+ChatLuna 的 `tool:computer_run` 是唯一的用户授权入口。工具获准后，打开应用、读取窗口、输入、按键和点击均不再询问。每次工具调用是否需要确认，由 ChatLuna 的用户等级、权限规则与审批模式决定。
+
+Windows helper 启动时读取 `%LOCALAPPDATA%/luna-cua/policy.json`。显式拒绝的应用、浏览器 URL 规则和插件的只读配置仍然生效；JS 无权修改策略。派发事件经 Cordis 的 `lunacua/dispatch` 发出。
 
 ## 只使用协议层
 

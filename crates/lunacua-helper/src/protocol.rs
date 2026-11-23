@@ -152,7 +152,7 @@ impl Server {
             overlay: None,
             shots: Shots::new(),
             icons: None,
-            guard: Guard::load(),
+            guard: Guard::load()?,
             approved_app: None,
             challenge: None,
             turn: Turn::default(),
@@ -853,7 +853,6 @@ impl Server {
     fn click(&mut self, params: &Value) -> Result<Value> {
         let location = ClickTarget::parse(params)
             .map_err(|detail| Error::InvalidParams { detail: detail.into() })?;
-        let target = self.prepare_target(params)?;
         let button = parse_button(params)?;
         let count = match params.get("clickCount") {
             None => 1,
@@ -863,10 +862,13 @@ impl Server {
             },
         };
 
-        let handoff = params.get("expectApp").map(|value| {
+        let executable = params.get("expectApp").map(|value| {
             let app = value.as_str().ok_or_else(|| Error::InvalidParams { detail: "expectApp must be an app name".into() })?;
-            window::ForegroundHandoff::for_app(target.hwnd, app)
+            window::ForegroundHandoff::resolve_app(app)
         }).transpose()?;
+        let target = self.prepare_target(params)?;
+        let handoff = executable.as_deref()
+            .map(|path| window::ForegroundHandoff::begin(target.hwnd, path)).transpose()?;
         let mut observer = DispatchCollector::new(target.observation, target.window);
         let receipt = match location {
             ClickTarget::Element(element) => {

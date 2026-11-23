@@ -406,7 +406,9 @@ JSON-RPC 2.0 三种：
 }
 ```
 
-ChatLuna 适配器为此操作请求 `computer:application` 人工审批，绑定发起者、回合、应用、操作和目标。应用的 `riskLevel` 随请求展示；宿主使用 ChatLuna 的 `critical` 审批语义，低于 3 级的发起者直接拒绝，其他发起者遵循权限规则并由人批准单次操作。批准后，宿主以同一方法和相同参数追加 `approvalId` 发送一次。helper 校验请求内容和实际应用身份，按原观察及前台条件重新执行预检。票据在使用、下一条不同请求或回合结束时失效。拒绝、取消或等待超时均不投递输入。审批不会重新执行整段 JS；`possibly_sent` 不触发重试。
+ChatLuna 使用 `tool:computer_run` 作为唯一的用户授权入口。工具获准后，适配器将专属 helper 内存策略中的默认 `approve` 改为 `allow`，其余字段原样保留。不写策略文件，也不影响其他宿主。管理员显式拒绝的目标直接返回错误。
+
+独立 SDK 宿主保留原生审批协议。宿主批准后追加 `approvalId` 恢复同一请求；helper 校验方法、参数及应用身份，重新核对观察与前台。票据在使用、下一条请求或回合结束时失效。
 
 ```jsonc
 {"jsonrpc":"2.0","id":4,"method":"activate_window","params":{"windowId":"<原窗口>","expectedForeground":"<原前台>","approvalId":"<nonce>"}}

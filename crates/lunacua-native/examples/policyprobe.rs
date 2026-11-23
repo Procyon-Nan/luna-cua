@@ -73,7 +73,7 @@ fn main() {
 
     // ---- 审批
     println!("=== 审批");
-    let mut guard = Guard::load();
+    let mut guard = Guard::load().expect("load policy");
     guard.set_policy(Policy {
         allow_persistent_approval: true,
         ..Policy::default()

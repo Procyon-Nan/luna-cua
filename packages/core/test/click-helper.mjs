@@ -7,6 +7,7 @@ const focusError = { error: { code: -32001, message: 'foreground changed', data:
 let buffered = Buffer.alloc(0)
 let count = 0
 let foreground = 'sheet'
+let policy = { defaultAppAccess: 'allow' }
 let observedWindow
 let desktopObservation = 0
 const events = []
@@ -27,6 +28,9 @@ for await (const chunk of process.stdin) {
     if (method === 'click' && params.observationId === 'v') {
       if (foreground !== observedWindow) {
         body = focusError
+      } else if (foreground === 'mail' && isDeepStrictEqual(params, { ...wire.pixel, clickCount:2, expectApp:'Sheet' })) {
+        foreground = 'sheet'
+        body = { result: { dispatched:'sent', route:'send_input', elapsedMs:1, handoffWindowId:foreground } }
       } else if (!isDeepStrictEqual(params, wire.element) && !isDeepStrictEqual(params, wire.pixel)) {
         body = { error: { code: -32602, message: 'SDK click does not match protocol fixture' } }
       } else {
@@ -81,15 +85,18 @@ for await (const chunk of process.stdin) {
           ...(process.env.FIXTURE_UNVERIFIED_HANDOFF ? { foregroundChanged:true } : { handoffWindowId:foreground }) } }
       }
     } else if (method === 'capabilities') {
-      body = { result: { ...wire.capabilities, desktopIcons:true, desktopLease: process.env.FIXTURE_NO_LEASE !== '1',
+      body = { result: { ...wire.capabilities, desktopIcons:true, foregroundHandoff: process.env.FIXTURE_OLD_ACTIONS !== '1', desktopLease: process.env.FIXTURE_NO_LEASE !== '1',
         observedActions: process.env.FIXTURE_OLD_ACTIONS !== '1', protocolVersion: Number(process.env.FIXTURE_PROTOCOL ?? wire.capabilities.protocolVersion) } }
+    } else if (method === 'policy.get') {
+      body = { result: { policy } }
+    } else if (method === 'policy.set') {
+      policy = params.policy
+      body = { result: { policy } }
     } else if (method === 'activate_window') {
-      if (process.env.FIXTURE_APP_APPROVAL && params.approvalId !== 'fixture-challenge') {
-        body = { error: { code: -32012, message: 'application approval required', data: {
-          kind: 'approval_required', dispatched: 'not_sent', approvalId: 'fixture-challenge', approvalRequest: {
-            app: 'fixture.exe', displayName: 'Fixture', riskLevel: 'low', kinds: [], allowPersistentApproval: false
-          }
-        } } }
+      if (policy.defaultAppAccess === 'deny') {
+        body = { error: { code: -32011, message: 'denied by application policy', data: { dispatched:'not_sent' } } }
+      } else if (policy.defaultAppAccess === 'approve') {
+        body = { error: { code: -32012, message: 'application approval required', data: { dispatched:'not_sent' } } }
       } else if (params.expectedForeground && params.expectedForeground !== foreground) {
         body = focusError
       } else {

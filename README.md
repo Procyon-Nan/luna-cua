@@ -73,7 +73,9 @@ ctx.plugin(computerUse)
 
 ## 模型入口
 
-ChatLuna 注册一个 `computer_run({code})`。同一回合内可在多次调用之间复用窗口、观察和普通 JS 变量。用 `computer.windows()` 枚举，选择窗口后显式 `activate()`；`show(view)` 把这次观察的树和截图发给模型。点击绑定当前观察，随后应重新观察、核对业务结果。其他回合争用桌面立即收到 `desktop_busy`。
+ChatLuna 注册一个 `computer_run({code})`。同一回合内，窗口和观察可跨调用复用。先用 `computer.windows()` 选窗，目标在后台时才调用 `activate()`。用 `var view = await win.observe(); show(view)` 返回画面，等模型看过后选择目标。下一次调用中连续执行动作和刷新，例如 `await view.click({x,y}); view = await win.observe(); show(view)`。这样模型下一步直接看到点击后的窗口，并能基于同一张图继续操作。
+
+双击桌面图标或启动器项目后，如果还要操作新应用，在**执行双击的同一次调用**里按回执的 `handoffWindowId` 查找仍在前台的窗口，并观察该窗口。只要求打开应用时，已核验的前台回执就足够。未确认交接时先看窗口列表；后台候选需要显式激活，不能仅凭 `sent` 重复双击。
 
 Windows 模型入口支持枚举、切窗、观察、点击、文字输入、按键、滚动和拖动。键盘操作绑定观察时的焦点，滚动和拖动使用当前截图上的像素。整桌面操作仍在底层 SDK。管理员在 `%LOCALAPPDATA%/luna-cua/policy.json` 配置允许操作的应用。helper 需要同时支持 `desktopLease` 与 `observedActions`。见 [SDK 使用说明](packages/core/README.md)。
 
@@ -94,8 +96,8 @@ Windows 模型入口支持枚举、切窗、观察、点击、文字输入、按
 光标动作，因此「显示位置 = 投递位置」是结构保证而不是文档约定。
 
 **访问策略在每个动作前判定**。`defaultAppAccess` / `aumids.allow·deny` /
-浏览器开关 / URL 规则，拒绝返回 `-32011`，需要审批返回 `-32012` 并给出应用与
-风险等级。判定在派发之前，被拒绝的动作没有发生。
+浏览器开关 / URL 规则在派发前生效，拒绝返回 `-32011`。ChatLuna 通过
+`tool:computer_run` 统一授权；独立 SDK 宿主使用原生审批策略时，`-32012` 返回待批准的应用与风险等级。
 
 **不做真后台输入**。Windows 上 `SendInput` 只进焦点窗口，这是平台限制。
 写操作会短暂激活目标窗口，回执里用 `warning` 明确告知。
