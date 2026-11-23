@@ -208,7 +208,7 @@ impl Server {
             "session.start" => return self.session_start(params),
             "session.end" | "shutdown" => return self.session_end(),
             "list_windows" => return self.list_windows(),
-            "list_apps" => return Ok(self.list_apps()),
+            "list_apps" => return self.list_apps(),
             "get_window" => return self.get_window(params),
             "launch_app" => Self::launch_app,
             "activate_window" => Self::activate_window,
@@ -437,8 +437,11 @@ impl Server {
     // ---------------------------------------------------------------- discovery
 
     fn list_windows(&self) -> Result<Value> {
+        Ok(Self::window_snapshot(&window::list_windows()?))
+    }
+
+    fn window_snapshot(windows: &[window::WindowInfo]) -> Value {
         let foreground = input::foreground_window();
-        let windows = window::list_windows()?;
         let items: Vec<Value> = windows
             .iter()
             .map(|w| {
@@ -453,16 +456,21 @@ impl Server {
                 })
             })
             .collect();
-        Ok(json!({ "windows": items, "foregroundId": WindowId::from_hwnd(foreground).map(encode_window_id) }))
+        let foreground = WindowId::from_hwnd(foreground);
+        let executable = foreground.and_then(|w| lunacua_native::win::process::image_path_of_pid(w.pid).ok());
+        json!({ "windows": items, "foregroundId": foreground.map(encode_window_id), "foregroundExecutable": executable })
     }
 
-    fn list_apps(&self) -> Value {
-        let entries: Vec<Value> = apps::list_apps()
+    fn list_apps(&self) -> Result<Value> {
+        let (apps, windows) = apps::catalog()?;
+        let mut result = Self::window_snapshot(&windows);
+        let entries: Vec<Value> = apps
             .into_iter()
             .map(|e| {
                 json!({
                     "id": e.id,
                     "displayName": e.display_name,
+                    "windowIds": e.window_ids.into_iter().map(encode_window_id).collect::<Vec<_>>(),
                     "executable": e.executable.map(|p| p.display().to_string()),
                     "source": e.source.as_str(),
                     "useCount": e.use_count,
@@ -470,7 +478,8 @@ impl Server {
                 })
             })
             .collect();
-        json!({ "apps": entries })
+        result["apps"] = Value::Array(entries);
+        Ok(result)
     }
 
     fn get_window(&self, params: &Value) -> Result<Value> {
@@ -489,8 +498,8 @@ impl Server {
     ///
     /// 顺序是固定的，每一步都不省略：
     ///
-    /// 1. **解析**目标（`apps::resolve_launch`）：AUMID → 包清单里的可执行文件，
-    ///    裸名字 → `App Paths` / `PATH`。解析不出完整路径时拒绝——
+    /// 1. **解析**目标（`apps::resolve_launch`）：包清单、AppsFolder 项、完整路径
+    ///    或注册的可执行名。解析不出完整路径时拒绝——
     ///    `app policy requires a resolved executable path`。
     /// 2. **身份校验**（`win::app_identity`）：读版本资源的 `ProductName` 与签名
     ///    主体。只有版本信息缺失才拒绝；签名缺失记进回执，由调用方判断。
@@ -504,13 +513,7 @@ impl Server {
                 detail: "app is required".into(),
             })?;
         let target = apps::resolve_launch(app)?;
-        let identity = match target.executable.as_deref() {
-            Some(path) => Some(lunacua_native::win::app_identity::inspect(path)?),
-            None => None,
-        };
-        let identity = identity.ok_or(Error::PolicyDenied {
-            reason: "app policy requires an executable launch target".into(),
-        })?;
+        let identity = lunacua_native::win::app_identity::inspect(&target.executable)?;
         if !identity.is_resolvable() {
             return Err(Error::PolicyDenied {
                 reason: "app policy requires a resolved executable path".into(),
@@ -518,16 +521,17 @@ impl Server {
         }
         self.authorize(
             &target.process,
-            target.executable.as_deref(),
+            Some(&target.executable),
             target.aumid.as_deref(),
             &target.display_name,
         )?;
-        apps::launch(&target.id)?;
+        Self::check_expected_foreground(params)?;
+        target.launch()?;
         Ok(json!({
             "ok": true,
             "app": target.id,
             "displayName": target.display_name,
-            "executable": target.executable.as_ref().map(|p| p.display().to_string()),
+            "executable": target.executable,
             "productName": identity.product_name,
             "version": identity.version,
             "signer": identity.signer(),
@@ -621,17 +625,26 @@ impl Server {
         }
         self.authorize_window(hwnd)?;
         input::ensure_input_allowed(id.pid)?;
-        if let Some(expected) = params.get("expectedForeground").and_then(Value::as_str) {
-            let expected = decode_window_id(expected)?;
-            let foreground = input::foreground_window();
-            if WindowId::from_hwnd(foreground) != Some(expected) { return Err(Error::ForegroundChanged); }
-            action::ensure_foreground(foreground)?;
-        }
+        Self::check_expected_foreground(params)?;
         self.registry.clear();
         window::restore(hwnd)?;
         window::resolve(id)?;
         input::activate(hwnd)?;
         Ok(json!({ "ok": true }))
+    }
+
+    fn check_expected_foreground(params: &Value) -> Result<()> {
+        action::ensure_input_frame()?;
+        let Some(expected) = params.get("expectedForeground") else { return Ok(()) };
+        let expected = if expected.is_null() { None } else {
+            Some(decode_window_id(expected.as_str().ok_or_else(|| Error::InvalidParams {
+                detail: "expectedForeground must be a window ID or null".into(),
+            })?)?)
+        };
+        let hwnd = input::foreground_window();
+        if WindowId::from_hwnd(hwnd) != expected { return Err(Error::ForegroundChanged); }
+        if expected.is_some() { action::ensure_foreground(hwnd)?; }
+        Ok(())
     }
 
     // ---------------------------------------------------------------- observe

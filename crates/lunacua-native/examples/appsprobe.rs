@@ -5,7 +5,7 @@
 use lunacua_native::win::apps::{self, AppSource};
 
 fn main() {
-    let entries = apps::list_apps();
+    let (entries, _) = apps::catalog().expect("enumerate application catalog");
     println!("total: {} apps", entries.len());
 
     // 直接打印 UserAssist 表的规模，区分「表是空的」与「匹配失败」。

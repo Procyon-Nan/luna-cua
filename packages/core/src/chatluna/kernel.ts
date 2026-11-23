@@ -1,6 +1,8 @@
 import { once } from 'node:events'
 import { Worker } from 'node:worker_threads'
 
+export type ComputerMode = 'window' | 'desktop'
+
 type Invoke = (method: string, args: unknown[]) => Promise<unknown>
 type Active = { invoke: Invoke; finish: (error?: Error) => void }
 
@@ -9,13 +11,14 @@ export class ComputerKernel {
   private active?: Active
   private closed = false
   private readonly flag = new Int32Array(new SharedArrayBuffer(4))
-  private readonly worker = new Worker(new URL('./kernel-worker.js', import.meta.url), {
-    workerData: this.flag,
-    execArgv: [],
-    resourceLimits: { maxOldGenerationSizeMb: 64 },
-  })
+  private readonly worker: Worker
 
-  private constructor() {
+  private constructor(mode: ComputerMode) {
+    this.worker = new Worker(new URL('./kernel-worker.js', import.meta.url), {
+      workerData: { flag: this.flag, mode },
+      execArgv: [],
+      resourceLimits: { maxOldGenerationSizeMb: 64 },
+    })
     this.worker.on('error', error => this.close(error))
     this.worker.on('exit', () => this.close(new Error('Computer kernel stopped')))
   }
@@ -24,9 +27,9 @@ export class ComputerKernel {
     return this.closed
   }
 
-  static async create(signal?: AbortSignal): Promise<ComputerKernel> {
+  static async create(signal?: AbortSignal, mode: ComputerMode = 'window'): Promise<ComputerKernel> {
     signal?.throwIfAborted()
-    const kernel = new ComputerKernel()
+    const kernel = new ComputerKernel(mode)
     try {
       const timeout = AbortSignal.timeout(10_000)
       await once(kernel.worker, 'message', { signal: signal ? AbortSignal.any([signal, timeout]) : timeout })

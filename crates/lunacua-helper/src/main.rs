@@ -150,10 +150,12 @@ fn main() {
             Err(e) => {
                 let mut data = json!({ "kind": error_kind(&e) });
                 // 观察绑定动作的投递后错误必须保留不确定状态。
-                if matches!(method.as_str(), "click" | "view_type" | "view_press" | "view_scroll" | "view_drag" | "desktop_click" | "desktop_move" | "desktop_scroll" | "desktop_drag"
+                if matches!(method.as_str(), "launch_app" | "click" | "view_type" | "view_press" | "view_scroll" | "view_drag" | "desktop_click" | "desktop_move" | "desktop_scroll" | "desktop_drag"
                     | "desktop_mouse_down" | "desktop_mouse_up" | "desktop_type_text" | "desktop_press_key" | "desktop_paste") {
                     data["dispatched"] = json!(match e {
                         lunacua_native::Error::InputOutcomeUnknown { .. } => "possibly_sent",
+                        lunacua_native::Error::Win32 { call: "ShellExecuteW", .. } |
+                            lunacua_native::Error::HResult { call: "ActivateApplication", .. } => "possibly_sent",
                         _ => "not_sent",
                     });
                 }

@@ -138,7 +138,9 @@ JSON-RPC 2.0 三种：
 {"windowId": "<目标窗口 ID>", "expectedForeground": "<此前确认的前台 ID>"}
 ```
 
-`list_windows` 在同一响应中返回窗口列表和 `foregroundId`。Explorer 桌面返回桌面表面 ID；明确返回 `null` 时，本回合只读。
+`list_windows` 在同一响应中返回窗口列表和 `foregroundId`。Explorer 桌面返回桌面表面 ID；返回 `null` 表示当时没有可确认的前台。窗口模式的键鼠输入需要已确认的目标；初始没有前台时仍可从应用目录启动程序。
+
+`list_apps` 返回 `apps` 和本次枚举的窗口快照（`windows`、`foregroundId`、`foregroundExecutable`）。每个应用的 `windowIds` 引用同一响应中的窗口，空数组表示当时没有关联窗口。ChatLuna 将这些引用绑定为 `app.windows`；启动后再次调用 `list_apps`，按原应用 ID 取得新的窗口引用。
 
 `launch_app` 返回启动前校验到的身份：
 
@@ -156,9 +158,7 @@ JSON-RPC 2.0 三种：
 | AUMID 不在包仓库里 | `app policy requires a registered packaged app` |
 | 路径不是绝对路径 | `app policy requires an absolute executable path` |
 
-启动走两条通道：**AUMID 交给 `IApplicationActivationManager`**（失败会给出
-`HRESULT`，不像 `ShellExecuteW` 只返回一个「大于 32 就算成功」的伪值），其余
-交给 shell。
+打包应用的 AUMID 交给 `IApplicationActivationManager`；传统 AppsFolder 项通过其注册 ID 启动，保留快捷方式参数；其余可执行程序通过已核验的绝对路径启动。
 
 ### 观察
 
@@ -522,7 +522,7 @@ tree 文本    > 128 KiB  → 截断并标记 truncated: true
 
 ## Windows 桌面图标与启动器
 
-Windows helper 使用 `desktopScreenshotPixels` 声明支持平铺截图坐标。`capture_desktop` 返回当前画面。系统快捷键通过 `desktop_press_key` 发送；ChatLuna 将模型选定的像素原样传给 `desktop_click`，随后可在同一次工具调用中读取新画面或窗口列表。
+Windows helper 使用 `desktopScreenshotPixels` 声明支持平铺截图坐标。`capture_desktop` 返回当前画面。系统快捷键通过 `desktop_press_key` 发送；ChatLuna 在全桌面模式下将模型选定的像素原样传给 `desktop_click`，随后可在同一次工具调用中读取新画面。窗口枚举与窗口观察属于窗口模式；该区分由 ChatLuna 宿主执行，独立协议客户端仍按 RPC 调用。
 
 窗口内的 `click` 支持可选的 `clickCount` 和 `expectApp`。预期应用从 Windows 应用目录的唯一显示名解析。声明交接的点击投递后，`handoffWindowId` 表示核实的目标前台窗口，仅用于后续重新观察；获得窗口引用不授予读取或输入权。不能确认交接时保留投递状态，返回警告，当前 JS 回合只读，不重放点击。
 

@@ -1,6 +1,9 @@
 # CHANGELOG
 
-## 2026-11-23 version:0.1.0
+## 2026-11-24 version:0.1.0
+
+- pending: ChatLuna 按宿主配置提供互斥的窗口与全桌面接口及提示词。默认窗口模式从应用目录选择目标、复用已有窗口或启动后按原 ID 取窗；`win.observe()` 自动返回截图，`show(view)` 仅输出文本。
+- pending: Windows helper 合并目录来源并过滤无可执行路径且无窗口的项目，将应用与同一次枚举的窗口关联。启动前核对观察时的前台，AppsFolder 快捷方式保留参数，可执行文件按已核验的绝对路径启动。
 
 - pending: 对齐 Sky 的 Windows 全桌面输入与操作说明：模型直接使用最新截图像素，helper 统一映射屏幕位置并拒绝越界坐标和非法点击次数；保留 SDK 物理坐标调用。移除 `computer.showDesktop()`、`Session.showDesktop()`、`shell_show` 及对应能力声明。全桌面提示词按实际画面指导操作，窗口模式单独说明。
 

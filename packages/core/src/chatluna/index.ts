@@ -20,18 +20,39 @@ declare module 'cordis' {
 export type { ChatlunaConfig }
 
 export const Config: Schema<ChatlunaConfig> = Schema.object({
+  mode: Schema.union(['window', 'desktop'] as const).default('window').description('Windows 操作模式：按窗口操作，或使用整桌面截图与键鼠。'),
   binaryPath: Schema.string().description('本机 lunacua-helper 可执行文件的路径。'),
-  enableWrites: Schema.boolean().default(true).description('允许激活窗口及向桌面发送输入。'),
+  enableWrites: Schema.boolean().default(true).description('允许启动应用、激活窗口及发送输入。'),
   requestTimeoutMs: Schema.natural().description('单次 helper 协议请求的超时，单位毫秒。'),
 })
 
 type CellResult = Awaited<ReturnType<DesktopCell['run']>>
 
+const guidance = {
+  window: [
+    'Start with the application catalog. For example, var apps=await computer.apps(); var app=apps.find(a=>/replace-with-target/i.test(a.id+" "+a.displayName)). Filter in JavaScript; if the target is ambiguous, print only matching names and IDs.',
+    'Choose the relevant window from app.windows. If app.windows is empty, run var id=app.id; await app.launch(); app=(await computer.apps()).find(a=>a.id===id). Use the refreshed app.windows. If the app is still opening, refresh again without relaunching. Use computer.windows() to inspect open windows or recover a known window.',
+    'Activate a background target with await win.activate(). Observe it with var view=await win.observe(); window screenshots are displayed automatically. For tree only, use var view=await win.observe({tree:true,screenshot:false}); nodeRepl.write(view.tree).',
+    'Act on a pixel from the displayed window screenshot or an element ID from its tree. For example: await view.click({x,y}); view=await win.observe(). Refresh the view after actions that change the UI. Use view.scroll({x,y,deltaX,deltaY}) in wheel notches or view.drag([{x,y},...]) in window screenshot pixels.',
+    'For window keyboard input, observe with {tree:true} and inspect view.keyboard.element before view.press(key). Use view.type(text) when view.keyboard.canType is true (1–256 printable characters; use press for control keys).',
+    'When a double-click opens another app, use var r=await view.click({x,y,clickCount:2,expectApp:name}); expectApp is the destination app, optional if unknown. Find the focused window matching r.handoffWindowId in await computer.windows() and observe it. If the handoff is unconfirmed, inspect the window list before taking further action.',
+  ],
+  desktop: [
+    'Windows full desktop (desktop): use screenshots, keyboard and pointer input. The host provides the client; reuse it across calls. Before acting, inspect the current desktop: var screen=async()=>{const [s]=await desktop.get_screenshot();await nodeRepl.emitImage(s.data_url)}; await screen().',
+    'Coordinates are pixels relative to the latest screenshot, which combines the visible monitors. Take a new screenshot after a display layout change. Input goes to the current focus. If the application is still updating, inspect the visible result before continuing.',
+    'Use desktop.click({x,y,click_count:2}) for a double-click (omit click_count for a single click), desktop.move({x,y}) for hover, and desktop.scroll({x,y,delta_x,delta_y}) to scroll (120 per notch). The cursor stays where you move it. Await each action.',
+    'Use desktop.drag({path}) for a stroke through screenshot pixels. To inspect during a drag, use var h=desktop.drag_handle(); await h.start({x,y}); await h.move_to({x,y}); await h.end() when finished.',
+    'Use desktop.press_key({key}) for a key or a plus-separated chord, desktop.type_text({text}) to type, and desktop.paste({text}) to paste via the clipboard. Close the desktop client with await desktop.close() when finished. On physical Escape, a closed session or failed cleanup, stop and report it.',
+  ],
+}
+
 export function apply(ctx: Context, config: ChatlunaConfig = {}) {
+  const mode = config.mode ?? 'window'
   const report = (error: unknown) => ctx.logger.warn('Desktop cleanup failed: %s', error)
   const turns = new DesktopTurns(
     (key, signal, onStop) => DesktopCell.open({
       ...config,
+      mode,
       onStop,
       onDispatch: event => ctx.emit('lunacua/dispatch', event),
     }, key, signal),
@@ -49,15 +70,7 @@ export function apply(ctx: Context, config: ChatlunaConfig = {}) {
     name: 'computer_run',
     description: [
       'Run JavaScript for local computer interaction. Bindings persist across calls in this turn. Use nodeRepl.write(value) for text output.',
-      'Windows full desktop (desktop): use screenshots, keyboard and pointer input. The host provides the client; reuse it across calls. Before acting, inspect the current desktop: var screen=async()=>{const [s]=await desktop.get_screenshot();await nodeRepl.emitImage(s.data_url)}; await screen().',
-      'Coordinates are pixels relative to the latest screenshot, which combines the visible monitors. Take a new screenshot after a display layout change. Input goes to the current focus. If the application is still updating, inspect the visible result before continuing.',
-      'Use desktop.click({x,y,click_count:2}) for a double-click (omit click_count for a single click), desktop.move({x,y}) for hover, and desktop.scroll({x,y,delta_x,delta_y}) to scroll (120 per notch). The cursor stays where you move it. Await each action.',
-      'Use desktop.drag({path}) for a stroke through screenshot pixels. To inspect during a drag, use var h=desktop.drag_handle(); await h.start({x,y}); await h.move_to({x,y}); await h.end() when finished.',
-      'Use desktop.press_key({key}) for a key or a plus-separated chord, desktop.type_text({text}) to type, and desktop.paste({text}) to paste via the clipboard. Close the desktop client with await desktop.close() when finished. On physical Escape, a closed session or failed cleanup, stop and report it.',
-      'Window mode (computer.windows): for window-specific interaction, select a window from await computer.windows(). Activate a background target with await win.activate(). Inspect it with var view=await win.observe(); show(view). Use {tree:true,screenshot:false} for tree only.',
-      'Act on a pixel from the displayed window screenshot or an element ID from its tree. For example: await view.click({x,y}); view=await win.observe(); show(view). Refresh the view after actions that change the UI. Use view.scroll({x,y,deltaX,deltaY}) in wheel notches or view.drag([{x,y},...]) in window screenshot pixels.',
-      'For window keyboard input, observe with {tree:true} and inspect view.keyboard.element before view.press(key). Use view.type(text) when view.keyboard.canType is true (1–256 printable characters; use press for control keys).',
-      'To launch from a window, use var r=await view.click({x,y,clickCount:2,expectApp:name}); expectApp is the destination app, optional if unknown. A verified handoff confirms a launch. To continue, find the focused window matching r.handoffWindowId in await computer.windows() and observe it. If the handoff is unconfirmed, inspect the window list; activate a background candidate explicitly before input. Read back uncertain input instead of repeating it.',
+      ...guidance[mode],
     ].join('\n'),
     args: ToolSchema.args({ code: ToolSchema.string().required().description('JavaScript desktop cell') }),
     traits,

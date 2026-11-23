@@ -29,19 +29,29 @@ import * as computerUse from '@lunacua/core/chatluna'
 ctx.plugin(computerUse)
 ```
 
-通过 `ctx.plugin` 加载后，工具服务注册一个 `computer_run({code})`。首次调用取得桌面所有权；同回合的后续调用复用该 QuickJS 环境。示例中的三行可分三次调用：
+通过 `ctx.plugin` 加载后，工具服务注册一个 `computer_run({code})`。首次调用取得桌面所有权；同回合的后续调用复用该 QuickJS 环境。默认窗口模式从应用目录匹配目标。以 Windows 画图为例：
 
 ```js
-var wins = await computer.windows(); show(wins)
-// 根据实际列表选择目标后：
-var target = wins[0]; if (!target.focused) await target.activate(); var view = await target.observe({tree:true}); show(view)
-// 下一次调用：使用刚展示的控件 ID，点击与返回新观察在同一次调用内完成。
-await view.click({element:"obs-3-12"}); view = await target.observe({tree:true}); show(view)
+var app = (await computer.apps()).find(a => /^Microsoft\.Paint_.*!App$/i.test(a.id))
+if (!app) throw Error("应用目录中未找到画图")
+var id = app.id
+if (!app.windows.length) {
+  await app.launch()
+  app = (await computer.apps()).find(a => a.id === id)
+}
+var target = app?.windows.find(w => w.focused) ?? app?.windows[0]
+if (target) {
+  if (!target.focused) await target.activate()
+  var view = await target.observe({tree:true})
+  nodeRepl.write(view.tree)
+}
 ```
 
-观察选项包括 `tree`、`screenshot`、`documentText`、`maxWidth`。截图默认开启；只取树时传 `{tree:true,screenshot:false}`。JS 可读元数据；图像字节只随 `show(view)` 的工具结果返回。回合结束、失败、取消或插件卸载时回收环境与 helper。另一个使用新版 helper 的进程争用桌面时立即收到 `desktop_busy`。
+观察选项包括 `tree`、`screenshot`、`documentText`、`maxWidth`。截图默认开启；只取树时传 `{tree:true,screenshot:false}`。窗口截图自动随 `observe()` 所在的工具调用返回。`show(view)` 可另外输出窗口、树和正文等文本信息，不会重复附图。回合结束、失败、取消或插件卸载时回收环境与 helper。另一个使用新版 helper 的进程争用桌面时立即收到 `desktop_busy`。
 
-Windows 全桌面会话提供常驻的 `desktop`。用 `var screen = async () => { const [s] = await desktop.get_screenshot(); await nodeRepl.emitImage(s.data_url) }; await screen()` 查看当前画面，在同一回合复用该客户端。坐标取自最新截图，键盘输入发往当前焦点。显示器布局变化后重新截图；应用仍在更新时，先观察结果再继续。完成后调用 `await desktop.close()`。
+窗口仍在打开时，刷新目录并按原 ID 取窗口，无需再次启动。目录保存在脚本变量中；名称不唯一时，只输出匹配项的名称和 ID。需要区分同一应用的多个窗口时，按窗口标题选择。`computer.windows()` 用于查看当前打开的窗口，或重新定位已知窗口。
+
+宿主显式配置 `ctx.plugin(computerUse, {mode:'desktop'})` 后，JS 只提供全桌面客户端 `desktop`。用 `var screen = async () => { const [s] = await desktop.get_screenshot(); await nodeRepl.emitImage(s.data_url) }; await screen()` 查看当前画面。坐标取自最新截图，键盘输入发往当前焦点。显示器布局变化后重新截图；应用仍在更新时，先观察结果再继续。完成后调用 `await desktop.close()`。
 
 Windows 整桌面的操作与原版 Sky 使用相同的方法和参数：
 
@@ -58,8 +68,9 @@ Windows 整桌面的操作与原版 Sky 使用相同的方法和参数：
 
 | 配置 | 默认 | 含义 |
 |---|---|---|
-| `binaryPath` | 自动查找 | 同时支持 `desktopLease` 与 `observedActions` 的 helper。开发时可指定当前构建的 `target/debug/lunacua-helper.exe` 的绝对路径。 |
-| `enableWrites` | `true` | 关闭时保留枚举和观察，拒绝切窗及所有键盘、指针输入。 |
+| `mode` | `window` | `window` 与 `desktop` 互斥。若策略禁止全桌面，使用它会报错；管理员可改用窗口模式。 |
+| `binaryPath` | 自动查找 | 可指定当前构建的 `target/debug/lunacua-helper.exe` 的绝对路径。 |
+| `enableWrites` | `true` | 关闭时保留当前模式的观察能力，拒绝启动应用、切窗及键盘、指针输入。 |
 | `requestTimeoutMs` | 按方法 | 单个 helper RPC 的超时，单位毫秒。桌面截图、逐字输入、粘贴及启动应用默认 15 秒，其余 `desktop_*` 请求 10 秒，其他请求 60 秒。 |
 
 ChatLuna 的 `tool:computer_run` 是唯一的用户授权入口。工具获准后，打开应用、读取窗口、输入、按键和点击均不再询问。每次工具调用是否需要确认，由 ChatLuna 的用户等级、权限规则与审批模式决定。

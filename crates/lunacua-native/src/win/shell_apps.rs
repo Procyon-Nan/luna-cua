@@ -11,8 +11,8 @@
 //! 用已知文件夹而不是解析字符串 `shell:AppsFolder`：前者不依赖 PIDL
 //! 解析规则，后者在部分系统上会因命名空间注册顺序不同而失败。
 //!
-//! UWP 应用只有 AUMID，没有可执行路径；桌面快捷方式的 AUMID 由 shell 生成，
-//! 对「能否启动」没有影响——`ShellExecuteW` 两者都接受。
+//! 打包应用由包清单补充可执行路径；传统桌面快捷方式由 AppsFolder ID 启动，
+//! `PKEY_Link_TargetParsingPath` 提供应用策略检查所需的可执行路径。
 
 use windows::core::{Interface, GUID, PWSTR};
 use windows::Win32::Foundation::PROPERTYKEY;
@@ -106,6 +106,7 @@ unsafe fn enumerate_inner() -> Result<Vec<AppEntry>> {
                 }).map(std::path::PathBuf::from).filter(|p| p.is_absolute()
                     && p.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))),
                 source: AppSource::ShellApp,
+                window_ids: Vec::new(),
                 // 使用统计在 `list_apps` 里统一补齐：那里能一次读取
                 // `UserAssist`，不必每个来源各读一遍。
                 use_count: 0,

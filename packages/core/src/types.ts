@@ -35,16 +35,18 @@ export interface WindowSummary extends WindowRef {
 export interface AppSummary {
   id: string
   displayName: string
-  executable?: string
+  executable?: string | null
   /**
    * 标识的来源。
    *
    * - `shell`：`shell:AppsFolder` 的 AUMID
    * - `package`：包仓库直读（`AppModel\Repository\Packages`）
    * - `app_path`：`App Paths` 注册表项
+   * - `installed`：已安装程序的可执行文件
+   * - `alias`：Windows 应用执行别名
    * - `running`：正在运行的进程
    */
-  source?: 'shell' | 'package' | 'app_path' | 'running'
+  source?: 'shell' | 'package' | 'app_path' | 'installed' | 'alias' | 'running'
   /**
    * 累计启动次数，来自 `UserAssist`。0 表示没有记录。
    *

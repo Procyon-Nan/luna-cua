@@ -13,6 +13,7 @@ test('two cells retain window and view capabilities without exposing their handl
   const run = await make(t, async (method, args) => {
     calls.push([method, args])
     if (method === 'windows') return [{ ref: 'w1', title: 'Notes' }]
+    if (method === 'apps') return [{ id: 'Notes.Id', displayName: 'Notes', windows:[{ref:'w1', title:'Notes'}] }]
     if (method === 'observe') return { ref: 'v1', text: 'abc' }
     if (method === 'click') throw Object.assign(new Error('View changed'), { code: -32001, dispatched: 'not_sent' })
   })
@@ -20,10 +21,12 @@ test('two cells retain window and view capabilities without exposing their handl
   await run('await win.activate(); let seen = await win.observe({tree:true}); show(seen)')
   await assert.rejects(run('await seen.click({element: "obs-4-8"})'), { message: 'View changed', code: -32001, dispatched: 'not_sent' })
   await run('show([typeof local, typeof require, typeof process, typeof fetch, typeof callHost]); show({...seen})')
+  await run('var [app] = await computer.apps(); show(app.windows[0]); app.launch.call({id:"other"}, "other")')
   assert.deepEqual(calls, [
     ['windows', []], ['show', [{title: 'Notes'}]], ['activate', ['w1']],
     ['observe', ['w1', {tree: true}]], ['showView', ['v1']], ['click', ['v1', {element: 'obs-4-8'}]],
-    ['show', [['number', ...Array(4).fill('undefined')]]], ['show', [{text: 'abc'}]]
+    ['show', [['number', ...Array(4).fill('undefined')]]], ['show', [{text: 'abc'}]], ['apps', []],
+    ['show', [{title:'Notes'}]], ['launch', ['Notes.Id']]
   ])
   await assert.rejects(run("await import('node:fs')"))
 })

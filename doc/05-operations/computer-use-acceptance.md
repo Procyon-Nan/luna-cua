@@ -1,5 +1,7 @@
 # 本机 Computer Use 验收矩阵
 
+**2026-11-24，Windows x64，真实 helper、手写模型侧 JS**：窗口模式在脚本中筛出尚未运行的「字符映射表」，只启动一次，刷新目录后从同一应用的 `windows` 获取窗口并截图，再次刷新仍为同一窗口。全程未调用 `computer.windows()`，工具结果未输出目录。全桌面模式通过 `get_screenshot()` 和 `emitImage()` 返回整屏截图。两种模式均已验证另一客户端未暴露。
+
 对应[目标契约](../02-design/computer-use.md)。从[双窗口夹具](fixtures/README.md)开始，以邮件、报销表和操作流水作为独立判据。下表是 Windows 实机验收用例，也是 macOS 的行为规范。当前没有 Mac；macOS 按[改造清单中的验证口径](../02-design/luna-cua-rework.md)核查设计，不要求执行桌面用例。
 
 | 场景 | 操作或故障注入 | 通过条件 |

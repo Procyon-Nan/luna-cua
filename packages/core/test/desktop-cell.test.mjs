@@ -12,10 +12,11 @@ const start = (config = {}, env) => {
   return { session, cell: DesktopCell.start(session, config, 'fixture', signal) }
 }
 
-test('a desktop click uses screenshot pixels and a transient foreground does not stop the launch', async t => {
-  const cell = await start().cell
+test('desktop mode exposes only the desktop client and clicks in screenshot pixels', async t => {
+  const cell = await start({mode:'desktop'}).cell
   t.after(() => cell.close())
   const run = code => cell.run(code, signal)
+  assert.equal((await run('nodeRepl.write(typeof computer)')).content[0].text, 'undefined')
   await assert.rejects(run('await desktop.click({x:25,y:10})'), /new desktop screenshot/)
   const shot = await run('var screen=async()=>{const [s]=await desktop.get_screenshot(); await nodeRepl.emitImage(s.data_url)}; await screen()')
   assert.equal(shot.content[0].type, 'file')
@@ -26,12 +27,9 @@ test('a desktop click uses screenshot pixels and a transient foreground does not
   const desktop = await run('await desktop.press_key({key:"Win+d"}); await screen()')
   assert.equal(desktop.content[0].type, 'file')
   assert.match(desktop.content.at(-1).text, /desktop press_key: sent/)
-  const launch = await run('var sent=await desktop.click({x:25,y:10,click_count:2}); if(sent!==undefined)throw Error("expected void"); await screen(); nodeRepl.write(String((await computer.windows()).filter(w=>w.focused).length))')
+  const launch = await run('var sent=await desktop.click({x:25,y:10,click_count:2}); if(sent!==undefined)throw Error("expected void"); await screen()')
   assert.equal(launch.content[0].type, 'file')
-  assert.equal(launch.content[1].text, '0')
-  const observed = await run('var app=(await computer.windows()).find(w=>w.focused); var view=await app.observe(); show(view)')
-  assert.equal(JSON.parse(observed.content[0].text).window.windowId, 'mail')
-  await run('await view.click({x:5,y:2,clickCount:2,expectApp:"Sheet"})')
+  assert.match(launch.content.at(-1).text, /desktop click: sent/)
 })
 
 // Read the fixture's input ledger through a second RPC, independently of the JS return value.
@@ -41,17 +39,17 @@ const ledger = async session => {
 }
 
 test('keyboard, text and paste reach the current focus before the first screenshot', async t => {
-  const { cell: opening, session } = start()
+  const { cell: opening, session } = start({mode:'desktop'})
   const cell = await opening
   t.after(() => cell.close())
-  await cell.run('await computer.windows(); await desktop.press_key({key:"Win+r"}); await desktop.type_text({text:"mspaint"}); await desktop.paste({text:"文字"})', signal)
+  await cell.run('await desktop.press_key({key:"Win+r"}); await desktop.type_text({text:"mspaint"}); await desktop.paste({text:"文字"})', signal)
   assert.deepEqual((await ledger(session)).map(([m,p]) => [m,p.key ?? p.text]), [
     ['desktop_press_key','Win+r'], ['desktop_type_text','mspaint'], ['desktop_paste','文字'],
   ])
 })
 
 test('Sky desktop inputs reach the helper with screenshot pixels, wheel units and Unicode intact', async t => {
-  const { cell: opening, session } = start()
+  const { cell: opening, session } = start({mode:'desktop'})
   const cell = await opening
   t.after(() => cell.close())
   const run = code => cell.run(code, signal)
@@ -83,7 +81,7 @@ test('Sky desktop inputs reach the helper with screenshot pixels, wheel units an
 })
 
 test('both drag APIs complete a 241-point heart in one cell and return its screenshot', async t => {
-  const { cell: opening, session } = start()
+  const { cell: opening, session } = start({mode:'desktop'})
   const cell = await opening
   t.after(() => cell.close())
   const run = code => cell.run(code, signal)
@@ -107,7 +105,7 @@ test('both drag APIs complete a 241-point heart in one cell and return its scree
 test('a timed-out desktop input cancels once and the same cell session can observe again', async t => {
   const session = new Session({ binaryPath:process.execPath, args:[helper], requestTimeoutMs:500,
     env:{FIXTURE_STALL_MOVE:'1'} })
-  const cell = await DesktopCell.start(session, {}, 'timeout', signal)
+  const cell = await DesktopCell.start(session, {mode:'desktop'}, 'timeout', signal)
   t.after(() => cell.close())
   const run = code => cell.run(code, signal)
   await assert.rejects(run('await desktop.get_screenshot(); await desktop.drag({path:[{x:1,y:1},{x:2,y:2}]})'), /timed out/)
@@ -116,7 +114,7 @@ test('a timed-out desktop input cancels once and the same cell session can obser
 })
 
 test('an uncertain click cancels held input without locking the keyboard or replaying the click', async t => {
-  const { cell: opening, session } = start({}, { FIXTURE_PARTIAL_CLICK:'1' })
+  const { cell: opening, session } = start({mode:'desktop'}, { FIXTURE_PARTIAL_CLICK:'1' })
   const cell = await opening
   t.after(() => cell.close())
   const click = 'await desktop.click({x:25,y:10,click_count:2})'
@@ -126,7 +124,7 @@ test('an uncertain click cancels held input without locking the keyboard or repl
 })
 
 test('a failed screenshot blocks input until a successful refresh', async t => {
-  const {cell: opening, session} = start({}, {FIXTURE_FAILED_REFRESH:'1'})
+  const {cell: opening, session} = start({mode:'desktop'}, {FIXTURE_FAILED_REFRESH:'1'})
   const cell = await opening
   t.after(() => cell.close())
   const run = code => cell.run(code, signal)
@@ -139,7 +137,7 @@ test('a failed screenshot blocks input until a successful refresh', async t => {
 })
 
 test('a failed drag releases the held pointer and the handle cannot send a later move', async t => {
-  const { cell: opening, session } = start({}, { FIXTURE_MOVE_FAILS:'1' })
+  const { cell: opening, session } = start({mode:'desktop'}, { FIXTURE_MOVE_FAILS:'1' })
   const cell = await opening
   t.after(() => cell.close())
   const run = code => cell.run(code, signal)
@@ -153,7 +151,7 @@ test('a failed drag releases the held pointer and the handle cannot send a later
 })
 
 test('caught JS errors release their drag, while a rejected second handle leaves the owner active', async t => {
-  const { cell: opening, session } = start()
+  const { cell: opening, session } = start({mode:'desktop'})
   const cell = await opening
   t.after(() => cell.close())
   await cell.run(`
@@ -176,21 +174,22 @@ test('two windows and JS bindings persist across tool calls; image, dispatch and
   const cell = await opening
   t.after(() => cell.close())
   const run = async code => (await cell.run(code, signal)).content
+  assert.equal((await run('nodeRepl.write(typeof desktop)'))[0].text, 'undefined')
   const names = await run('var [sheet, mail] = await computer.windows(); await show([sheet.title, mail.title])')
   assert.match(names[0].text, /sheet.*mail/)
   // Requesting a screenshot of a background window is not evidence of a focus takeover.
   await assert.rejects(() => run('await mail.observe()'), /background window/)
-  const view = await run('await mail.activate(); var v = await mail.observe({tree:true}); await show(v)')
-  assert(!JSON.stringify(view.filter(b => b.type === 'text')).includes('Y3Vh'))
-  assert.deepEqual(view.find(b => b.type === 'file'), {type:'file', mediaType:'image/png', data:{type:'data', data:'Y3Vh'}})
+  const view = await run('await mail.activate(); var v = await mail.observe({tree:true})')
+  assert.deepEqual(view.filter(b => b.type === 'file'), [{type:'file', mediaType:'image/png', data:{type:'data', data:'Y3Vh'}}])
   const result = await run('await v.click({x:5,y:2}); var after = await mail.observe({tree:true}); show(after)')
-  assert.equal(JSON.parse(result[0].text).documentText, '1')
+  assert.equal(JSON.parse(result.find(b => b.type === 'text').text).documentText, '1')
   assert.equal(result.filter(b => b.type === 'file').length, 1)
   assert.match(result.at(-1).text, /click: sent/)
   await assert.rejects(() => run('await after.click({element:"entry"}); throw Error("later line failed")'),
     error => /later line failed/.test(error.message) && /click: sent/.test(error.message))
   await assert.rejects(() => run('await after.click({element:"entry"})'), /click: not_sent/)
-  assert.equal((await run('show((await mail.observe({tree:true})).documentText)'))[0].text, '2')
+  const treeOnly = await run('show((await mail.observe({tree:true,screenshot:false})).documentText)')
+  assert.deepEqual(treeOnly, [{type:'text',text:'2'}])
   // Simulate a user changing focus between cells without changing the host's recorded foreground.
   await session.activateWindow('sheet')
   await assert.rejects(() => run('await mail.activate()'), /foreground changed/)
@@ -200,24 +199,88 @@ test('two windows and JS bindings persist across tool calls; image, dispatch and
   await assert.rejects(() => run('await sheet.activate()'), /foreground changed/)
 })
 
+test('a window click hands off to the verified destination window', async t => {
+  const cell = await start().cell
+  t.after(() => cell.close())
+  const run = code => cell.run(code, signal)
+  const result = await run(`var [,mail] = await computer.windows(); await mail.activate()
+    var view = await mail.observe()
+    var sent = await view.click({x:5,y:2,clickCount:2,expectApp:'Sheet'})
+    var next = (await computer.windows()).find(w=>w.windowId===sent.handoffWindowId)
+    var after = await next.observe({tree:true}); await after.click({element:'entry'})`)
+  assert.match(result.content.at(-1).text, /verified foreground: sheet\nclick: sent/)
+})
+
+test('the catalog exposes actionable windows of a running app without launching it', async t => {
+  const {cell:opening, session} = start()
+  const cell = await opening
+  t.after(() => cell.close())
+  const result = await cell.run(`var apps = await computer.apps()
+    var office = apps.find(a => a.id === 'Fixture.Office')
+    var win = office.windows.find(w => w.title === 'mail')
+    await win.activate(); var view = await win.observe({tree:true}); await view.type('draft')`, signal)
+  assert.equal(result.content.filter(b => b.type === 'file').length, 1)
+  assert.deepEqual((await ledger(session)).map(([m,p]) => [m,p.text]), [['view_type','draft']])
+})
+
+test('a listed app launches by its catalog ID and its new window accepts input', async t => {
+  const {cell:opening, session} = start()
+  const cell = await opening
+  t.after(() => cell.close())
+  const run = code => cell.run(code, signal)
+  const catalog = await run('var app = (await computer.apps()).find(a => a.displayName === "Paint"); nodeRepl.write(app.windows.length)')
+  assert.equal(catalog.content[0].text, '0')
+  await run('await app.launch()')
+  assert.equal((await run('var refresh = async () => (await computer.apps()).find(a => a.id === app.id); nodeRepl.write((await refresh()).windows.length)')).content[0].text, '0')
+  const opened = await run('var [win] = (await refresh()).windows; var view = await win.observe({tree:true}); nodeRepl.write(win.windowId)')
+  assert.equal(opened.content.find(b => b.type === 'text').text, 'paint')
+  await run('await view.type("hello")')
+  assert.deepEqual((await ledger(session)).map(([method,p]) => [method,p.app ?? p.text,p.expectedForeground]), [
+    ['launch_app','Fixture.Paint','sheet'], ['view_type','hello',undefined],
+  ])
+})
+
+test('launch does not hand off input to a different executable with the same filename', async t => {
+  const {cell:opening, session} = start({}, {FIXTURE_PAINT_PATH:'D:\\other\\paint.exe'})
+  const cell = await opening
+  t.after(() => cell.close())
+  const run = code => cell.run(code, signal)
+  await run('var [app] = await computer.apps(); await app.launch(); await computer.windows()')
+  await assert.rejects(run('var win = (await computer.windows()).find(w=>w.focused); await (await win.observe({tree:true})).type("hello")'), /only read back/)
+  assert.deepEqual((await ledger(session)).map(([method]) => method), ['launch_app'])
+})
+
+test('launch respects an empty foreground observed before another window took focus', async t => {
+  const {cell:opening, session} = start({}, {FIXTURE_NO_FOREGROUND:'1'})
+  const cell = await opening
+  t.after(() => cell.close())
+  await cell.run('var [app] = await computer.apps()', signal)
+  await session.activateWindow('sheet')
+  await assert.rejects(cell.run('await app.launch()', signal), /launch: not_sent/)
+  assert.equal((await session.listWindows()).find(w => w.focused)?.windowId, 'sheet')
+})
+
 test('read-only, old helpers, and closed cells cannot dispatch', async t => {
   const unfocused = await start({}, { FIXTURE_NO_FOREGROUND: '1' }).cell
   t.after(() => unfocused.close())
   await assert.rejects(unfocused.run('var [w] = await computer.windows(); w.activate()', signal), /only read back/)
   await assert.rejects(start({}, { FIXTURE_NO_LEASE: '1' }).cell, /desktopLease/)
   await assert.rejects(start({}, { FIXTURE_OLD_ACTIONS: '1' }).cell, /observedActions/)
-  const legacy = await start({}, { FIXTURE_LEGACY_DESKTOP: '1' }).cell
-  t.after(() => legacy.close())
-  await assert.rejects(legacy.run('await desktop.press_key({key:"Win+r"})', signal), /desktopScreenshotPixels/)
+  await assert.rejects(start({mode:'desktop'}, { FIXTURE_LEGACY_DESKTOP: '1' }).cell, /desktopScreenshotPixels/)
   const cell = await start({ enableWrites: false }).cell
   t.after(() => cell.close())
-  await cell.run('var [w] = await computer.windows(); var v = await w.observe({tree:true})', signal)
-  await cell.run('await desktop.get_screenshot()', signal)
+  await cell.run('var [w] = await computer.windows(); var v = await w.observe({tree:true}); var [app] = await computer.apps()', signal)
+  for (const code of ['await app.launch()', 'await w.activate()', 'await v.click({element:"entry"})', 'v.type("x")',
+    'v.press("Enter")', 'v.scroll({x:1,y:2,deltaX:0,deltaY:-1})', 'v.drag([{x:1,y:2},{x:3,y:4}])']) {
+    await assert.rejects(cell.run(code, signal), /writes are disabled/)
+  }
+  const desktop = await start({mode:'desktop', enableWrites:false}).cell
+  t.after(() => desktop.close())
+  await desktop.run('await desktop.get_screenshot()', signal)
   for (const code of ['await desktop.press_key({key:"Win+r"})', 'await desktop.type_text({text:"mspaint"})',
     'await desktop.paste({text:"paint"})', 'await desktop.drag({path:[{x:1,y:1},{x:2,y:2}]})',
-    'await desktop.drag_handle().start({x:1,y:1})', 'await w.activate()', 'await v.click({element:"entry"})', 'v.type("x")',
-    'v.press("Enter")', 'v.scroll({x:1,y:2,deltaX:0,deltaY:-1})', 'v.drag([{x:1,y:2},{x:3,y:4}])']) {
-    await assert.rejects(async () => cell.run(code, signal), /writes are disabled/)
+    'await desktop.drag_handle().start({x:1,y:1})']) {
+    await assert.rejects(desktop.run(code, signal), /writes are disabled/)
   }
   await cell.close()
   await assert.rejects(async () => cell.run('await v.click({element:"entry"})', signal), /closed/)
@@ -226,7 +289,7 @@ test('read-only, old helpers, and closed cells cannot dispatch', async t => {
 test('JS view actions bind keyboard and pointer input to observations and read back the wire ledger', async t => {
   const cell = await start().cell
   t.after(() => cell.close())
-  const run = async code => (await cell.run(code, signal)).content[0].text
+  const run = async code => (await cell.run(code, signal)).content.at(-1).text
   await run('const [target] = await computer.windows(); const fresh = () => target.observe({tree:true}); let v = await fresh()')
   for (const bad of ['v.type(42)', 'v.scroll({x:2,y:3,deltaY:"1",deltaX:0})',
     'v.click({element:"entry",x:1})', 'v.drag(Array(257).fill({x:1,y:1}))']) {
@@ -252,7 +315,7 @@ test('same-window keyboard takeover leaves the turn read-only across cells', asy
   const run = code => cell.run(code, signal)
   await run('var [w] = await computer.windows(); var inspect = () => w.observe({tree:true}); var v = await inspect()')
   await assert.rejects(() => run('v.type("x")'), /type: not_sent/)
-  assert.equal((await run('v = await inspect(); show(v.documentText)')).content[0].text, '0')
+  assert.equal((await run('v = await inspect(); show(v.documentText)')).content.at(-1).text, '0')
   await assert.rejects(() => run('v.click({element:"entry"})'), /only read back/)
   await assert.rejects(() => run('w.activate()'), /only read back/)
 })

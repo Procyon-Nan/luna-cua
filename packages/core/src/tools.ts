@@ -10,7 +10,7 @@
  */
 
 import type { ComputerUseService } from './service.js'
-import type { MouseButton, Observation, Policy, Receipt, WindowSummary } from './types.js'
+import type { AppSummary, MouseButton, Observation, Policy, Receipt, WindowSummary } from './types.js'
 
 /** 审批风险等级，与 ChatLuna 的 `Risk` 取值一致。 */
 export type ToolRisk = 'review' | 'dangerous' | 'critical'
@@ -239,7 +239,7 @@ function formatPolicy(state: {
 
 function formatWindows(
   windows: WindowSummary[],
-  apps: Array<{ id: string; displayName: string; executable?: string }>,
+  apps: AppSummary[],
   launched?: string,
 ): string {
   const lines: string[] = []

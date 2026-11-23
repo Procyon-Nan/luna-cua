@@ -3,7 +3,7 @@ import variant from '@jitl/quickjs-wasmfile-release-sync'
 import { newQuickJSWASMModuleFromVariant, Scope, type QuickJSHandle } from 'quickjs-emscripten-core'
 
 const port = parentPort!
-const flag: Int32Array = workerData
+const { flag, mode }: { flag: Int32Array; mode: import('./kernel.js').ComputerMode } = workerData
 const ctx = (await newQuickJSWASMModuleFromVariant(variant)).newContext()
 const rt = ctx.runtime
 rt.setMemoryLimit(32 * 1024 * 1024)
@@ -64,8 +64,6 @@ const setup = `
   const { parse, stringify } = JSON
   const { freeze, defineProperty } = Object
   const hostError = Error
-  const views = new WeakMap()
-  const setView = views.set.bind(views), getView = views.get.bind(views)
   function call(method, ref, args) {
     const reply = parse(send(method, ref, stringify(args)))
     if (reply.ok) return reply.result
@@ -74,6 +72,12 @@ const setup = `
     error.dispatched = reply.dispatched
     throw error
   }
+  const write = text => call('show', null, [text])
+  const decode = globalThis.jpegBytes, Bytes = Uint8Array
+  delete globalThis.jpegBytes
+  ${mode === 'window' ? `
+  const views = new WeakMap()
+  const setView = views.set.bind(views), getView = views.get.bind(views)
   function view({ ref, ...info }) {
     const action = name => arg => call(name, ref, [arg])
     const result = freeze({ ...info, click: action('click'), type: action('type'),
@@ -85,13 +89,29 @@ const setup = `
     return freeze({ ...info, observe: (options = {}) => view(call('observe', ref, [options])),
       activate: () => call('activate', ref, []) })
   }
-  defineProperty(globalThis, 'computer', { value: freeze({ windows() {
-    const list = call('windows', null, [])
-    for (let i = 0; i < list.length; i++) list[i] = window(list[i])
-    return list
-  } }) })
-  const decode = globalThis.jpegBytes, Bytes = Uint8Array
-  delete globalThis.jpegBytes
+  defineProperty(globalThis, 'computer', { value: freeze({
+    windows() {
+      const list = call('windows', null, [])
+      for (let i = 0; i < list.length; i++) list[i] = window(list[i])
+      return list
+    },
+    apps() {
+      const list = call('apps', null, [])
+      for (let i = 0; i < list.length; i++) {
+        const app = list[i], id = app.id
+        for (let j = 0; j < app.windows.length; j++) app.windows[j] = window(app.windows[j])
+        list[i] = freeze({ ...app, launch: () => call('launch', id, []) })
+      }
+      return list
+    }
+  }) })
+  defineProperty(globalThis, 'nodeRepl', { value: freeze({ write }) })
+  defineProperty(globalThis, 'show', { value(value) {
+    const ref = getView(value)
+    if (ref !== undefined) call('showView', ref, [])
+    else write(value)
+  } })
+  ` : `
   const input = method => async value => { call('desktopInput', method, [value]) }
   let nextDrag = 0
   function withDrag(id, action) {
@@ -137,13 +157,10 @@ const setup = `
   }) })
   defineProperty(globalThis, 'nodeRepl', { value: freeze({
     emitImage: async dataUrl => { call('emitImage', null, [dataUrl]) },
-    write: text => { call('show', null, [text]) }
+    write
   }) })
-  defineProperty(globalThis, 'show', { value(value) {
-    const ref = getView(value)
-    if (ref !== undefined) call('showView', ref, [])
-    else call('show', null, [value])
-  } })
+  defineProperty(globalThis, 'show', { value: write })
+  `}
 })()
 `
 ctx.unwrapResult(ctx.evalCode(setup, 'computer-bootstrap.js')).dispose()

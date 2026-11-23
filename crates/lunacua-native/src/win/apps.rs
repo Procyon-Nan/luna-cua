@@ -34,6 +34,7 @@ use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
 use crate::error::{Error, Result};
+use crate::win::window::{WindowId, WindowInfo};
 
 /// 一个可启动的应用。
 #[derive(Debug, Clone)]
@@ -44,6 +45,7 @@ pub struct AppEntry {
     pub executable: Option<PathBuf>,
     /// 来源。诊断用，也让调用方知道 `id` 该怎么用。
     pub source: AppSource,
+    pub window_ids: Vec<WindowId>,
     /// 累计启动次数（来自 `UserAssist`）。0 表示没有记录。
     pub use_count: u32,
     /// 最后一次使用时间，Unix 秒。`None` 表示没有记录。
@@ -86,87 +88,24 @@ impl AppSource {
 /// 去重规则：同一标识（大小写不敏感）只保留第一条；`shell:AppsFolder` 的
 /// AUMID 优先，因为它同时是启动标识与显示名来源。`App Paths` 提供的路径会
 /// 补进同名的 AUMID 条目（部分桌面桥接应用的 AUMID 与 exe 同名）。
-pub fn list_apps() -> Vec<AppEntry> {
+pub fn catalog() -> Result<(Vec<AppEntry>, Vec<WindowInfo>)> {
     let usage = crate::win::user_assist::read();
-    let mut out = list_shell_apps();
-    for entry in list_packages() {
-        match out
-            .iter_mut()
-            .find(|e| e.id.eq_ignore_ascii_case(&entry.id))
-        {
-            Some(existing) => {
-                // shell 的显示名更贴近系统界面（它会做本地化），包仓库的可执行
-                // 路径是 shell 给不出的——各取一份。
-                if existing.executable.is_none() {
-                    existing.executable = entry.executable;
-                }
-            }
+    let mut out: Vec<AppEntry> = Vec::new();
+    // 来源按优先级排列。重复项沿用首个显示名，只补缺失的可执行路径。
+    for entry in list_shell_apps().into_iter().chain(list_packages())
+        .chain(list_app_paths()).chain(list_execution_aliases()).chain(list_installed_programs())
+    {
+        match out.iter_mut().find(|e| e.id.eq_ignore_ascii_case(&entry.id)) {
+            Some(existing) if existing.executable.is_none() => existing.executable = entry.executable,
+            Some(_) => {}
             None => out.push(entry),
         }
     }
-    for entry in list_app_paths() {
-        match out
-            .iter_mut()
-            .find(|e| e.id.eq_ignore_ascii_case(&entry.id))
-        {
-            Some(existing) => {
-                if existing.executable.is_none() {
-                    existing.executable = entry.executable;
-                }
-            }
-            None => out.push(entry),
-        }
-    }
-    // 执行别名按可执行名匹配：shell 的 AUMID 条目没有可执行路径，
-    // 而别名恰好给得出「这个名字在 PATH 上」。
-    for entry in list_execution_aliases() {
-        match out
-            .iter_mut()
-            .find(|e| e.id.eq_ignore_ascii_case(&entry.id))
-        {
-            Some(existing) => {
-                if existing.executable.is_none() {
-                    existing.executable = entry.executable;
-                }
-            }
-            None => out.push(entry),
-        }
-    }
-    for entry in list_installed_programs() {
-        match out
-            .iter_mut()
-            .find(|e| e.id.eq_ignore_ascii_case(&entry.id))
-        {
-            Some(existing) => {
-                // `App Paths` 与 shell 的条目优先：它们给的是系统认可的启动
-                // 标识。`Uninstall` 这里的路径只在别处拿不到时补上。
-                if existing.executable.is_none() {
-                    existing.executable = entry.executable;
-                }
-            }
-            None => out.push(entry),
-        }
-    }
-    for (name, path) in running_processes() {
-        if out.iter().any(|e| e.id.eq_ignore_ascii_case(&name)) {
-            continue;
-        }
-        // 外壳宿主进程不是可启动的应用：把它们列出来只会让模型看到点了
-        // 没反应的候选。名单来自 Sky 的 `WindowsDiscoveryExclusionPolicy`。
-        if crate::win::classify::is_discovery_excluded(&name) {
-            continue;
-        }
-        // 进程名不是可启动标识（`ShellExecuteW` 找的是 PATH 或 App Paths），
-        // 所以用完整路径作为 id。
-        out.push(AppEntry {
-            id: path.display().to_string(),
-            display_name: name,
-            executable: Some(path),
-            source: AppSource::RunningProcess,
-            use_count: 0,
-            last_used_unix: None,
-        });
-    }
+    // 首次读取包目录耗时较长。完成后再取窗口，避免返回几秒前的启动状态。
+    let windows = crate::win::window::list_windows()?;
+    attach_windows(&mut out, &windows);
+    // AppsFolder 也枚举帮助文档、网页和文件夹；模型只接收可启动或已有窗口的项目。
+    out.retain(|entry| entry.executable.is_some() || !entry.window_ids.is_empty());
     for entry in &mut out {
         let record = usage_record(&usage, entry);
         entry.use_count = record.0;
@@ -189,7 +128,7 @@ pub fn list_apps() -> Vec<AppEntry> {
             })
             .then_with(|| a.id.to_lowercase().cmp(&b.id.to_lowercase()))
     });
-    out
+    Ok((out, windows))
 }
 
 /// 在 `UserAssist` 表里查一个应用。
@@ -236,6 +175,7 @@ pub fn list_packages() -> Vec<AppEntry> {
             display_name: entry.display_name,
             executable: entry.executable,
             source: AppSource::Package,
+            window_ids: Vec::new(),
             use_count: 0,
             last_used_unix: None,
         })
@@ -279,6 +219,7 @@ pub fn list_execution_aliases() -> Vec<AppEntry> {
                 id: name,
                 executable: Some(path),
                 source: AppSource::ExecutionAlias,
+                window_ids: Vec::new(),
                 use_count: 0,
                 last_used_unix: None,
             }
@@ -297,22 +238,55 @@ fn unalias(name: &str) -> String {
         .to_string()
 }
 
-/// 已运行进程的 (进程名, 镜像路径)。
-fn running_processes() -> Vec<(String, PathBuf)> {
-    let Ok(windows) = crate::win::window::list_windows() else {
-        return Vec::new();
-    };
-    let mut seen = std::collections::HashSet::new();
-    let mut out = Vec::new();
-    for window in windows {
-        let Ok(path) = crate::win::process::image_path_of_pid(window.id.pid) else {
-            continue;
-        };
-        if seen.insert(window.process_name.to_lowercase()) {
-            out.push((window.process_name, PathBuf::from(path)));
+/// 窗口归属优先采用系统登记的 AUMID；没有 AUMID 时，仅匹配完整路径。
+/// 同一程序的不同启动器可共享 exe，不把窗口同时分给这些启动器。
+fn window_owner(apps: &[AppEntry], aumid: Option<&str>, executable: Option<&str>) -> Option<usize> {
+    if let Some(id) = aumid {
+        if let Some(index) = apps.iter().position(|app| app.id.eq_ignore_ascii_case(id)) {
+            return Some(index);
         }
     }
-    out
+    let path = executable?;
+    let matching = |entry: &AppEntry| entry.executable.as_deref()
+        .is_some_and(|p| p.to_string_lossy().eq_ignore_ascii_case(path));
+    let by_path_id = || apps.iter().position(|app| app.id.eq_ignore_ascii_case(path));
+    // 有明确注册身份的窗口不能归到另一个同路径的启动器。
+    if aumid.is_some() { return by_path_id(); }
+    let mut shells = apps.iter().enumerate().filter(|(_, app)| app.source == AppSource::ShellApp && matching(app));
+    if let Some((first, _)) = shells.next() {
+        if shells.next().is_none() { return Some(first); }
+    }
+    if let Some(index) = by_path_id() {
+        return Some(index);
+    }
+    let mut others = apps.iter().enumerate().filter(|(_, app)| matching(app));
+    let (first, _) = others.next()?;
+    others.next().is_none().then_some(first)
+}
+
+fn attach_windows(apps: &mut Vec<AppEntry>, windows: &[WindowInfo]) {
+    let mut identities = std::collections::HashMap::new();
+    for window in windows {
+        let (aumid, image) = identities.entry(window.id.pid).or_insert_with(|| (
+            crate::win::packages::aumid_of_pid(window.id.pid),
+            crate::win::process::image_path_of_pid(window.id.pid).ok(),
+        ));
+        let owner = window_owner(apps, aumid.as_deref(), image.as_deref());
+        if let Some(owner) = owner {
+            apps[owner].window_ids.push(window.id);
+        } else if let Some(path) = image.as_ref() {
+            if crate::win::classify::is_discovery_excluded(&window.process_name) { continue; }
+            apps.push(AppEntry {
+                id: path.clone(),
+                display_name: window.process_name.clone(),
+                executable: Some(path.into()),
+                source: AppSource::RunningProcess,
+                window_ids: vec![window.id],
+                use_count: 0,
+                last_used_unix: None,
+            });
+        }
+    }
 }
 
 /// 已注册的应用标识，来自 `App Paths`。
@@ -389,6 +363,7 @@ fn collect_app_paths(root: HKEY, path: &str, out: &mut Vec<AppEntry>) {
                 display_name,
                 executable: Some(PathBuf::from(unquote(&executable))),
                 source: AppSource::AppPath,
+                window_ids: Vec::new(),
                 use_count: 0,
                 last_used_unix: None,
             });
@@ -487,6 +462,7 @@ fn collect_installed_programs(root: HKEY, path: &str, out: &mut Vec<AppEntry>) {
                 display_name,
                 executable: Some(executable),
                 source: AppSource::InstalledProgram,
+                window_ids: Vec::new(),
                 use_count: 0,
                 last_used_unix: None,
             });
@@ -604,28 +580,7 @@ unsafe fn read_string_value(key: HKEY, name: &str) -> Option<String> {
     Some(expand_env(&text))
 }
 
-/// 启动一个应用。
-///
-/// **打包应用走 `IApplicationActivationManager`，其余交给 shell。** 分流的理由
-/// 是失败能被查清：`ActivateApplication` 对未注册的 AUMID 返回
-/// `APPMODEL_ERROR_PACKAGE_NOT_FOUND`，而 `ShellExecuteW` 对任何失败都只给一个
-/// 小于等于 32 的伪返回值。
-///
-/// 启动作业的前置校验（身份、策略）在 `launch_verified`。
-pub fn launch(app: &str) -> Result<()> {
-    if app.trim().is_empty() {
-        return Err(Error::InvalidParams {
-            detail: "app is required".into(),
-        });
-    }
-    if crate::win::packages::looks_like_aumid(app) {
-        crate::win::packages::activate(app)?;
-        return Ok(());
-    }
-    launch_shell(app)
-}
-
-/// 交给 shell：可执行名（`notepad.exe`）或完整路径。
+/// 打开已解析的 AppsFolder 项或可执行文件。
 fn launch_shell(app: &str) -> Result<()> {
     let wide: Vec<u16> = app.encode_utf16().chain(std::iter::once(0)).collect();
     let verb: Vec<u16> = "open".encode_utf16().chain(std::iter::once(0)).collect();
@@ -699,22 +654,45 @@ pub struct LaunchTarget {
     /// 传进来的原样标识。
     pub id: String,
     pub display_name: String,
-    /// 完整路径。AUMID 目标取自包清单，其余取自 `App Paths` 或 `PATH`。
-    pub executable: Option<PathBuf>,
-    /// AUMID。仅打包应用有。
+    /// 身份校验和应用策略使用的可执行文件。
+    pub executable: PathBuf,
+    /// 打包应用或 AppsFolder 快捷方式登记的 ID。
     pub aumid: Option<String>,
     /// 进程名。用于策略匹配与分类。
     pub process: String,
 }
 
-/// 解析一个启动标识。
-///
-/// 三条路径：
-///
-/// 1. **AUMID**：查包仓库拿 AUMID，包里声明的 `Executable` 就是目标文件。
-/// 2. **完整路径**：直接用它，进程名取文件名。
-/// 3. **裸可执行名**：查 `App Paths`（那里给的是系统认可的路径），再退回
-///    `PATH` 搜索。
+impl LaunchTarget {
+    fn new(
+        id: &str,
+        display_name: String,
+        path: Option<PathBuf>,
+        aumid: Option<String>,
+    ) -> Result<Self> {
+        let executable = path
+            .filter(|p| p.is_absolute() && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe")))
+            .ok_or_else(|| Error::PolicyDenied {
+                reason: "app policy requires a resolved executable path".into(),
+            })?;
+        let process = executable.file_name().expect("path has an exe extension").to_string_lossy().into_owned();
+        Ok(Self { id: id.to_owned(), display_name, executable, aumid, process })
+    }
+
+    pub fn launch(&self) -> Result<()> {
+        match self.aumid.as_deref() {
+            Some(id) if crate::win::packages::looks_like_aumid(id) => {
+                crate::win::packages::activate(id)?;
+                Ok(())
+            }
+            // 通过注册项启动，保留快捷方式自带的参数与工作目录。
+            Some(id) => launch_shell(&format!(r"shell:AppsFolder\{id}")),
+            // 授权和派发使用同一个文件，不让 shell 按裸名字再次搜索。
+            None => launch_shell(&self.executable.to_string_lossy()),
+        }
+    }
+}
+
+/// 打包应用从包清单解析；传统应用支持完整路径、AppsFolder ID 和可执行名。
 pub fn resolve_launch(app: &str) -> Result<LaunchTarget> {
     let id = app.trim();
     if id.is_empty() {
@@ -723,42 +701,25 @@ pub fn resolve_launch(app: &str) -> Result<LaunchTarget> {
         });
     }
 
+    let path = PathBuf::from(id);
+    if path.is_absolute() {
+        return LaunchTarget::new(id, stem(id), Some(path), None);
+    }
+
     if crate::win::packages::looks_like_aumid(id) {
         let Some(entry) = crate::win::packages::find(id) else {
             return Err(Error::PolicyDenied {
                 reason: "app policy requires a registered packaged app".into(),
             });
         };
-        let process = entry
-            .executable
-            .as_ref()
-            .and_then(|p| p.file_name())
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| entry.app_id.clone());
-        return Ok(LaunchTarget {
-            id: id.to_string(),
-            display_name: entry.display_name,
-            executable: entry.executable,
-            aumid: Some(entry.aumid),
-            process,
-        });
+        return LaunchTarget::new(id, entry.display_name, entry.executable, Some(entry.aumid));
     }
 
-    let path = PathBuf::from(id);
-    if path.is_absolute() {
-        let process = path
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .ok_or(Error::PolicyDenied {
-                reason: "app policy requires an executable launch target".into(),
-            })?;
-        return Ok(LaunchTarget {
-            id: id.to_string(),
-            display_name: stem(&process),
-            executable: Some(path),
-            aumid: None,
-            process,
-        });
+    if let Some(entry) = list_shell_apps()
+        .into_iter()
+        .find(|e| e.executable.is_some() && e.id.eq_ignore_ascii_case(id))
+    {
+        return LaunchTarget::new(id, entry.display_name, entry.executable, Some(entry.id));
     }
 
     // 裸名字。`App Paths` 是系统认可的路径来源；它没有时才搜 PATH。
@@ -766,32 +727,9 @@ pub fn resolve_launch(app: &str) -> Result<LaunchTarget> {
         .into_iter()
         .find(|e| e.id.eq_ignore_ascii_case(id))
     {
-        if let Some(executable) = entry.executable {
-            let process = executable
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_else(|| id.to_string());
-            return Ok(LaunchTarget {
-                id: id.to_string(),
-                display_name: entry.display_name,
-                executable: Some(executable),
-                aumid: None,
-                process,
-            });
-        }
+        return LaunchTarget::new(id, entry.display_name, entry.executable, None);
     }
-    if let Some(executable) = search_path(id) {
-        return Ok(LaunchTarget {
-            id: id.to_string(),
-            display_name: stem(id),
-            executable: Some(executable),
-            aumid: None,
-            process: id.to_string(),
-        });
-    }
-    Err(Error::PolicyDenied {
-        reason: "app policy requires a resolved executable path".into(),
-    })
+    LaunchTarget::new(id, stem(id), search_path(id), None)
 }
 
 /// 在 `PATH` 里找一个可执行文件。
@@ -824,6 +762,41 @@ fn stem(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_do_not_cross_app_identities_or_ambiguous_shortcuts() {
+        let path = r"C:\Apps\Browser.exe";
+        let entry = |id: &str, executable: &str| AppEntry {
+            id: id.into(), display_name: id.into(), executable: Some(executable.into()),
+            source: AppSource::ShellApp, window_ids: Vec::new(), use_count: 0, last_used_unix: None,
+        };
+        let mut apps = vec![entry("WorkProfile", path)];
+        assert_eq!(window_owner(&apps, None, Some(path)), Some(0));
+        assert_eq!(window_owner(&apps, None, Some(r"D:\Other\Browser.exe")), None);
+        apps.push(entry("HomeProfile", path));
+        assert_eq!(window_owner(&apps, Some("HomeProfile"), Some(path)), Some(1));
+        assert_eq!(window_owner(&apps, None, Some(path)), None);
+        assert_eq!(window_owner(&apps, Some("UnregisteredProfile"), Some(path)), None);
+        apps.push(entry(path, path));
+        assert_eq!(window_owner(&apps, None, Some(path)), Some(2));
+    }
+
+    #[test]
+    fn registered_id_and_executable_keep_their_distinct_policy_identities() {
+        let path = PathBuf::from(r"C:\Apps\Code.exe");
+        let id = "Microsoft.VisualStudioCode";
+        let target = LaunchTarget::new(id, "Code".into(), Some(path.clone()), Some(id.into())).unwrap();
+        assert_eq!(target.executable, path);
+        assert_eq!(target.process, "Code.exe");
+        assert_eq!(target.aumid.as_deref(), Some(id));
+        let marked_path = r"C:\Apps_private\Code!\Code.exe";
+        let direct = resolve_launch(marked_path).unwrap();
+        assert_eq!(direct.executable, Path::new(marked_path));
+        assert_eq!(direct.aumid, None);
+        for doc in [r"C:\Apps\Help.chm", r"Apps\Code.exe"] {
+            assert!(LaunchTarget::new(id, "Code".into(), Some(doc.into()), None).is_err());
+        }
+    }
 
     #[test]
     fn quoted_paths_are_unwrapped() {

@@ -73,13 +73,12 @@ ctx.plugin(computerUse)
 
 ## 模型入口
 
-ChatLuna 注册一个 `computer_run({code})`。同一回合内，窗口和观察可跨调用复用。先用 `computer.windows()` 选窗，目标在后台时才调用 `activate()`。用 `var view = await win.observe(); show(view)` 返回画面，等模型看过后选择目标。下一次调用中连续执行动作和刷新，例如 `await view.click({x,y}); view = await win.observe(); show(view)`。这样模型下一步直接看到点击后的窗口，并能基于同一张图继续操作。
+ChatLuna 注册一个 `computer_run({code})`。宿主在注册时选择模式，回合内复用同一 JS 环境和客户端。
 
-先截图观察当前界面。需要操作桌面图标且图标尚未显示时，按 `Win+D` 并在同一次调用中截图；看到图标后再双击。使用「运行」打开应用时，可从当前界面直接按 `Win+R`。界面仍在切换时，再截图确认。
+- **窗口（默认）**：从 `await computer.apps()` 按名称或 ID 匹配目标，直接使用 `app.windows` 中对应的窗口。如果该应用尚无窗口，调用一次 `await app.launch()`，刷新应用目录，再按同一 ID 取回窗口。后台窗口用 `await win.activate()` 激活；`await win.observe()` 自动返回窗口截图。
+- **全桌面**：宿主使用 `ctx.plugin(computerUse, { mode: 'desktop' })` 开启。模型从 `desktop.get_screenshot()` 取整屏图，用 `nodeRepl.emitImage` 展示，按图上的像素发送键鼠操作。适合从桌面图标、任务栏或开始菜单操作多个应用。桌面动作之后可在同次调用中取图并展示。
 
-启动器窗口内按预期应用双击后，如果还要操作新应用，在**执行双击的同一次调用**里按回执的 `handoffWindowId` 查找仍在前台的窗口，并观察该窗口。只要求打开应用时，已核验的前台回执就足够。未确认交接时先看窗口列表；后台候选需要显式激活，不能仅凭 `sent` 重复双击。
-
-Windows 模型入口支持枚举、切窗、观察、点击、文字输入、按键、滚动和拖动。窗口模式下，键盘操作绑定观察时的焦点，滚动和拖动使用当前窗口截图上的像素。整桌面模式支持合成截图、按键、输入、粘贴、滚轮与路径拖动，可从系统界面打开应用并在画布绘制。管理员在 `%LOCALAPPDATA%/luna-cua/policy.json` 配置允许操作的应用。helper 需要同时支持 `desktopLease` 与 `observedActions`。见 [SDK 使用说明](packages/core/README.md)。
+两种模式各自提供对应的接口和操作说明。管理员的应用与 URL 拒绝规则禁止整桌面操作。用法见 [SDK 使用说明](packages/core/README.md)。
 
 ## 文档
 

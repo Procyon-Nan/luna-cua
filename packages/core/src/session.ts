@@ -51,6 +51,9 @@ import type {
 export type SessionOptions = TransportOptions
 export type ApproveAction = (request: ApprovalRequest, method: string, target: string) => Promise<void>
 
+type WindowList = { windows: WindowSummary[]; foregroundId?: string | null; foregroundExecutable?: string | null }
+type AppCatalog = WindowList & { apps: (AppSummary & { windowIds: string[] })[] }
+
 /** One Session owns one helper process. */
 export class Session {
   private readonly transport: Transport
@@ -202,12 +205,8 @@ export class Session {
 
   // ---------------------------------------------------------------- discovery
 
-  private windowList() {
-    return this.request<{ windows: WindowSummary[]; foregroundId?: string | null }>('list_windows')
-  }
-
   async listWindows(): Promise<WindowSummary[]> {
-    return (await this.windowList()).windows
+    return (await this.request<WindowList>('list_windows')).windows
   }
 
   /** 从实际枚举结果绑定窗口；引用在会话或回合结束时失效。 */
@@ -215,8 +214,16 @@ export class Session {
     return (await this.windowSnapshot()).windows
   }
 
-  /** Bind windows and their foreground baseline from the same helper response. */
-  async windowSnapshot() {
+  windowSnapshot() {
+    return this.bindSnapshot<WindowList>('list_windows')
+  }
+
+  appSnapshot() {
+    return this.bindSnapshot<AppCatalog>('list_apps')
+  }
+
+  /** Bind the windows from this response to the turn that requested it. */
+  private async bindSnapshot<T extends WindowList>(method: 'list_windows' | 'list_apps') {
     const generation = this.generation
     const assertCurrent = () => {
       if (generation !== this.generation || generation !== this.activeGeneration || !this.alive) {
@@ -224,10 +231,13 @@ export class Session {
       }
     }
     assertCurrent()
-    const { windows, foregroundId = windows.find(w => w.focused)?.windowId ?? null } = await this.windowList()
+    const { windows, ...rest } = await this.request<T>(method)
     assertCurrent()
-    return { foregroundId, windows: windows.map(summary => bindWindow(summary, this, assertCurrent,
-      () => this.inputRevision, input => this.observedInput(input))) }
+    if (!Array.isArray(windows)) throw new Error(method + ' requires a Windows helper that returns window summaries')
+    const { foregroundId = windows.find(w => w.focused)?.windowId ?? null } = rest
+    return { ...rest, foregroundId,
+      windows: windows.map(summary => bindWindow(summary, this, assertCurrent,
+        () => this.inputRevision, input => this.observedInput(input))) }
   }
 
   async listApps(): Promise<AppSummary[]> {
@@ -245,8 +255,8 @@ export class Session {
    * 服务端在启动前做三件事：解析完整路径、读版本资源与签名、过策略。任何一步
    * 不通过都会在应用启动**之前**返回错误。
    */
-  async launchApp(app: string): Promise<LaunchReceipt> {
-    return this.input<LaunchReceipt>('launch_app', { app })
+  async launchApp(app: string, expectedForeground?: string | null): Promise<LaunchReceipt> {
+    return this.input<LaunchReceipt>('launch_app', { app, expectedForeground })
   }
 
   // ---------------------------------------------------------------- policy

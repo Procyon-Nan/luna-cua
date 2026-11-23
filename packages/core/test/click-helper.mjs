@@ -3,14 +3,29 @@ import { readFileSync } from 'node:fs'
 import { isDeepStrictEqual } from 'node:util'
 const wire = JSON.parse(readFileSync(new URL('./window-wire.json', import.meta.url), 'utf8'))
 const windows = ['sheet', 'mail'].map(windowId => ({ windowId, title: windowId, app: 'fixture' }))
+const paint = { id:'Fixture.Paint', displayName:'Paint', executable:'C:\\apps\\paint.exe', source:'shell' }
 const focusError = { error: { code: -32001, message: 'foreground changed', data: { kind: 'foreground_changed', dispatched: 'not_sent' } } }
 let buffered = Buffer.alloc(0)
 let count = 0
-let foreground = 'sheet'
+let foreground = process.env.FIXTURE_NO_FOREGROUND ? null : 'sheet'
+let launching = false
 let policy = { defaultAppAccess: 'allow' }
 let observedWindow
 let desktopObservation = 0
 const events = []
+function snapshot() {
+  const result = {
+    foregroundId: foreground,
+    foregroundExecutable: foreground === 'paint' ? process.env.FIXTURE_PAINT_PATH ?? paint.executable : null,
+    windows: windows.map(w => ({ ...w, focused:w.windowId === foreground })),
+  }
+  if (launching) {
+    launching = false
+    foreground = 'paint'
+    if (!windows.some(w => w.windowId === foreground)) windows.push({windowId:foreground, title:'Untitled', app:'paint.exe'})
+  }
+  return result
+}
 function write(message) {
   const frame = Buffer.from(JSON.stringify({ jsonrpc: '2.0', ...message }))
   const header = Buffer.alloc(4)
@@ -86,7 +101,7 @@ for await (const chunk of process.stdin) {
         body = { error: { code:-32602, message:'desktop_click does not match screenshot pixels', data:{ dispatched:'not_sent' } } }
       }
       else if (process.env.FIXTURE_PARTIAL_CLICK) body = { result:{ dispatched:'possibly_sent', route:'send_input' } }
-      else { foreground = 'transition'; body = { result:{ dispatched:'sent', route:'send_input' } } }
+      else body = { result:{ dispatched:'sent', route:'send_input' } }
     } else if (method === 'desktop_cancel' || method === 'desktop_close') {
       events.push([method, params])
       body = { result: { ok: true, stopped: false } }
@@ -107,6 +122,26 @@ for await (const chunk of process.stdin) {
     } else if (method === 'policy.set') {
       policy = params.policy
       body = { result: { policy } }
+    } else if (method === 'list_apps') {
+      const current = snapshot()
+      const open = current.windows.filter(w => w.app === 'paint.exe').map(w => w.windowId)
+      body = { result: { ...current, apps: [
+        {...paint, windowIds:open},
+        {id:'Fixture.Office', displayName:'Office', windowIds:current.windows.filter(w => w.app === 'fixture').map(w => w.windowId)},
+      ] } }
+    } else if (method === 'launch_app') {
+      if (params.app !== paint.id) {
+        body = { error: { code:-32602, message:'unknown application' } }
+      } else if ('expectedForeground' in params && params.expectedForeground !== foreground) {
+        body = focusError
+      } else if (policy.defaultAppAccess === 'deny') {
+        body = { error: { code:-32011, message:'denied by application policy', data:{dispatched:'not_sent'} } }
+      } else {
+        events.push([method, params])
+        foreground = null
+        launching = true
+        body = { result: { ok:true, app:paint.id, displayName:paint.displayName, executable:paint.executable, productName:'Fixture Paint', signer:null } }
+      }
     } else if (method === 'activate_window') {
       if (policy.defaultAppAccess === 'deny') {
         body = { error: { code: -32011, message: 'denied by application policy', data: { dispatched:'not_sent' } } }
@@ -119,9 +154,7 @@ for await (const chunk of process.stdin) {
         body = { result: {} }
       }
     } else if (method === 'list_windows') {
-      body = { result: { foregroundId: process.env.FIXTURE_NO_FOREGROUND ? null : foreground,
-        windows: windows.map(w => ({ ...w, focused: w.windowId === foreground })) } }
-      if (foreground === 'transition') foreground = 'mail'
+      body = { result:snapshot() }
     } else if (method === 'observe' && params.includeScreenshot && params.windowId !== foreground) {
       body = focusError
     } else if (method === 'observe') {
@@ -131,7 +164,7 @@ for await (const chunk of process.stdin) {
         observationId: 'v', documentText: events.length ? JSON.stringify(events) : String(count), elements: { entry: {} },
         focusedElement: { role: 'edit', name: 'entry' },
         keyboard: params.includeTree && foreground === observedWindow ? { element: 'entry', canType: true } : null,
-        screenshots: [{ id: 'frame', width: 10, height: 5, mediaType: 'image/png', data: 'Y3Vh', bytes: 3 }],
+        screenshots: params.includeScreenshot ? [{ id: 'frame', width: 10, height: 5, mediaType: 'image/png', data: 'Y3Vh', bytes: 3 }] : [],
       } }
     } else {
       body = { result: {} }

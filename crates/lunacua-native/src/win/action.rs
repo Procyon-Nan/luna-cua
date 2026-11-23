@@ -197,7 +197,7 @@ pub fn begin_input_frame(epoch: u64) {
     FRAME_EPOCH.set(epoch);
 }
 
-pub(super) fn ensure_input_frame() -> Result<()> {
+pub fn ensure_input_frame() -> Result<()> {
     if FRAME_EPOCH.get() != INPUT_EPOCH.load(std::sync::atomic::Ordering::Acquire) {
         return Err(Error::ObservationInvalidated { reason: "desktop session is closing" });
     }

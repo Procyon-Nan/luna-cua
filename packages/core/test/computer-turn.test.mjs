@@ -26,7 +26,7 @@ function fixture(t, open, config = {}) {
   return { hooks, begin, run, tool, agent, dispose }
 }
 
-test('tool permission covers all desktop operations while keeping explicit helper policy', async t => {
+test('tool permission covers window operations while keeping explicit helper policy', async t => {
   const helper = fileURLToPath(new URL('./click-helper.mjs', import.meta.url))
   for (const defaultAppAccess of ['approve', 'deny']) {
     const session = new Session({ binaryPath: process.execPath, args:[helper] })
@@ -39,12 +39,40 @@ test('tool permission covers all desktop operations while keeping explicit helpe
     await run('var [,mail] = await computer.windows()')
     if (defaultAppAccess === 'deny') {
       await assert.rejects(run('mail.activate()'), /denied by application policy/)
+      await assert.rejects(run('var [app] = await computer.apps(); await app.launch()'), /denied by application policy/)
     } else {
       const result = await run('await mail.activate(); var view = await mail.observe({tree:true}); await view.type("example"); view = await mail.observe({tree:true}); await view.press("Tab")')
       assert.match(result.content.at(-1).text, /type: sent\s+press: sent/)
     }
   }
 })
+
+test('desktop mode rejects an application or URL restriction before exposing the desktop', async () => {
+  const helper = fileURLToPath(new URL('./click-helper.mjs', import.meta.url))
+  for (const rule of [{aumids:{deny:['blocked']}}, {browserUrlPolicy:{default:'deny'}}]) {
+    const session = new Session({ binaryPath: process.execPath, args:[helper] })
+    try {
+      await session.setPolicy({defaultAppAccess:'allow', ...rule})
+      await assert.rejects(DesktopCell.start(session, {mode:'desktop'}, 'fixture', new AbortController().signal), /policy|unrestricted/i)
+    } finally { await session.dispose() }
+  }
+})
+
+for (const mode of ['window', 'desktop']) {
+  test(mode + ' exposes only its own instructions and forwards its mode to the cell', async t => {
+    const f = fixture(t, async config => {
+      assert.equal(config.mode, mode)
+      return { async run() { return {content:[]} }, async close() {} }
+    }, mode === 'window' ? {} : {mode})
+    const [visible, hidden] = mode === 'window'
+      ? [/computer\.apps\(\)/, /desktop\.get_screenshot/]
+      : [/desktop\.get_screenshot/, /computer\.(?:apps|windows)/]
+    assert.match(f.tool.description, visible)
+    assert.doesNotMatch(f.tool.description, hidden)
+    await f.begin(1)
+    await f.run(1, 'show(1)')
+  })
+}
 
 test('real agent/turn identity owns one cell; render.result delivers a file block', async t => {
   const block = { type: 'file', mediaType: 'image/png', data: { type: 'data', data: 'AA==' } }
