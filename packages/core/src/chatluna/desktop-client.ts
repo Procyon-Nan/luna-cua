@@ -3,9 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { ActionFailure, type Session } from '../session.js'
-import type { DesktopReceipt, MouseButton, Screenshot } from '../types.js'
-
-type Frame = Required<Pick<Screenshot, 'id' | 'originX' | 'originY' | 'sourceWidth' | 'sourceHeight' | 'width' | 'height'>>
+import type { DesktopReceipt, MouseButton } from '../types.js'
 
 function args(value: unknown, method: string, allowed: string[]): Record<string, unknown> {
   if (!value || typeof value !== 'object' || Array.isArray(value) ||
@@ -15,20 +13,9 @@ function args(value: unknown, method: string, allowed: string[]): Record<string,
   return value as Record<string, unknown>
 }
 
-function location(frame: Frame | undefined, value: unknown) {
-  if (!frame) throw new Error('Take a new desktop screenshot before selecting a pixel')
-  const { x, y } = value as { x?: unknown; y?: unknown } ?? {}
-  if (typeof x !== 'number' || typeof y !== 'number' || !Number.isInteger(x) || !Number.isInteger(y) ||
-      x < 0 || y < 0 || x >= frame.width || y >= frame.height) {
-    throw new Error('select a pixel inside the latest desktop screenshot (' + frame.width + 'x' + frame.height + ')')
-  }
-  return {
-    screenshotId: frame.id,
-    point: {
-      x: frame.originX + Math.floor(x * frame.sourceWidth / frame.width),
-      y: frame.originY + Math.floor(y * frame.sourceHeight / frame.height),
-    },
-  }
+function pixel({ x, y }: Record<string, unknown>) {
+  if (typeof x !== 'number' || typeof y !== 'number') throw new Error('desktop coordinates require numeric x and y')
+  return { x, y }
 }
 
 function delta(value: unknown): number {
@@ -37,21 +24,17 @@ function delta(value: unknown): number {
   return value
 }
 
-// One desktop client per turn. The helper receives physical coordinates; the
-// model sees only the pixels of its most recent screenshot.
 export class DesktopClient {
-  private frame?: Frame
   private needsScreenshot = false
   private directory?: string
   private dragOwner?: string
   private closed = false
   constructor(private session: Session) {}
 
-  assertOpen() {
+  private assertOpen() {
     if (this.closed) throw new Error('Windows desktop client is closed')
   }
 
-  invalidate() { this.frame = undefined }
   get dragging() { return this.dragOwner !== undefined }
   cancelOwnedDrag(id: string) {
     if (this.dragOwner === id) return this.cancelDrag()
@@ -59,7 +42,6 @@ export class DesktopClient {
 
   async screenshot(check: () => void) {
     this.assertOpen()
-    this.invalidate()
     this.needsScreenshot = true
     const shot = await this.session.captureDesktop().catch(async error => {
       if (error?.code === -32009 && this.session.alive) await this.cancelDrag(true)
@@ -67,15 +49,12 @@ export class DesktopClient {
     })
     check()
     this.assertOpen()
-    const { id, width, height, sourceWidth, sourceHeight, originX, originY } = shot
-    if (!width || !height || !sourceWidth || !sourceHeight || originX == null || originY == null) throw new Error('desktop screenshot lacks geometry')
     if (shot.bytes > 8 * 1024 * 1024) throw new Error('desktop screenshot exceeds 8 MiB')
     this.directory ??= mkdtempSync(join(tmpdir(), 'lunacua-desktop-'))
     const filepath = join(this.directory, randomUUID() + '.jpg')
     writeFileSync(filepath, Buffer.from(shot.data, 'base64'), { mode: 0o600 })
-    this.frame = { id, width, height, sourceWidth, sourceHeight, originX, originY }
     this.needsScreenshot = false
-    return [{ filepath, data_url: shot.url ?? 'data:image/jpeg;base64,' + shot.data, width, height }]
+    return [{ filepath, data_url: shot.url ?? 'data:image/jpeg;base64,' + shot.data, width: shot.width, height: shot.height }]
   }
 
   async cancelDrag(force = false) {
@@ -91,7 +70,6 @@ export class DesktopClient {
 
   async input(method: string, value: unknown, owner?: string) {
     this.assertOpen()
-    const frame = this.frame
     if (this.needsScreenshot && method !== 'end') throw new Error('Take a new desktop screenshot before sending input')
     if (this.dragging && this.dragOwner !== owner) throw new Error('Finish the active drag before using another input')
     if ((method === 'move_to' || method === 'end') && this.dragOwner !== owner) throw new Error('The drag is no longer active')
@@ -101,14 +79,14 @@ export class DesktopClient {
       const { click_count = 1, mouse_button = 'left' } = o
       if (click_count !== 1 && click_count !== 2 && click_count !== 3) throw new Error('click_count must be 1, 2 or 3')
       if (typeof mouse_button !== 'string' || !['left','right','middle','l','r','m'].includes(mouse_button)) throw new Error('invalid mouse_button')
-      const p = location(frame, o)
+      const p = pixel(o)
       request = () => this.session.desktopClick({ ...p, clickCount: click_count, button: mouse_button as MouseButton })
     } else if (method === 'scroll') {
       const o = args(value, method, ['x','y','delta_x','delta_y'])
-      const p = location(frame, o), deltaX = delta(o.delta_x), deltaY = delta(o.delta_y)
+      const p = pixel(o), deltaX = delta(o.delta_x), deltaY = delta(o.delta_y)
       request = () => this.session.desktopScroll({ ...p, deltaX, deltaY })
     } else if (method === 'move' || method === 'move_to' || method === 'start') {
-      const p = location(frame, args(value, method, ['x','y']))
+      const p = pixel(args(value, method, ['x','y']))
       if (method === 'start') this.dragOwner = owner
       request = () => method === 'start' ? this.session.desktopMouseDown(p) : this.session.desktopMove(p)
     } else if (method === 'end') {
@@ -148,7 +126,6 @@ export class DesktopClient {
   dispose() {
     this.closed = true
     this.dragOwner = undefined
-    this.invalidate()
     if (this.directory) { rmSync(this.directory, { recursive: true, force: true }); this.directory = undefined }
   }
 }

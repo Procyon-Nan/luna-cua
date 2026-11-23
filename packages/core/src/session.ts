@@ -21,7 +21,7 @@ import type {
   AudioParams,
   DesktopCaptureParams,
   DesktopDragParams,
-  DesktopPointParams,
+  DesktopPointerParams,
   DesktopReceipt,
   Capabilities,
   ClickParams,
@@ -235,11 +235,6 @@ export class Session {
     return result.apps
   }
 
-  async showDesktop(): Promise<void> {
-    try { await this.input('shell_show', {}) }
-    catch (error) { throw new ActionFailure(error) }
-  }
-
   async getWindow(windowId: string): Promise<WindowRef & { className?: string }> {
     return this.request('get_window', { windowId })
   }
@@ -394,18 +389,18 @@ export class Session {
    * 与窗口级 `click` 的区别：没有目标窗口。helper 要求至少截过一次图，
    * 且坐标落在截图覆盖的屏幕区域内。
    */
-  async desktopClick(params: DesktopPointParams): Promise<DesktopReceipt> {
+  async desktopClick(params: DesktopPointerParams): Promise<DesktopReceipt> {
     return this.input('desktop_click', params)
   }
 
   /** 把指针移到屏幕坐标。 */
-  async desktopMove(params: DesktopPointParams): Promise<DesktopReceipt> {
+  async desktopMove(params: DesktopPointerParams): Promise<DesktopReceipt> {
     return this.input('desktop_move', params)
   }
 
   /** 在屏幕坐标处滚轮，`deltaX` / `deltaY` 以 120 为一格，正 X 向右、正 Y 向下。 */
   async desktopScroll(
-    params: DesktopPointParams & { deltaX?: number; deltaY?: number },
+    params: DesktopPointerParams & { deltaX?: number; deltaY?: number },
   ): Promise<DesktopReceipt> {
     return this.input('desktop_scroll', params)
   }
@@ -416,7 +411,7 @@ export class Session {
   }
 
   /** 在屏幕坐标处按下鼠标键并保持。与 `desktopMouseUp` 配对。 */
-  async desktopMouseDown(params: DesktopPointParams): Promise<DesktopReceipt> {
+  async desktopMouseDown(params: DesktopPointerParams): Promise<DesktopReceipt> {
     return this.input('desktop_mouse_down', params)
   }
 

@@ -41,7 +41,7 @@ await view.click({element:"obs-3-12"}); view = await target.observe({tree:true})
 
 观察选项包括 `tree`、`screenshot`、`documentText`、`maxWidth`。截图默认开启；只取树时传 `{tree:true,screenshot:false}`。JS 可读元数据；图像字节只随 `show(view)` 的工具结果返回。回合结束、失败、取消或插件卸载时回收环境与 helper。另一个使用新版 helper 的进程争用桌面时立即收到 `desktop_busy`。
 
-Windows 桌面会话提供常驻的 `desktop`。先定义 `var screen = async () => { const [s] = await desktop.get_screenshot(); await nodeRepl.emitImage(s.data_url) }`。执行 `await computer.showDesktop(); await screen()`，看图选点，下一次调用执行 `await desktop.click({x,y,click_count:2}); await screen()`。点击返回 void。若面板有启动动画，可在同一次调用截图前执行 `await new Promise(r => setTimeout(r,600))`；普通文本用 `nodeRepl.write(...)` 输出。仅需确认前台时读取窗口元数据，不截图。
+Windows 全桌面会话提供常驻的 `desktop`。用 `var screen = async () => { const [s] = await desktop.get_screenshot(); await nodeRepl.emitImage(s.data_url) }; await screen()` 查看当前画面，在同一回合复用该客户端。坐标取自最新截图，键盘输入发往当前焦点。显示器布局变化后重新截图；应用仍在更新时，先观察结果再继续。完成后调用 `await desktop.close()`。
 
 Windows 整桌面的操作与原版 Sky 使用相同的方法和参数：
 

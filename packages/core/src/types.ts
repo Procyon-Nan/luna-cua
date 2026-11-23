@@ -108,7 +108,9 @@ export interface Capabilities {
   desktopLease?: boolean
   observedActions?: boolean
   foregroundHandoff?: boolean
+  /** Declared only by older helpers that implement shell_show. */
   desktopView?: boolean
+  desktopScreenshotPixels?: boolean
   epoch: number
   platform: string
   screenshot: boolean
@@ -392,8 +394,10 @@ export interface Point {
   y: number
 }
 
-/** 桌面级坐标动作的公共参数。 */
+/** 以虚拟桌面物理坐标指定目标。 */
 export interface DesktopPointParams {
+  x?: never
+  y?: never
   point: Point
   /** 来自 `captureDesktop` 的 `id`，省略时使用最近一张桌面截图。 */
   screenshotId?: string
@@ -401,7 +405,12 @@ export interface DesktopPointParams {
   clickCount?: number
 }
 
-/** 按顺序拖过的一串点。至少两个。 */
+/** 平铺 x/y 以最新桌面截图的左上角为原点，单位为图像像素。 */
+export type DesktopPointerParams = DesktopPointParams | (
+  Point & Pick<DesktopPointParams, 'button' | 'clickCount'> & { point?: never; screenshotId?: never }
+)
+
+/** 物理桌面坐标路径，至少两个点。 */
 export interface DesktopDragParams {
   path: Point[]
   screenshotId?: string

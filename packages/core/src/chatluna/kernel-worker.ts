@@ -89,7 +89,7 @@ const setup = `
     const list = call('windows', null, [])
     for (let i = 0; i < list.length; i++) list[i] = window(list[i])
     return list
-  }, showDesktop: () => call('showDesktop', null, []) }) })
+  } }) })
   const decode = globalThis.jpegBytes, Bytes = Uint8Array
   delete globalThis.jpegBytes
   const input = method => async value => { call('desktopInput', method, [value]) }

@@ -35,6 +35,12 @@ pub struct WindowId {
     pub pid: u32,
 }
 
+impl WindowId {
+    pub fn from_hwnd(hwnd: HWND) -> Option<Self> {
+        (!hwnd.is_invalid()).then(|| Self { hwnd: hwnd.0 as isize, pid: process::pid_of_window(hwnd) })
+    }
+}
+
 /// 窗口的完整描述。
 #[derive(Debug, Clone)]
 pub struct WindowInfo {

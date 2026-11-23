@@ -72,8 +72,8 @@ impl RecordedScreenshot {
         };
         scale(x, self.width, self.source.x, self.source.width)
             .zip(scale(y, self.height, self.source.y, self.source.height))
-            .ok_or_else(|| Error::PointOutsideTarget {
-                x, y, actual: format!("outside the {} x {} screenshot", self.width, self.height),
+            .ok_or_else(|| Error::InvalidParams {
+                detail: format!("({x}, {y}) is outside screenshot bounds ({} x {})", self.width, self.height),
             })
     }
 }
@@ -241,13 +241,13 @@ mod tests {
     #[test]
     fn resized_image_maps_pixel_centres_into_negative_screen_origin() {
         let shot = RecordedScreenshot {
-            id: "a".into(), source: Rect { x: -1000, y: 205, width: 601, height: 400 },
+            id: "a".to_owned(), source: Rect { x: -1000, y: 205, width: 601, height: 400 },
             width: 300, height: 200,
         };
         assert_eq!(shot.screen_point(0, 0).unwrap(), (-999, 206));
         assert_eq!(shot.screen_point(299, 199).unwrap(), (-401, 604));
         for (x, y) in [(-1, 0), (0, -1), (300, 0), (0, 200)] {
-            assert!(shot.screen_point(x, y).is_err());
+            assert!(matches!(shot.screen_point(x, y), Err(Error::InvalidParams { .. })));
         }
     }
 

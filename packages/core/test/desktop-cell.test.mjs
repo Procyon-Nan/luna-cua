@@ -12,18 +12,20 @@ const start = (config = {}, env) => {
   return { session, cell: DesktopCell.start(session, config, 'fixture', signal) }
 }
 
-test('desktop pixels map to the captured monitor and a transient foreground does not stop the launch', async t => {
+test('a desktop click uses screenshot pixels and a transient foreground does not stop the launch', async t => {
   const cell = await start().cell
   t.after(() => cell.close())
   const run = code => cell.run(code, signal)
   await assert.rejects(run('await desktop.click({x:25,y:10})'), /new desktop screenshot/)
-  const shot = await run('await computer.showDesktop(); var screen=async()=>{const [s]=await desktop.get_screenshot(); await nodeRepl.emitImage(s.data_url)}; await screen()')
+  const shot = await run('var screen=async()=>{const [s]=await desktop.get_screenshot(); await nodeRepl.emitImage(s.data_url)}; await screen()')
   assert.equal(shot.content[0].type, 'file')
   assert.equal(shot.content[0].data.data, 'YWJj')
   const silent = await run('var [snapshot]=await desktop.get_screenshot()')
   assert.equal(silent.content.some(b=>b.type==='file'), false)
   await assert.rejects(run('await desktop.click({x:25,y:10,expectApp:"Mail"})'), /accepts x/)
-  await run('await screen()')
+  const desktop = await run('await desktop.press_key({key:"Win+d"}); await screen()')
+  assert.equal(desktop.content[0].type, 'file')
+  assert.match(desktop.content.at(-1).text, /desktop press_key: sent/)
   const launch = await run('var sent=await desktop.click({x:25,y:10,click_count:2}); if(sent!==undefined)throw Error("expected void"); await screen(); nodeRepl.write(String((await computer.windows()).filter(w=>w.focused).length))')
   assert.equal(launch.content[0].type, 'file')
   assert.equal(launch.content[1].text, '0')
@@ -48,7 +50,7 @@ test('keyboard, text and paste reach the current focus before the first screensh
   ])
 })
 
-test('Sky desktop inputs reach the helper with physical points, wheel units and Unicode intact', async t => {
+test('Sky desktop inputs reach the helper with screenshot pixels, wheel units and Unicode intact', async t => {
   const { cell: opening, session } = start()
   const cell = await opening
   t.after(() => cell.close())
@@ -69,20 +71,11 @@ test('Sky desktop inputs reach the helper with physical points, wheel units and 
     var pen = desktop.drag_handle(); await pen.start({x:23,y:18})
   `)
   await run('await desktop.get_screenshot(); await pen.move_to({x:27,y:14}); await pen.end()')
-  const actions = (await ledger(session)).flatMap(([method, p]) => {
-    switch (method) {
-      case 'desktop_mouse_down': return [['down',p.point]]
-      case 'desktop_move': return [['move',p.point]]
-      case 'desktop_mouse_up': return [['up']]
-      case 'desktop_scroll': return [['scroll',p.point,p.deltaX,p.deltaY]]
-      default: return [[method,p.key ?? p.text]]
-    }
-  })
-  assert.deepEqual(actions, [
-    ['desktop_press_key','Win+r'], ['desktop_type_text','mspaint'], ['desktop_press_key','Enter'], ['desktop_paste','爱心 ♥'],
-    ['move',{x:-176,y:28}], ['scroll',{x:-150,y:40},120,-240],
-    ['down',{x:-180,y:40}], ['move',{x:-172,y:36}], ['move',{x:-164,y:44}], ['up'],
-    ['down',{x:-154,y:56}], ['move',{x:-146,y:48}], ['up'],
+  assert.deepEqual(await ledger(session), [
+    ['desktop_press_key',{key:'Win+r'}], ['desktop_type_text',{text:'mspaint'}], ['desktop_press_key',{key:'Enter'}], ['desktop_paste',{text:'爱心 ♥'}],
+    ['desktop_move',{x:12,y:4}], ['desktop_scroll',{x:25,y:10,deltaX:120,deltaY:-240}],
+    ['desktop_mouse_down',{x:10,y:10}], ['desktop_move',{x:14,y:8}], ['desktop_move',{x:18,y:12}], ['desktop_mouse_up',{}],
+    ['desktop_mouse_down',{x:23,y:18}], ['desktop_move',{x:27,y:14}], ['desktop_mouse_up',{}],
   ])
   await run('await desktop.close(); await desktop.close()')
   await assert.rejects(readFile(path), { code: 'ENOENT' })
@@ -106,9 +99,9 @@ test('both drag APIs complete a 241-point heart in one cell and return its scree
     assert.equal(result.content.filter(b => b.type === 'file').length, 1)
     assert.match(result.content.at(-1).text, /start: sent\ndesktop move_to: sent × 240\ndesktop end: sent/)
   }
-  const stroke = path.map(({x,y},i) => [i ? 'desktop_move' : 'desktop_mouse_down', {x:-200+2*x,y:20+2*y}])
-  stroke.push(['desktop_mouse_up', undefined])
-  assert.deepEqual((await ledger(session)).map(([m,p]) => [m,p.point]), [...stroke,...stroke])
+  const stroke = path.map((p,i) => [i ? 'desktop_move' : 'desktop_mouse_down', p])
+  stroke.push(['desktop_mouse_up', {}])
+  assert.deepEqual(await ledger(session), [...stroke,...stroke])
 })
 
 test('a timed-out desktop input cancels once and the same cell session can observe again', async t => {
@@ -213,6 +206,9 @@ test('read-only, old helpers, and closed cells cannot dispatch', async t => {
   await assert.rejects(unfocused.run('var [w] = await computer.windows(); w.activate()', signal), /only read back/)
   await assert.rejects(start({}, { FIXTURE_NO_LEASE: '1' }).cell, /desktopLease/)
   await assert.rejects(start({}, { FIXTURE_OLD_ACTIONS: '1' }).cell, /observedActions/)
+  const legacy = await start({}, { FIXTURE_LEGACY_DESKTOP: '1' }).cell
+  t.after(() => legacy.close())
+  await assert.rejects(legacy.run('await desktop.press_key({key:"Win+r"})', signal), /desktopScreenshotPixels/)
   const cell = await start({ enableWrites: false }).cell
   t.after(() => cell.close())
   await cell.run('var [w] = await computer.windows(); var v = await w.observe({tree:true})', signal)

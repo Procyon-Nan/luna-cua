@@ -19,7 +19,7 @@ import type {
   ClickParams,
   DesktopCaptureParams,
   DesktopDragParams,
-  DesktopPointParams,
+  DesktopPointerParams,
   DesktopReceipt,
   DispatchEvent,
   DragHandle,
@@ -94,13 +94,13 @@ export interface ComputerUseActions {
     text?: string
   }): Promise<{ overlay: boolean; visible: boolean }>
   desktopClick(
-    params: DesktopPointParams,
+    params: DesktopPointerParams,
   ): Promise<DesktopReceipt>
   desktopMove(
-    params: DesktopPointParams,
+    params: DesktopPointerParams,
   ): Promise<DesktopReceipt>
   desktopScroll(
-    params: DesktopPointParams & {
+    params: DesktopPointerParams & {
       deltaX?: number
       deltaY?: number
     },
@@ -109,7 +109,7 @@ export interface ComputerUseActions {
     params: DesktopDragParams,
   ): Promise<DesktopReceipt>
   desktopMouseDown(
-    params: DesktopPointParams,
+    params: DesktopPointerParams,
   ): Promise<DesktopReceipt>
   desktopMouseUp(params?: {
     button?: MouseButton
@@ -347,16 +347,16 @@ export class ComputerUseService implements ComputerUseActions {
     return this.run((s) => s.overlayPill(params))
   }
 
-  desktopClick(params: DesktopPointParams) {
+  desktopClick(params: DesktopPointerParams) {
     return this.run((s) => s.desktopClick(params))
   }
 
-  desktopMove(params: DesktopPointParams) {
+  desktopMove(params: DesktopPointerParams) {
     return this.run((s) => s.desktopMove(params))
   }
 
   desktopScroll(
-    params: DesktopPointParams & {
+    params: DesktopPointerParams & {
       deltaX?: number
       deltaY?: number
     },
@@ -368,7 +368,7 @@ export class ComputerUseService implements ComputerUseActions {
     return this.run((s) => s.desktopDrag(params))
   }
 
-  desktopMouseDown(params: DesktopPointParams) {
+  desktopMouseDown(params: DesktopPointerParams) {
     return this.run((s) => s.desktopMouseDown(params))
   }
 

@@ -21,133 +21,63 @@
 //! 坐标经 `SendInput` 的虚拟桌面绝对坐标送出，与窗口级动作走同一条通道。
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::error::{Error, Result};
 use crate::win::input::{self, MouseButton};
 use crate::win::window::Rect;
+use crate::win::registry::RecordedScreenshot;
 
 /// Sky 在缺少截图时的原文。逐字保留，便于与真实客户端对照。
 pub const NEEDS_SCREENSHOT: &str = "Take a new desktop screenshot before sending input";
-
-/// 一次桌面截图的标识。单调递增，进程内唯一。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct ShotId(pub u64);
-
-impl std::fmt::Display for ShotId {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "desktop-{}", self.0)
-    }
-}
 
 /// 桌面截图注册表。
 ///
 /// 与窗口观察注册表分开：窗口观察绑定的是「某个窗口的树」，桌面截图绑定的是
 /// 「整个虚拟桌面的一帧」。放在一起会让「桌面上点一下」意外地要求一个窗口。
+#[derive(Default)]
 pub struct Shots {
-    next: AtomicU64,
-    /// 只保留最近若干张：太久之前的截图与当前屏幕可能已经不同，允许模型拿它
-    /// 继续点等于放弃了这条前置检查。
-    recent: VecDeque<Record>,
+    serial: u64,
+    recent: VecDeque<RecordedScreenshot>,
 }
 
-/// 一张桌面截图覆盖的屏幕区域。
-#[derive(Debug, Clone, Copy)]
-pub struct Record {
-    pub id: ShotId,
-    /// 截图覆盖的屏幕矩形（逻辑像素，屏幕坐标）。
-    pub area: Rect,
+impl RecordedScreenshot {
+    /// 旧 SDK 的嵌套 point 已经是物理屏幕坐标。
+    pub fn physical_point(&self, x: i32, y: i32) -> Result<(i32, i32)> {
+        if self.source.contains(x, y) {
+            Ok((x, y))
+        } else {
+            Err(Error::InvalidParams { detail: format!("({x}, {y}) is outside screenshot bounds") })
+        }
+    }
 }
 
-/// 保留的截图张数。取 8：一个回合里连续几次全桌面观察远达不到这个数量，
-/// 而更早的截图已经没有参考价值。
 const MAX_SHOTS: usize = 8;
 
 impl Shots {
-    pub fn new() -> Self {
-        Shots {
-            next: AtomicU64::new(1),
-            recent: VecDeque::new(),
-        }
-    }
-
     pub fn clear(&mut self) {
         self.recent.clear();
     }
 
     /// 登记一张新的桌面截图，返回它的 id。
-    pub fn record(&mut self, area: Rect) -> ShotId {
-        let id = ShotId(self.next.fetch_add(1, Ordering::Relaxed));
-        self.recent.push_back(Record { id, area });
-        if self.recent.len() > MAX_SHOTS {
+    pub fn record(&mut self, source: Rect, width: u32, height: u32) -> String {
+        self.serial += 1;
+        let id = format!("desktop-{}", self.serial);
+        if self.recent.len() == MAX_SHOTS {
             self.recent.pop_front();
         }
+        self.recent.push_back(RecordedScreenshot { id: id.clone(), source, width, height });
         id
     }
 
-    /// 最近一张截图。省略 `screenshotId` 时用它。
-    pub fn latest(&self) -> Option<Record> {
-        self.recent.back().copied()
-    }
-
-    /// 解析并校验一次桌面动作的截图 id。
-    ///
-    /// **强制要求**。没有截图就无法确认模型用的坐标与当前屏幕是同一套，
-    /// 所以一张都没有时直接按 Sky 的原文拒绝；给了 id 就必须命中保留集。
-    pub fn require(&self, raw: Option<&str>) -> Result<Record> {
-        let Some(raw) = raw else {
-            return match self.latest() {
-                Some(record) => Ok(record),
-                None => Err(Error::InvalidParams {
-                    detail: NEEDS_SCREENSHOT.into(),
-                }),
-            };
-        };
-        let id = decode(raw)?;
-        self.recent
-            .iter()
-            .find(|record| record.id == id)
-            .copied()
-            .ok_or(Error::InvalidParams {
-                detail: format!("unknown screenshotId {raw}; take a new desktop screenshot"),
-            })
-    }
-
-    /// 坐标是否落在截图覆盖的区域内。不在时拒绝——那说明模型给的点超出了
-    /// 它看到的那张图。Sky 的原文是 `(<x>, <y>) is outside screenshot bounds`。
-    pub fn validate_point(&self, record: &Record, x: i32, y: i32) -> Result<()> {
-        let area = record.area;
-        let inside = x >= area.x
-            && y >= area.y
-            && x < area.x + area.width
-            && y < area.y + area.height;
-        if inside {
-            return Ok(());
+    /// 平铺坐标使用最新截图；物理坐标也可引用之前的截图。
+    pub fn require(&self, id: Option<&str>) -> Result<&RecordedScreenshot> {
+        match id {
+            None => self.recent.back().ok_or_else(|| Error::InvalidParams { detail: NEEDS_SCREENSHOT.into() }),
+            Some(id) => self.recent.iter().find(|shot| shot.id == id).ok_or_else(|| Error::InvalidParams {
+                detail: format!("unknown screenshotId {id}; take a new desktop screenshot"),
+            }),
         }
-        Err(Error::InvalidParams {
-            detail: format!("({x}, {y}) is outside screenshot bounds"),
-        })
     }
-
-    pub fn count(&self) -> usize {
-        self.recent.len()
-    }
-}
-
-impl Default for Shots {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-/// `desktop-<n>` → `ShotId`。
-fn decode(raw: &str) -> Result<ShotId> {
-    raw.strip_prefix("desktop-")
-        .and_then(|rest| rest.parse::<u64>().ok())
-        .map(ShotId)
-        .ok_or(Error::InvalidParams {
-            detail: format!("unknown screenshotId {raw}; take a new desktop screenshot"),
-        })
 }
 
 /// 一次桌面动作的结果。
@@ -178,8 +108,6 @@ fn settle(result: Result<()>) -> Result<Dispatched> {
 
 /// 在屏幕坐标处点击。
 pub fn click(
-    shots: &Shots,
-    shot: Option<&str>,
     x: i32,
     y: i32,
     button: MouseButton,
@@ -193,43 +121,31 @@ pub fn click(
     if button == MouseButton::Right && count > 1 {
         return Err(Error::Unsupported { feature: "right double click is not supported" });
     }
-    let record = shots.require(shot)?;
-    shots.validate_point(&record, x, y)?;
     settle(input::click_at(x, y, button, count))
 }
 
 /// 把指针移到屏幕坐标处。
-pub fn move_pointer(shots: &Shots, shot: Option<&str>, x: i32, y: i32) -> Result<Dispatched> {
-    let record = shots.require(shot)?;
-    shots.validate_point(&record, x, y)?;
+pub fn move_pointer(x: i32, y: i32) -> Result<Dispatched> {
     settle(input::move_pointer(x, y))
 }
 
 /// 在屏幕坐标处滚轮。`vertical` / `horizontal` 单位是 `SendInput` 的滚轮单位，
 /// 一格是 120——与 Sky 的 `120 is one wheel notch` 一致。
 pub fn scroll(
-    shots: &Shots,
-    shot: Option<&str>,
     x: i32,
     y: i32,
     vertical: i32,
     horizontal: i32,
 ) -> Result<Dispatched> {
-    let record = shots.require(shot)?;
-    shots.validate_point(&record, x, y)?;
     settle(input::scroll_at(x, y, vertical, horizontal))
 }
 
 /// 在 `(x, y)` 处按下鼠标键并保持。与 [`mouse_up`] 配对使用。
 pub fn mouse_down(
-    shots: &Shots,
-    shot: Option<&str>,
     x: i32,
     y: i32,
     button: MouseButton,
 ) -> Result<Dispatched> {
-    let record = shots.require(shot)?;
-    shots.validate_point(&record, x, y)?;
     settle(input::mouse_down(x, y, button))
 }
 
@@ -255,7 +171,7 @@ pub fn drag(
     }
     let record = shots.require(shot)?;
     for &(x, y) in path {
-        shots.validate_point(&record, x, y)?;
+        record.physical_point(x, y)?;
     }
     let (start, rest) = path.split_first().expect("length checked");
     input::mouse_down(start.0, start.1, button)?;
@@ -281,15 +197,6 @@ pub fn paste(text: &str) -> Result<Dispatched> {
     settle(input::paste_text(text))
 }
 
-/// 诊断：当前保留的截图。
-pub fn describe(shots: &Shots) -> Vec<(String, Rect)> {
-    shots
-        .recent
-        .iter()
-        .map(|record| (record.id.to_string(), record.area))
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -305,95 +212,93 @@ mod tests {
 
     #[test]
     fn desktop_input_without_a_screenshot_is_rejected() {
-        let shots = Shots::new();
+        let shots = Shots::default();
         let error = shots.require(None).expect_err("must reject");
         assert!(error.message().contains(NEEDS_SCREENSHOT));
     }
 
     #[test]
     fn an_omitted_id_uses_the_latest_screenshot() {
-        let mut shots = Shots::new();
-        shots.record(area());
-        let latest = shots.record(area());
+        let mut shots = Shots::default();
+        shots.record(area(), 1920, 1080);
+        let latest = shots.record(area(), 1920, 1080);
         let record = shots.require(None).expect("accepted");
         assert_eq!(record.id, latest);
     }
 
     #[test]
     fn unknown_screenshot_id_is_rejected() {
-        let shots = Shots::new();
+        let shots = Shots::default();
         assert!(shots.require(Some("desktop-99")).is_err());
         assert!(shots.require(Some("nonsense")).is_err());
     }
 
     #[test]
     fn recorded_screenshot_is_accepted() {
-        let mut shots = Shots::new();
-        let id = shots.record(area());
-        let record = shots.require(Some(&id.to_string())).expect("accepted");
-        assert_eq!(record.area.height, 1080);
+        let mut shots = Shots::default();
+        let id = shots.record(area(), 1920, 1080);
+        let record = shots.require(Some(&id)).expect("accepted");
+        assert_eq!(record.source.height, 1080);
     }
 
     #[test]
     fn points_outside_the_shot_are_rejected() {
-        let mut shots = Shots::new();
-        let id = shots.record(area());
-        let record = shots.require(Some(&id.to_string())).unwrap();
-        assert!(shots.validate_point(&record, 0, 0).is_ok());
-        assert!(shots.validate_point(&record, 1919, 1079).is_ok());
-        assert!(shots.validate_point(&record, 1920, 500).is_err());
-        assert!(shots.validate_point(&record, 500, 1080).is_err());
+        let mut shots = Shots::default();
+        let id = shots.record(area(), 1920, 1080);
+        let record = shots.require(Some(&id)).unwrap();
+        assert!(record.physical_point(0, 0).is_ok());
+        assert!(record.physical_point(1919, 1079).is_ok());
+        assert!(record.physical_point(1920, 500).is_err());
+        assert!(record.physical_point(500, 1080).is_err());
     }
 
     #[test]
     fn negative_origin_is_respected() {
-        let mut shots = Shots::new();
+        let mut shots = Shots::default();
         // 左侧副屏：虚拟桌面原点为负。
         let id = shots.record(Rect {
             x: -1920,
             y: 0,
             width: 1920,
             height: 1080,
-        });
-        let record = shots.require(Some(&id.to_string())).unwrap();
-        assert!(shots.validate_point(&record, -1920, 10).is_ok());
-        assert!(shots.validate_point(&record, -1, 10).is_ok());
-        assert!(shots.validate_point(&record, 0, 10).is_err());
+        }, 1920, 1080);
+        let record = shots.require(Some(&id)).unwrap();
+        assert!(record.physical_point(-1920, 10).is_ok());
+        assert!(record.physical_point(-1, 10).is_ok());
+        assert!(record.physical_point(0, 10).is_err());
     }
 
     #[test]
     fn old_screenshots_are_evicted() {
-        let mut shots = Shots::new();
-        let first = shots.record(area());
+        let mut shots = Shots::default();
+        let first = shots.record(area(), 1920, 1080);
         for _ in 0..MAX_SHOTS {
-            shots.record(area());
+            shots.record(area(), 1920, 1080);
         }
-        assert!(shots.require(Some(&first.to_string())).is_err());
-        assert_eq!(shots.count(), MAX_SHOTS);
+        assert!(shots.require(Some(&first)).is_err());
+        assert_eq!(shots.recent.len(), MAX_SHOTS);
     }
 
     #[test]
     fn click_count_is_bounded() {
-        let mut shots = Shots::new();
-        shots.record(area());
-        let error = click(&shots, None, 10, 10, MouseButton::Left, 0).expect_err("reject");
+        let error = click(10, 10, MouseButton::Left, 0).expect_err("reject");
         assert!(error.message().contains("click_count must be between 1 and 3"));
-        let error = click(&shots, None, 10, 10, MouseButton::Left, 4).expect_err("reject");
+        let error = click(10, 10, MouseButton::Left, 4).expect_err("reject");
         assert!(error.message().contains("click_count must be between 1 and 3"));
     }
 
     #[test]
     fn drag_needs_two_points() {
-        let mut shots = Shots::new();
-        shots.record(area());
+        let mut shots = Shots::default();
+        shots.record(area(), 1920, 1080);
         let error = drag(&shots, None, &[(10, 10)], MouseButton::Left).expect_err("reject");
         assert!(error.message().contains("drag requires at least two points"));
     }
 
     #[test]
     fn drag_rejects_a_path_leaving_the_screenshot() {
-        let mut shots = Shots::new();
-        shots.record(area());
+        let mut shots = Shots::default();
+        shots.record(area(), 1920, 1080);
         let error = drag(
             &shots,
             None,

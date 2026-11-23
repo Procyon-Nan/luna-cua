@@ -27,7 +27,6 @@ use lunacua_native::win::policy::{self, Target};
 use lunacua_native::win::url_policy;
 use lunacua_native::win::session::{Guard, Turn, Verdict};
 use lunacua_native::win::settle;
-use lunacua_native::win::shell_desktop;
 use lunacua_native::win::tree::{format_tree, ScrollDirection};
 use lunacua_native::win::uia::Uia;
 use lunacua_native::win::window::{self, Rect, WindowId};
@@ -150,7 +149,7 @@ impl Server {
             recorder: None,
             cursor: None,
             overlay: None,
-            shots: Shots::new(),
+            shots: Shots::default(),
             guard: Guard::load()?,
             approved_app: None,
             challenge: None,
@@ -213,7 +212,6 @@ impl Server {
             "get_window" => return self.get_window(params),
             "launch_app" => Self::launch_app,
             "activate_window" => Self::activate_window,
-            "shell_show" => Self::shell_show,
             "observe" => Self::observe,
             "wait_for_stable" => Self::wait_for_stable,
             "click" => Self::click,
@@ -268,7 +266,7 @@ impl Server {
             "protocolVersion": VERSION,
             "desktopLease": true,
             "observedActions": true,
-            "desktopView": true,
+            "desktopScreenshotPixels": true,
             "foregroundHandoff": true,
             "epoch": self.epoch(),
             "platform": "windows",
@@ -455,15 +453,7 @@ impl Server {
                 })
             })
             .collect();
-        Ok(json!({ "windows": items, "foregroundId": shell_desktop::foreground_id(foreground).map(encode_window_id) }))
-    }
-
-    fn shell_show(&mut self, _: &Value) -> Result<Value> {
-        let shell = unsafe { windows::Win32::UI::WindowsAndMessaging::GetShellWindow() };
-        self.authorize_window(shell)?;
-        self.registry.clear();
-        shell_desktop::show()?;
-        Ok(Value::Null)
+        Ok(json!({ "windows": items, "foregroundId": WindowId::from_hwnd(foreground).map(encode_window_id) }))
     }
 
     fn list_apps(&self) -> Value {
@@ -634,7 +624,7 @@ impl Server {
         if let Some(expected) = params.get("expectedForeground").and_then(Value::as_str) {
             let expected = decode_window_id(expected)?;
             let foreground = input::foreground_window();
-            if shell_desktop::foreground_id(foreground) != Some(expected) { return Err(Error::ForegroundChanged); }
+            if WindowId::from_hwnd(foreground) != Some(expected) { return Err(Error::ForegroundChanged); }
             action::ensure_foreground(foreground)?;
         }
         self.registry.clear();
@@ -829,13 +819,7 @@ impl Server {
         let location = ClickTarget::parse(params)
             .map_err(|detail| Error::InvalidParams { detail: detail.into() })?;
         let button = parse_button(params)?;
-        let count = match params.get("clickCount") {
-            None => 1,
-            Some(value) => match value.as_u64() {
-                Some(n @ 1..=3) => n as u32,
-                _ => return Err(Error::InvalidParams { detail: "clickCount must be 1, 2 or 3".into() }),
-            },
-        };
+        let count = click_count(params)?;
 
         let executable = params.get("expectApp").map(|value| {
             let app = value.as_str().ok_or_else(|| Error::InvalidParams { detail: "expectApp must be an app name".into() })?;
@@ -1137,13 +1121,11 @@ impl Server {
 
     // ---------------------------------------------------------------- desktop input
 
-    /// 桌面级点击。没有目标窗口，所以前置条件是 `screenshotId`。
     fn desktop_click(&mut self, params: &Value) -> Result<Value> {
-        let (x, y) = parse_point(params)?;
+        let (x, y) = desktop_point(&self.shots, params)?;
         let button = parse_button(params)?;
-        let count = params.get("clickCount").and_then(Value::as_u64).unwrap_or(1) as u32;
-        let shot = params.get("screenshotId").and_then(Value::as_str);
-        let dispatched = desktop::click(&self.shots, shot, x, y, button, count)?;
+        let count = click_count(params)?;
+        let dispatched = desktop::click(x, y, button, count)?;
         self.move_overlay_cursor(x, y, false);
         Ok(json!({
             "dispatched": dispatched.as_str(),
@@ -1153,9 +1135,8 @@ impl Server {
     }
 
     fn desktop_move(&mut self, params: &Value) -> Result<Value> {
-        let (x, y) = parse_point(params)?;
-        let shot = params.get("screenshotId").and_then(Value::as_str);
-        let dispatched = desktop::move_pointer(&self.shots, shot, x, y)?;
+        let (x, y) = desktop_point(&self.shots, params)?;
+        let dispatched = desktop::move_pointer(x, y)?;
         self.move_overlay_cursor(x, y, false);
         Ok(json!({
             "dispatched": dispatched.as_str(),
@@ -1165,13 +1146,12 @@ impl Server {
     }
 
     fn desktop_scroll(&mut self, params: &Value) -> Result<Value> {
-        let (x, y) = parse_point(params)?;
-        let shot = params.get("screenshotId").and_then(Value::as_str);
+        let (x, y) = desktop_point(&self.shots, params)?;
         // Sky 的桌面滚动参数是 `delta_x` / `delta_y`（线上 camelCase 为
         // `deltaX` / `deltaY`），120 是一格。`scrollX` / `scrollY` 是早期名字，
         // 一并接受。
         let (horizontal, vertical) = desktop_wheel_units(params)?;
-        let dispatched = desktop::scroll(&self.shots, shot, x, y, vertical, horizontal)?;
+        let dispatched = desktop::scroll(x, y, vertical, horizontal)?;
         self.move_overlay_cursor(x, y, false);
         Ok(json!({
             "dispatched": dispatched.as_str(),
@@ -1210,10 +1190,9 @@ impl Server {
 
     /// 在 `{x, y}` 处按下鼠标键并保持。与 `desktop_mouse_up` 配对。
     fn desktop_mouse_down(&mut self, params: &Value) -> Result<Value> {
-        let (x, y) = parse_point(params)?;
+        let (x, y) = desktop_point(&self.shots, params)?;
         let button = parse_button(params)?;
-        let shot = params.get("screenshotId").and_then(Value::as_str);
-        let dispatched = desktop::mouse_down(&self.shots, shot, x, y, button)?;
+        let dispatched = desktop::mouse_down(x, y, button)?;
         self.move_overlay_cursor(x, y, true);
         Ok(json!({
             "dispatched": dispatched.as_str(),
@@ -1403,16 +1382,14 @@ impl Server {
         if 4 * shot.jpeg.len().div_ceil(3) > crate::framing::MAX_WRITE_FRAME - 1024 {
             return Err(Error::Unsupported { feature: "desktop screenshot exceeds transport size; request maxWidth" });
         }
-        // 登记截图：桌面级坐标动作必须引用它，否则模型给的坐标无法确认与
-        // 当前屏幕是同一套。
         let id = self.shots.record(Rect {
             x: shot.origin_x,
             y: shot.origin_y,
             width: shot.source_width as i32,
             height: shot.source_height as i32,
-        });
+        }, shot.width, shot.height);
         Ok(json!({
-            "id": id.to_string(),
+            "id": id,
             "mediaType": "image/jpeg",
             "bytes": shot.jpeg.len(),
             "originX": shot.origin_x,
@@ -1610,15 +1587,26 @@ fn handoff_receipt(receipt: &action::Receipt, watch: window::ForegroundHandoff) 
     result
 }
 
+fn click_count(params: &Value) -> Result<u32> {
+    match params.get("clickCount") {
+        None => Ok(1),
+        Some(value) => match value.as_u64() {
+            Some(n @ 1..=3) => Ok(n as u32),
+            _ => Err(Error::InvalidParams { detail: "clickCount must be 1, 2 or 3".into() }),
+        },
+    }
+}
+
 fn parse_button(params: &Value) -> Result<input::MouseButton> {
     // Sky 的 `MouseButton` 是 `"left" | "right" | "middle" | "l" | "r" | "m"`，
     // 单字母是正式别名，不是缩写容错。
-    match params.get("button").and_then(Value::as_str) {
-        None | Some("left" | "l") => Ok(input::MouseButton::Left),
+    let Some(value) = params.get("button") else { return Ok(input::MouseButton::Left); };
+    match value.as_str() {
+        Some("left" | "l") => Ok(input::MouseButton::Left),
         Some("right" | "r") => Ok(input::MouseButton::Right),
         Some("middle" | "m") => Ok(input::MouseButton::Middle),
-        Some(other) => Err(Error::InvalidParams {
-            detail: format!("unsupported mouse_button: {other}"),
+        _ => Err(Error::InvalidParams {
+            detail: format!("unsupported mouse_button: {value}"),
         }),
     }
 }
@@ -1659,6 +1647,25 @@ fn drag_pixels(shot: &RecordedScreenshot, params: &Value) -> Result<Vec<(i32, i3
         let (x, y) = parse_xy(p).ok_or_else(|| Error::InvalidParams { detail: "expected integer image point {x, y}".into() })?;
         shot.screen_point(x, y)
     }).collect()
+}
+
+/// Sky 的平铺坐标来自最新截图。嵌套 point 沿用 SDK 的物理屏幕坐标。
+fn desktop_point(shots: &Shots, params: &Value) -> Result<(i32, i32)> {
+    if params.get("point").is_some() {
+        if params.get("x").is_some() || params.get("y").is_some() {
+            return Err(Error::InvalidParams { detail: "use either screenshot x/y or physical point".into() });
+        }
+        let (x, y) = parse_point(params)?;
+        let id = params.get("screenshotId").map(|v| v.as_str().ok_or_else(|| Error::InvalidParams {
+            detail: "screenshotId must be a string".into(),
+        })).transpose()?;
+        return shots.require(id)?.physical_point(x, y);
+    }
+    if params.get("screenshotId").is_some() {
+        return Err(Error::InvalidParams { detail: "screenshot x/y refer to the latest desktop screenshot; omit screenshotId".into() });
+    }
+    let (x, y) = parse_xy(params).ok_or_else(|| Error::InvalidParams { detail: "expected integer screenshot x and y".into() })?;
+    shots.require(None)?.screen_point(x, y)
 }
 
 fn parse_point(params: &Value) -> Result<(i32, i32)> {
@@ -1773,6 +1780,34 @@ mod approval_tests {
 #[cfg(test)]
 mod view_pointer_tests {
     use super::*;
+    #[test]
+    fn malformed_click_options_never_become_a_default_left_click() {
+        assert_eq!(click_count(&json!({})).unwrap(), 1);
+        assert!(parse_button(&json!({ "button": false })).is_err());
+        for invalid in [json!(-1), json!(1.5), json!("2"), json!(4_294_967_297u64)] {
+            assert!(click_count(&json!({ "clickCount": invalid })).is_err());
+        }
+    }
+
+    #[test]
+    fn desktop_pixels_use_the_latest_image_and_legacy_points_remain_physical() {
+        let mut shots = Shots::default();
+        let pixel = json!({ "x": 435, "y": 464 });
+        assert!(desktop_point(&shots, &pixel).is_err());
+        let first = shots.record(Rect { x: 0, y: 0, width: 2560, height: 1440 }, 2560, 1440);
+        assert_eq!(desktop_point(&shots, &pixel).unwrap(), (435, 464));
+        shots.record(Rect { x: -1920, y: -100, width: 3840, height: 1080 }, 1920, 540);
+        assert_eq!(desktop_point(&shots, &pixel).unwrap(), (-1049, 829));
+        let physical = json!({ "point": { "x": -1049, "y": 829 } });
+        assert_eq!(desktop_point(&shots, &physical).unwrap(), (-1049, 829));
+        let old = json!({ "point": pixel, "screenshotId": first });
+        assert_eq!(desktop_point(&shots, &old).unwrap(), (435, 464));
+        for bad in [json!({ "x": 1920, "y": 0 }), json!({ "x": 1, "y": 2, "point": pixel }),
+                    json!({ "x": 1, "y": 2, "screenshotId": first })] {
+            assert!(desktop_point(&shots, &bad).is_err());
+        }
+    }
+
     #[test]
     fn desktop_wheel_preserves_subnotch_units_and_scrolls_positive_y_down() {
         assert_eq!(desktop_wheel_units(&json!({"deltaX":120,"deltaY":30})).unwrap(), (120, -30));

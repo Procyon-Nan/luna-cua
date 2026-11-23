@@ -247,8 +247,7 @@ JSON-RPC 2.0 三种：
 // drag
 {"observationId": "obs_7f3a", "from": {"x":200,"y":300}, "to": {"x":400,"y":300}, "durationMs": 500}
 
-// capture_desktop：整桌面截图，不需要窗口。返回的 id 形如 `desktop-1`，
-// 桌面级坐标动作必须引用它。
+// capture_desktop：整桌面截图，不需要窗口。省略 maxWidth 时按原始像素截图。
 {"maxWidth": 1600}
 
 // start_audio_recording / stop_audio_recording：WASAPI loopback
@@ -275,8 +274,7 @@ JSON-RPC 2.0 三种：
 
 ### 桌面级输入
 
-全桌面会话没有目标窗口，所以校验换成**截图引用**。方法集合与 `@oai/sky` 的
-`Desktop.Client`（`types/Desktop.d.ts`）一致：
+全桌面操作以最新截图左上角为原点。点击、移动、滚动和按下鼠标直接传截图上的像素 `x, y`。
 
 | 方法 | 作用 |
 |---|---|
@@ -290,13 +288,13 @@ JSON-RPC 2.0 三种：
 
 ```jsonc
 // desktop_click / desktop_move / desktop_mouse_down
-{"point": {"x": 400, "y": 300}, "screenshotId": "desktop-1"}
-{"point": {"x": 400, "y": 300}, "screenshotId": "desktop-1", "button": "left", "clickCount": 2}
+{"x": 400, "y": 300}
+{"x": 400, "y": 300, "button": "left", "clickCount": 2}
 // desktop_scroll：120 是一格，正 X 向右、正 Y 向下
-{"point": {"x": 400, "y": 300}, "screenshotId": "desktop-1", "deltaX": 0, "deltaY": 360}
+{"x": 400, "y": 300, "deltaX": 0, "deltaY": 360}
 // desktop_mouse_up：不带坐标，位置就是当前光标处
 {"button": "left"}
-// desktop_drag：至少两个点，全部都要在截图区域内
+// desktop_drag：独立 SDK 的物理桌面坐标路径，至少两个点
 {"path": [{"x": 200, "y": 300}, {"x": 300, "y": 300}, {"x": 400, "y": 300}],
  "screenshotId": "desktop-1"}
 // desktop_type_text / desktop_paste
@@ -311,10 +309,8 @@ JSON-RPC 2.0 三种：
 四条强制规则：
 
 1. **坐标操作需要桌面截图**。首次截图前可直接向当前焦点发送按键、文本或粘贴。模型客户端刷新截图失败后，须重新截图成功才能继续输入。
-2. **给了 `screenshotId` 就必须命中最近 8 张之一**，否则 → `-32602`
-   `unknown screenshotId <id>`。省略时用最近一张。
-3. **坐标必须落在该截图覆盖的屏幕区域内**（`originX/originY/width/height`）
-   → 否则 `-32602` `(<x>, <y>) is outside screenshot bounds`（Sky 原文）。
+2. **平铺 `x, y` 使用最新截图的编码像素**，范围是 `[0, width) × [0, height)`。helper 根据该图的实际尺寸和虚拟桌面原点定位；调用方直接传图上的点。
+3. **旧 SDK 的嵌套 `point` 仍使用物理桌面坐标**。`point` 和 `desktop_drag.path` 可附 `screenshotId` 引用最近 8 张中的一张，省略时使用最新截图；平铺坐标不能混用 `point` 或 `screenshotId`。
 4. **`clickCount` 限 1..3**，右键不支持多击。
 
 为什么必须截图：窗口级动作能问 `WindowFromPoint`「这个点是不是你的」，
@@ -526,7 +522,7 @@ tree 文本    > 128 KiB  → 截断并标记 truncated: true
 
 ## Windows 桌面图标与启动器
 
-Windows helper 使用 `desktopView` 声明截图桌面入口。`shell_show({})` 请求 Explorer 最小化窗口；`capture_desktop` 返回实际画面、编码尺寸、物理尺寸及显示器原点。ChatLuna 将最新截图的像素映射到物理坐标，通过 `desktop_click` 单击或双击，随后读取新画面或窗口列表。
+Windows helper 使用 `desktopScreenshotPixels` 声明支持平铺截图坐标。`capture_desktop` 返回当前画面。系统快捷键通过 `desktop_press_key` 发送；ChatLuna 将模型选定的像素原样传给 `desktop_click`，随后可在同一次工具调用中读取新画面或窗口列表。
 
 窗口内的 `click` 支持可选的 `clickCount` 和 `expectApp`。预期应用从 Windows 应用目录的唯一显示名解析。声明交接的点击投递后，`handoffWindowId` 表示核实的目标前台窗口，仅用于后续重新观察；获得窗口引用不授予读取或输入权。不能确认交接时保留投递状态，返回警告，当前 JS 回合只读，不重放点击。
 

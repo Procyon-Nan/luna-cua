@@ -71,8 +71,6 @@ for await (const chunk of process.stdin) {
         events.push([method, params])
         body = { result: { dispatched: 'sent', route: 'send_input', elapsedMs: 1 } }
       }
-    } else if (method === 'shell_show') {
-      body = { result: null } // Windows can leave the minimized app marked foreground.
     } else if (method === 'capture_desktop') {
       if (desktopObservation === 1 && process.env.FIXTURE_FAILED_REFRESH) {
         delete process.env.FIXTURE_FAILED_REFRESH
@@ -81,8 +79,12 @@ for await (const chunk of process.stdin) {
       }
       body = { result: { id: String(++desktopObservation), width: 100, height: 50, originX: -200, originY: 20,
         sourceWidth: 200, sourceHeight: 100, mediaType:'image/jpeg', data:'YWJj', bytes:3 } }
+    } else if (!desktopObservation && ['desktop_click','desktop_move','desktop_scroll','desktop_mouse_down'].includes(method)) {
+      body = { error: { code:-32602, message:'Take a new desktop screenshot before sending input', data:{ dispatched:'not_sent' } } }
     } else if (method === 'desktop_click') {
-      if (!isDeepStrictEqual(params,{screenshotId:String(desktopObservation),point:{x:-150,y:40},clickCount:2,button:"left"})) body = focusError
+      if (!isDeepStrictEqual(params,{x:25,y:10,clickCount:2,button:'left'})) {
+        body = { error: { code:-32602, message:'desktop_click does not match screenshot pixels', data:{ dispatched:'not_sent' } } }
+      }
       else if (process.env.FIXTURE_PARTIAL_CLICK) body = { result:{ dispatched:'possibly_sent', route:'send_input' } }
       else { foreground = 'transition'; body = { result:{ dispatched:'sent', route:'send_input' } } }
     } else if (method === 'desktop_cancel' || method === 'desktop_close') {
@@ -98,7 +100,7 @@ for await (const chunk of process.stdin) {
         body = { result: { dispatched:'sent', route:method === 'desktop_paste' ? 'clipboard' : 'send_input' } }
       }
     } else if (method === 'capabilities') {
-      body = { result: { ...wire.capabilities, desktopView:true, foregroundHandoff: process.env.FIXTURE_OLD_ACTIONS !== '1', desktopLease: process.env.FIXTURE_NO_LEASE !== '1',
+      body = { result: { ...wire.capabilities, ...(process.env.FIXTURE_LEGACY_DESKTOP ? { desktopView:true } : { desktopScreenshotPixels:true }), foregroundHandoff: process.env.FIXTURE_OLD_ACTIONS !== '1', desktopLease: process.env.FIXTURE_NO_LEASE !== '1',
         observedActions: process.env.FIXTURE_OLD_ACTIONS !== '1', protocolVersion: Number(process.env.FIXTURE_PROTOCOL ?? wire.capabilities.protocolVersion) } }
     } else if (method === 'policy.get') {
       body = { result: { policy } }

@@ -88,7 +88,7 @@ export class DesktopCell {
       kernel = await ComputerKernel.create(signal)
       signal.throwIfAborted()
       // A full-screen image cannot honor a window- or URL-specific restriction.
-      const desktopAvailable = !!caps.desktopView && policy.enabled !== false && policy.defaultAppAccess !== 'deny' &&
+      const desktopAvailable = !!caps.desktopScreenshotPixels && policy.enabled !== false && policy.defaultAppAccess !== 'deny' &&
         !policy.aumids?.deny?.length && policy.allowBrowserAndComputerUse !== false &&
         policy.browserUrlPolicy?.default !== 'deny' && !policy.browserUrlPolicy?.rules?.some(rule => rule.action === 'deny')
       return new DesktopCell(session, kernel, config.enableWrites !== false, desktopAvailable)
@@ -175,25 +175,16 @@ export class DesktopCell {
           image('image/jpeg', ref.slice('data:image/jpeg;base64,'.length))
           return null
         }
-        if (method === 'desktop' || method === 'desktopInput' || method === 'showDesktop' || method === 'desktopClose') {
-          if (!this.desktopAvailable) throw new Error('full desktop requires desktopView support and unrestricted application access; use window observations')
+        if (method === 'desktop' || method === 'desktopInput' || method === 'desktopClose') {
+          if (!this.desktopAvailable) throw new Error('full desktop requires desktopScreenshotPixels support and unrestricted application access; use window observations')
           if (method === 'desktopClose') { await this.desktop.close(); return null }
           if (method === 'desktop') return await this.desktop.screenshot(check)
           if (!this.writes) throw new Error('desktop writes are disabled')
           if (this.foreground === null) throw new Error('input stopped; this turn can only read back')
-          if (method === 'showDesktop') {
-            this.desktop.assertOpen()
-            if (this.desktop.dragging) throw new Error('Finish the active drag before showing the desktop')
-            this.desktop.invalidate()
-            inputInFlight = method
-            await this.session.showDesktop()
-            record('show desktop requested')
-          } else {
-            if (typeof ref !== 'string') throw new Error('missing desktop method')
-            inputInFlight = 'desktop ' + ref
-            await this.desktop.input(ref, arg, typeof owner === 'string' ? owner : undefined)
-            record(inputInFlight + ': sent')
-          }
+          if (typeof ref !== 'string') throw new Error('missing desktop method')
+          inputInFlight = 'desktop ' + ref
+          await this.desktop.input(ref, arg, typeof owner === 'string' ? owner : undefined)
+          record(inputInFlight + ': sent')
           this.views.clear()
           this.foreground = desktopMode
           return null
@@ -217,7 +208,6 @@ export class DesktopCell {
               record('already foreground: ' + w.windowId)
               return null
             }
-            this.desktop.invalidate()
             inputInFlight = 'activate'
             await w.activate(expected)
             this.foreground = w.windowId
@@ -243,7 +233,6 @@ export class DesktopCell {
           return null
         }
         if (this.foregroundForInput() !== view.observation.window.windowId) throw new Error('activate this window and observe it before input')
-        this.desktop.invalidate()
         inputInFlight = method
         const receipt = await applyViewAction(view, method, arg)
         if (method === 'click') this.afterClick(receipt)
@@ -255,7 +244,7 @@ export class DesktopCell {
         if (error instanceof ActionFailure) record((inputInFlight ?? method) + ': ' + error.dispatched)
         const data = (error as { data?: { kind?: string } } | null)?.data
         if (data?.kind === 'foreground_changed' || data?.kind === 'keyboard_focus_changed' ||
-            ((keyboard || method === 'click' || method === 'showDesktop') &&
+            ((keyboard || method === 'click') &&
               error instanceof ActionFailure && error.dispatched === 'possibly_sent')) {
           if (method === 'observe' && this.windows.get(ref as string)?.windowId !== this.foreground) {
             throw new Error('cannot capture a background window; request its tree or activate it first', { cause: error })
