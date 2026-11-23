@@ -3,7 +3,7 @@
 //! 帧格式与理由见 `doc/03-protocol/lunacua-protocol.md`：
 //!
 //! - 前缀是 payload 的 UTF-8 字节数，不含自身 4 字节
-//! - 写侧上限 8 MiB，读侧上限 64 MiB
+//! - host 的请求上限为 8 MiB，helper 的响应上限为 64 MiB
 //! - 半帧留在缓冲等待更多数据
 //!
 //! 这一层只管字节。消息语义在 `protocol` 模块。
@@ -12,10 +12,9 @@ use std::io::{Read, Write};
 
 use lunacua_native::error::Error;
 
-/// 单帧写侧上限。超过说明构造出了不该发的消息（通常是截图没降质）。
-pub const MAX_WRITE_FRAME: usize = 8 * 1024 * 1024;
-/// 单帧读侧上限。比写侧宽，因为对端可能发来大图。
-pub const MAX_READ_FRAME: usize = 64 * 1024 * 1024;
+/// Match the host transport: capture responses can be larger than input requests.
+pub const MAX_WRITE_FRAME: usize = 64 * 1024 * 1024;
+pub const MAX_READ_FRAME: usize = 8 * 1024 * 1024;
 
 /// 从字节流读一帧。
 ///

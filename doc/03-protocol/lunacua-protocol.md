@@ -280,19 +280,19 @@ JSON-RPC 2.0 三种：
 
 | 方法 | 作用 |
 |---|---|
-| `capture_desktop` | 整桌面截图，返回 `desktop-<n>` |
+| `capture_desktop` | 拼接显示器，默认原始像素，返回 `desktop-<n>`、物理原点、编码和源尺寸及 JPEG 数据 |
 | `desktop_click` / `desktop_move` / `desktop_scroll` | 坐标动作 |
 | `desktop_mouse_down` / `desktop_mouse_up` | 按下 / 抬起，供拖拽句柄使用 |
 | `desktop_drag` | 按 `path` 依次拖过一串点 |
 | `desktop_type_text` / `desktop_press_key` / `desktop_paste` | 文本与按键 |
 | `desktop_cancel` | 取消进行中的操作：松开可能按着的鼠标键 |
-| `desktop_close` | 关闭桌面会话，回复 `stopped`（是否因 Escape 中断） |
+| `desktop_close` | 释放按住的键和桌面截图；回合租约仍由 session/turn 管理 |
 
 ```jsonc
 // desktop_click / desktop_move / desktop_mouse_down
 {"point": {"x": 400, "y": 300}, "screenshotId": "desktop-1"}
-{"point": {"x": 400, "y": 300}, "screenshotId": "desktop-1", "button": "right", "clickCount": 2}
-// desktop_scroll：120 是一格
+{"point": {"x": 400, "y": 300}, "screenshotId": "desktop-1", "button": "left", "clickCount": 2}
+// desktop_scroll：120 是一格，正 X 向右、正 Y 向下
 {"point": {"x": 400, "y": 300}, "screenshotId": "desktop-1", "deltaX": 0, "deltaY": 360}
 // desktop_mouse_up：不带坐标，位置就是当前光标处
 {"button": "left"}
@@ -528,8 +528,8 @@ tree 文本    > 128 KiB  → 截断并标记 truncated: true
 
 ## Windows 桌面图标与启动器
 
-协议 2 的 Windows helper 使用 `desktopIcons` 声明 Explorer 桌面图标能力。`shell_show({expectedForeground})` 显式显示桌面；`shell_icons({})` 返回 `surfaceId`、`observationId` 和带名称、边界、ID 的图标。`shell_open({observationId,elementId})` 只双击这一观察中的可执行程序或其快捷方式。上述操作使用同一回合租约和 Explorer 应用策略。它们不通过程序路径直接启动应用。
+Windows helper 使用 `desktopView` 声明截图桌面入口。`shell_show({})` 请求 Explorer 最小化窗口；`capture_desktop` 返回实际画面、编码尺寸、物理尺寸及显示器原点。ChatLuna 将最新截图的像素映射到物理坐标，通过 `desktop_click` 单击或双击，随后读取新画面或窗口列表。
 
-窗口内的 `click` 支持可选的 `clickCount` 和 `expectApp`。预期应用从 Windows 应用目录的唯一显示名解析；桌面快捷方式则从原图标解析目标。声明交接的点击投递后，`handoffWindowId` 表示核实的目标前台窗口，仅用于后续重新观察；获得窗口引用不授予读取或输入权。不能确认交接时保留投递状态，返回警告，当前 JS 回合只读，不重放点击。
+窗口内的 `click` 支持可选的 `clickCount` 和 `expectApp`。预期应用从 Windows 应用目录的唯一显示名解析。声明交接的点击投递后，`handoffWindowId` 表示核实的目标前台窗口，仅用于后续重新观察；获得窗口引用不授予读取或输入权。不能确认交接时保留投递状态，返回警告，当前 JS 回合只读，不重放点击。
 
 若点击后原窗口一直持有前台，且能从程序路径定位唯一的后台窗口，返回 `availableWindowId`。这能用于枚举后显式激活已有窗口；不能据此宣称程序是新启动的。启动器自动隐藏期间，允许焦点经过 Explorer 桌面或任务栏；只有源面板确已隐藏、期间没有其他输入且最终前台属于预期程序，才确认交接。

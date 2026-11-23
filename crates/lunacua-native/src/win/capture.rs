@@ -15,15 +15,13 @@
 //! 像素格式：WGC 桌面帧是 `B8G8R8A8UIntNormalized`，staging 纹理同格式，
 //! `GUID_WICPixelFormat32bppBGR` 直接接受，不需要换序。
 
-use std::ffi::c_void;
-
-use windows::core::Interface;
+use windows::core::{Interface, BOOL};
 use windows::Graphics::Capture::{
     Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
 };
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{GetLastError, HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, D3D11_BIND_FLAG,
@@ -33,7 +31,8 @@ use windows::Win32::Graphics::Direct3D11::{
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MonitorFromWindow, HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    EnumDisplayMonitors, GetMonitorInfoW, MonitorFromWindow, HDC, HMONITOR, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::Graphics::Imaging::{
     IWICBitmapClipper, IWICBitmapEncoder, IWICBitmapFrameEncode, IWICBitmapScaler,
@@ -161,7 +160,9 @@ impl Capturer {
             return Err(Error::WindowBoundsChanged);
         }
 
-        let (jpeg, width, height) = session.read_back(&frame, crop, max_width)?;
+        let (jpeg, width, height) = session.with_pixels(&frame, |pixels, pitch| unsafe {
+            encode(pixels, pitch, (frame.width, frame.height), crop, max_width)
+        })?;
         Ok(Shot {
             jpeg,
             origin_x: area.x,
@@ -177,6 +178,79 @@ impl Capturer {
     pub fn invalidate(&mut self) {
         self.session = None;
         self.monitor = None;
+    }
+}
+
+/// Capture every visible monitor into one image in virtual-screen pixel coordinates.
+pub fn capture_desktop(max_width: u32) -> Result<Shot> {
+    let monitors = displays()?;
+    let bounds = monitors.iter().map(|(_, rect)| *rect).reduce(union)
+        .ok_or(Error::Unsupported { feature: "desktop capture without visible displays" })?;
+    let full = Rect { x: 0, y: 0, width: bounds.width, height: bounds.height };
+    let dimensions = (full.width as u32, full.height as u32);
+    let mut canvas = Vec::new();
+    if monitors.len() > 1 {
+        // WIC accepts a u32 buffer length. Empty spaces between displays remain black.
+        let len = dimensions.0.checked_mul(dimensions.1).and_then(|n| n.checked_mul(4))
+            .ok_or(Error::Unsupported { feature: "desktop exceeds WIC bitmap size" })?;
+        canvas.try_reserve_exact(len as usize).map_err(|_| Error::Internal {
+            detail: format!("unable to allocate desktop bitmap ({len} bytes)"),
+        })?;
+        canvas.resize(len as usize, 0);
+    }
+    let shot = |(jpeg, width, height)| Shot {
+        jpeg, width, height, origin_x: bounds.x, origin_y: bounds.y,
+        source_width: dimensions.0, source_height: dimensions.1,
+    };
+    for (monitor, rect) in monitors {
+        // A fresh WGC session yields a frame after the action that requested this capture.
+        let mut session = CaptureSession::new(monitor)?;
+        let frame = session.grab()?;
+        if frame.width != rect.width as u32 || frame.height != rect.height as u32 {
+            return Err(Error::WindowBoundsChanged);
+        }
+        if canvas.is_empty() {
+            return session.with_pixels(&frame, |pixels, pitch| unsafe {
+                encode(pixels, pitch, dimensions, full, max_width)
+            }).map(shot);
+        }
+        session.with_pixels(&frame, |pixels, pitch| {
+            place_display(&mut canvas, bounds, rect, pixels, pitch);
+            Ok(())
+        })?;
+    }
+    unsafe { encode(&canvas, dimensions.0 * 4, dimensions, full, max_width) }.map(shot)
+}
+
+fn displays() -> Result<Vec<(HMONITOR, Rect)>> {
+    unsafe extern "system" fn collect(monitor: HMONITOR, _: HDC, area: *mut RECT, arg: LPARAM) -> BOOL {
+        let r = unsafe { *area };
+        let displays = unsafe { &mut *(arg.0 as *mut Vec<(HMONITOR, Rect)>) };
+        displays.push((monitor, Rect {
+            x: r.left, y: r.top, width: r.right - r.left, height: r.bottom - r.top,
+        }));
+        BOOL(1)
+    }
+    let mut monitors = Vec::new();
+    // With no DC and no clip, the callback rectangles are in virtual-screen coordinates.
+    if !unsafe { EnumDisplayMonitors(None, None, Some(collect), LPARAM(&mut monitors as *mut _ as isize)) }.as_bool() {
+        return Err(Error::Win32 { call: "EnumDisplayMonitors", code: unsafe { GetLastError().0 } });
+    }
+    Ok(monitors)
+}
+
+fn union(a: Rect, b: Rect) -> Rect {
+    let (x, y) = (a.x.min(b.x), a.y.min(b.y));
+    Rect { x, y, width: a.right().max(b.right()) - x, height: a.bottom().max(b.bottom()) - y }
+}
+
+fn place_display(canvas: &mut [u8], bounds: Rect, monitor: Rect, pixels: &[u8], pitch: u32) {
+    let stride = bounds.width as usize * 4;
+    let offset = (monitor.y - bounds.y) as usize * stride + (monitor.x - bounds.x) as usize * 4;
+    let bytes = monitor.width as usize * 4;
+    for (row, src) in pixels.chunks_exact(pitch as usize).enumerate() {
+        let dst = offset + row * stride;
+        canvas[dst..dst + bytes].copy_from_slice(&src[..bytes]);
     }
 }
 
@@ -356,8 +430,8 @@ impl CaptureSession {
         }
     }
 
-    /// 读出裁剪区域并编码。返回 (JPEG, 输出宽, 输出高)。
-    fn read_back(&self, frame: &Frame, crop: Rect, max_width: u32) -> Result<(Vec<u8>, u32, u32)> {
+    /// Borrow the staging texture only while it is mapped. RowPitch may include padding.
+    fn with_pixels<T>(&self, frame: &Frame, read: impl FnOnce(&[u8], u32) -> Result<T>) -> Result<T> {
         // SAFETY: Map/Unmap 严格配对，映射内存只在 Unmap 前使用。
         unsafe {
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
@@ -374,13 +448,10 @@ impl CaptureSession {
                     hr: e.code().0,
                 })?;
 
-            let result = encode(
-                mapped.pData,
-                mapped.RowPitch,
-                (frame.width, frame.height),
-                crop,
-                max_width,
+            let pixels = std::slice::from_raw_parts(
+                mapped.pData as *const u8, mapped.RowPitch as usize * frame.height as usize,
             );
+            let result = read(pixels, mapped.RowPitch);
             self.context.Unmap(&frame.texture, 0);
             result
         }
@@ -393,7 +464,7 @@ impl CaptureSession {
 /// `IWICBitmapScaler` 用 Fant 插值缩放（文字最清晰的一档），
 /// `IWICBitmapFrameEncode::WriteSource` 直接消费，CPU 侧只有一次 `Map`。
 unsafe fn encode(
-    src: *const c_void,
+    src: &[u8],
     pitch: u32,
     screen: (u32, u32),
     crop: Rect,
@@ -413,10 +484,7 @@ unsafe fn encode(
             screen.1,
             &GUID_WICPixelFormat32bppBGR,
             pitch,
-            std::slice::from_raw_parts(
-                src as *const u8,
-                pitch as usize * screen.1 as usize,
-            ),
+            src,
         )
         .map_err(|e| Error::HResult {
             call: "WIC.CreateBitmapFromMemory",
@@ -658,4 +726,24 @@ fn monitor_origin(monitor: HMONITOR) -> Result<(i32, i32)> {
 /// 供上层检查：当前系统是否支持 WGC。
 pub fn capture_supported() -> bool {
     GraphicsCaptureSession::IsSupported().unwrap_or(false)
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn composite_respects_negative_origins_gaps_and_padded_gpu_rows() {
+        let left = Rect { x: -2, y: -1, width: 2, height: 2 };
+        let primary = Rect { x: 0, y: 0, width: 1, height: 2 };
+        let bounds = union(primary, left);
+        assert_eq!(bounds, Rect { x: -2, y: -1, width: 3, height: 3 });
+        let mut canvas = [0; 3 * 3 * 4];
+        let left_bgra = [1u32, 2, 99, 3, 4, 99].map(u32::to_le_bytes).concat();
+        let right_bgra = [5u32, 6].map(u32::to_le_bytes).concat();
+        place_display(&mut canvas, bounds, left, &left_bgra, 12);
+        place_display(&mut canvas, bounds, primary, &right_bgra, 4);
+        let actual: Vec<_> = canvas.chunks_exact(4)
+            .map(|p| u32::from_le_bytes(p.try_into().unwrap())).collect();
+        assert_eq!(actual, [1, 2, 0, 3, 4, 5, 0, 0, 6]);
+    }
 }

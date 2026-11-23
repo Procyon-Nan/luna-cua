@@ -4,6 +4,7 @@ interface Turn {
   agent: object
   key: string
   signal: AbortSignal
+  stopped?: Error
 }
 
 interface Owner {
@@ -22,7 +23,7 @@ export class DesktopTurns {
   private disposed = false
 
   constructor(
-    private readonly open: (key: string, signal: AbortSignal, onExpired: () => void) => Promise<DesktopCell>,
+    private readonly open: (key: string, signal: AbortSignal, onStop: (phase: 'expired' | 'interrupted') => void) => Promise<DesktopCell>,
     private readonly report: (error: unknown) => void,
   ) {}
 
@@ -47,6 +48,7 @@ export class DesktopTurns {
     if (!turn || turn.key !== call.turn || this.disposed) {
       throw new Error('computer_run requires an active ChatLuna agent turn')
     }
+    if (turn.stopped) throw turn.stopped
     turn.signal.throwIfAborted()
     call.signal.throwIfAborted()
     const owner = this.owner ?? this.acquire(turn)
@@ -63,12 +65,14 @@ export class DesktopTurns {
         controller.signal.throwIfAborted()
         return value
       } finally {
-        if (runtime.isClosed) this.end(turn.agent, turn.key)
+        if (runtime.isClosed && !turn.stopped) this.end(turn.agent, turn.key)
       }
     })
     owner.tail = result.then(() => {}, () => {})
     try {
       return await result
+    } catch (error) {
+      throw turn.stopped ?? error
     } finally {
       call.signal.removeEventListener('abort', cancelCall)
       if (owner.closing) await owner.closing
@@ -83,7 +87,11 @@ export class DesktopTurns {
   private acquire(turn: Turn): Owner {
     const controller = new AbortController()
     const abort = () => { this.end(turn.agent, turn.key)?.catch(this.report) }
-    const cell = this.open(turn.key, controller.signal, abort)
+    const cell = this.open(turn.key, controller.signal, phase => {
+      if (phase === 'expired') return abort()
+      turn.stopped = new Error('Computer Use was stopped by the user with Escape; do not retry in this turn')
+      if (this.owner?.turn === turn) this.release(this.owner).catch(this.report)
+    })
     const owner: Owner = { turn, controller, cell, tail: Promise.resolve(), abort }
     this.owner = owner
     turn.signal.addEventListener('abort', abort, { once: true })
@@ -100,7 +108,7 @@ export class DesktopTurns {
   private release(owner: Owner): Promise<void> {
     if (!owner.closing) {
       owner.turn.signal.removeEventListener('abort', owner.abort)
-      owner.closing = owner.cell.then(cell => cell.close(), () => {}).then(() => {
+      owner.closing = owner.cell.then(cell => cell.close(), () => {}).finally(() => {
         this.owner = undefined
       })
       owner.controller.abort(new Error('desktop turn ended'))

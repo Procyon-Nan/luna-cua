@@ -32,13 +32,6 @@ export interface WindowSummary extends WindowRef {
   minimized: boolean
 }
 
-/** One Explorer icon surface; IDs resolve only against this snapshot. */
-export interface DesktopIcons {
-  observationId: string
-  surfaceId: string
-  icons: { id: string; name: string; bounds: Bounds }[]
-}
-
 export interface AppSummary {
   id: string
   displayName: string
@@ -115,7 +108,7 @@ export interface Capabilities {
   desktopLease?: boolean
   observedActions?: boolean
   foregroundHandoff?: boolean
-  desktopIcons?: boolean
+  desktopView?: boolean
   epoch: number
   platform: string
   screenshot: boolean

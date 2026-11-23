@@ -20,7 +20,6 @@ import type {
   Bounds,
   AudioParams,
   DesktopCaptureParams,
-  DesktopIcons,
   DesktopDragParams,
   DesktopPointParams,
   DesktopReceipt,
@@ -72,7 +71,7 @@ export class Session {
 
   constructor(options: SessionOptions) {
     this.transport = new Transport(options)
-    this.onState(phase => { if (phase === 'expired') this.generation++ })
+    this.onState(phase => { if (phase === 'expired' || phase === 'interrupted') this.generation++ })
   }
 
   /** helper 的进程世代。每次重启都变。 */
@@ -236,18 +235,9 @@ export class Session {
     return result.apps
   }
 
-  async desktopIcons(): Promise<DesktopIcons> {
-    return this.request('shell_icons')
-  }
-
-  async showDesktop(expectedForeground: string): Promise<{ surfaceId: string }> {
-    try {
-      return await this.input('shell_show', { expectedForeground })
-    } catch (error) { throw new ActionFailure(error) }
-  }
-
-  async openDesktopIcon(observationId: string, elementId: string): Promise<Receipt> {
-    return this.observedInput({ method: 'shell_open', observationId, elementId })
+  async showDesktop(): Promise<void> {
+    try { await this.input('shell_show', {}) }
+    catch (error) { throw new ActionFailure(error) }
   }
 
   async getWindow(windowId: string): Promise<WindowRef & { className?: string }> {
@@ -413,7 +403,7 @@ export class Session {
     return this.input('desktop_move', params)
   }
 
-  /** 在屏幕坐标处滚轮，`deltaX` / `deltaY` 单位是一格。 */
+  /** 在屏幕坐标处滚轮，`deltaX` / `deltaY` 以 120 为一格，正 X 向右、正 Y 向下。 */
   async desktopScroll(
     params: DesktopPointParams & { deltaX?: number; deltaY?: number },
   ): Promise<DesktopReceipt> {
@@ -445,7 +435,7 @@ export class Session {
     return this.input('desktop_press_key', params)
   }
 
-  /** 经剪贴板粘贴。中文与 emoji 的长文本只能走这条通道。 */
+  /** 经剪贴板粘贴。用于一次粘贴多行或长文本，会替换系统剪贴板。 */
   async desktopPaste(params: { text: string }): Promise<DesktopReceipt> {
     return this.input('desktop_paste', params)
   }
@@ -455,7 +445,7 @@ export class Session {
     return this.input('desktop_cancel', {})
   }
 
-  /** 关闭桌面会话。`stopped` 表示本次会话是否因 Escape 中断而结束。 */
+  /** 清理桌面输入和截图，保留回合租约。Escape 中断由会话状态报告。 */
   async desktopClose(): Promise<{ ok: boolean; stopped: boolean }> {
     return this.input('desktop_close', {})
   }

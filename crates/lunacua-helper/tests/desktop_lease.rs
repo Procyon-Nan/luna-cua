@@ -111,6 +111,8 @@ fn independent_helpers_transfer_desktop_ownership() {
     b.ok("session.start");
     a.busy("turn.start");
     b.ok("desktop_cancel");
+    a.busy("turn.start");
+    assert_eq!(b.ok("turn.end")["wasActive"], true);
     a.ok("turn.start");
     b.busy("turn.start");
     a.ok("session.end");
@@ -124,5 +126,5 @@ fn independent_helpers_transfer_desktop_ownership() {
     let mut c = Helper::spawn();
     c.ok("session.start");
     c.ok("desktop_close");
-    assert_eq!(c.ok("turn.end")["wasActive"], false);
+    assert_eq!(c.ok("turn.end")["wasActive"], true);
 }

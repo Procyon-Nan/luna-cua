@@ -27,7 +27,7 @@ use lunacua_native::win::policy::{self, Target};
 use lunacua_native::win::url_policy;
 use lunacua_native::win::session::{Guard, Turn, Verdict};
 use lunacua_native::win::settle;
-use lunacua_native::win::shell_desktop::{self, Icon, Surface};
+use lunacua_native::win::shell_desktop;
 use lunacua_native::win::tree::{format_tree, ScrollDirection};
 use lunacua_native::win::uia::Uia;
 use lunacua_native::win::window::{self, Rect, WindowId};
@@ -112,7 +112,6 @@ pub struct Server {
     overlay: Option<Overlay>,
     /// 桌面截图注册表。桌面级坐标动作必须引用其中的一张。
     shots: Shots,
-    icons: Option<(ObservationId, Surface, Vec<Icon>)>,
     /// 访问策略与审批票据。
     guard: Guard,
     // Trusted host approval for this one dispatch. Never retained while awaiting the next frame.
@@ -120,6 +119,7 @@ pub struct Server {
     challenge: Option<PendingApproval>,
     /// 当前回合。物理状态的作用域。
     turn: Turn,
+    escape: Option<crate::escape::EscapeWatch>,
     /// 本次请求里产生的派发事件。分发结束时由调用方取出写回。
     pending: Vec<Value>,
 }
@@ -151,11 +151,11 @@ impl Server {
             cursor: None,
             overlay: None,
             shots: Shots::new(),
-            icons: None,
             guard: Guard::load()?,
             approved_app: None,
             challenge: None,
             turn: Turn::default(),
+            escape: None,
             pending: Vec::new(),
         })
     }
@@ -214,8 +214,6 @@ impl Server {
             "launch_app" => Self::launch_app,
             "activate_window" => Self::activate_window,
             "shell_show" => Self::shell_show,
-            "shell_icons" => Self::shell_icons,
-            "shell_open" => Self::shell_open,
             "observe" => Self::observe,
             "wait_for_stable" => Self::wait_for_stable,
             "click" => Self::click,
@@ -270,7 +268,7 @@ impl Server {
             "protocolVersion": VERSION,
             "desktopLease": true,
             "observedActions": true,
-            "desktopIcons": true,
+            "desktopView": true,
             "foregroundHandoff": true,
             "epoch": self.epoch(),
             "platform": "windows",
@@ -297,6 +295,17 @@ impl Server {
 
     // ---------------------------------------------------------------- session
 
+    fn start_lease(&mut self, id: &str) -> Result<()> {
+        self.turn.start(id)?;
+        if self.escape.is_none() {
+            match crate::escape::EscapeWatch::start() {
+                Ok(watch) => self.escape = Some(watch),
+                Err(error) => { self.turn.end(); return Err(error); }
+            }
+        }
+        Ok(())
+    }
+
     fn session_start(&mut self, params: &Value) -> Result<Value> {
         let id = params
             .get("sessionId")
@@ -305,7 +314,7 @@ impl Server {
         if self.session_open {
             return Err(Error::InvalidParams { detail: "end the active session before starting another".into() });
         }
-        self.turn.start(id)?;
+        self.start_lease(id)?;
         self.session_open = true;
         Ok(json!({ "sessionId": id, "epoch": self.epoch() }))
     }
@@ -379,7 +388,7 @@ impl Server {
         if self.turn.is_active() {
             self.release_turn_state();
         }
-        self.turn.start(id)?;
+        self.start_lease(id)?;
         Ok(json!({ "turnId": id, "epoch": self.epoch() }))
     }
 
@@ -403,6 +412,7 @@ impl Server {
         if self.turn.is_active() {
             self.release_turn_state();
         }
+        if let Some(watch) = self.escape.take() { watch.stop(); }
         self.turn.end()
     }
 
@@ -415,7 +425,6 @@ impl Server {
         action::release_all();
         self.registry.clear();
         self.shots.clear();
-        self.icons = None;
         self.recorder = None;
         self.overlay = None;
         self.cursor = None;
@@ -449,46 +458,12 @@ impl Server {
         Ok(json!({ "windows": items, "foregroundId": shell_desktop::foreground_id(foreground).map(encode_window_id) }))
     }
 
-    fn shell_show(&mut self, params: &Value) -> Result<Value> {
-        let expected = decode_window_id(params["expectedForeground"].as_str().unwrap_or(""))?;
-        let surface = shell_desktop::surface()?;
-        self.authorize_window(HWND(surface.window.hwnd as _))?;
+    fn shell_show(&mut self, _: &Value) -> Result<Value> {
+        let shell = unsafe { windows::Win32::UI::WindowsAndMessaging::GetShellWindow() };
+        self.authorize_window(shell)?;
         self.registry.clear();
-        self.icons = None;
-        surface.show(expected)?;
-        Ok(json!({ "surfaceId": encode_window_id(surface.window) }))
-    }
-
-    fn shell_icons(&mut self, _: &Value) -> Result<Value> {
-        let surface = shell_desktop::surface()?;
-        self.authorize_window(HWND(surface.window.hwnd as _))?;
-        let icons = surface.observe()?;
-        let bounds = window::window_bounds(HWND(surface.window.hwnd as _))?;
-        let id = self.registry.record_observation(surface.window, bounds, None);
-        let items: Vec<_> = icons.iter().map(|i| json!({
-            "id": format!("{id}-{}", i.child), "name": i.name, "bounds": rect_json(i.bounds),
-        })).collect();
-        self.icons = Some((id, surface, icons));
-        Ok(json!({ "observationId": id.to_string(), "surfaceId": encode_window_id(surface.window), "icons": items }))
-    }
-
-    fn shell_open(&mut self, params: &Value) -> Result<Value> {
-        let id = decode_observation(params["observationId"].as_str().unwrap_or(""))?;
-        let (parent, child) = decode_element_id(params["elementId"].as_str().unwrap_or(""))?;
-        let (surface, icon) = self.icons.as_ref().filter(|(snapshot, _, _)| *snapshot == id && parent == id)
-            .and_then(|(_, surface, icons)| icons.iter().find(|i| i.child as u64 == child).map(|icon| (*surface, icon.clone())))
-            .ok_or(Error::ElementNotObserved { element: child })?;
-        self.registry.validate(surface.window, id)?;
-        self.authorize_window(HWND(surface.window.hwnd as _))?;
-        let foreground = input::foreground_window();
-        if !surface.owns_foreground(foreground) { return Err(Error::ForegroundChanged); }
-        let executable = surface.target_executable(&icon)?;
-        let watch = window::ForegroundHandoff::begin(foreground, &executable)?;
-        self.icons = None;
-        let mut observer = DispatchCollector::new(id, surface.window);
-        let receipt = surface.double_click(&icon, &mut observer)?;
-        self.absorb(observer);
-        Ok(handoff_receipt(&receipt, watch))
+        shell_desktop::show()?;
+        Ok(Value::Null)
     }
 
     fn list_apps(&self) -> Value {
@@ -1195,8 +1170,7 @@ impl Server {
         // Sky 的桌面滚动参数是 `delta_x` / `delta_y`（线上 camelCase 为
         // `deltaX` / `deltaY`），120 是一格。`scrollX` / `scrollY` 是早期名字，
         // 一并接受。
-        let vertical = read_i32(params, &["deltaY", "scrollY"]).unwrap_or(0);
-        let horizontal = read_i32(params, &["deltaX", "scrollX"]).unwrap_or(0);
+        let (horizontal, vertical) = desktop_wheel_units(params)?;
         let dispatched = desktop::scroll(&self.shots, shot, x, y, vertical, horizontal)?;
         self.move_overlay_cursor(x, y, false);
         Ok(json!({
@@ -1306,21 +1280,17 @@ impl Server {
         }))
     }
 
-    /// 取消一次进行中的桌面操作。
-    ///
-    /// 请求超时或取消时结束回合，释放桌面租约。
+    /// 读线程已使在途输入失效；在回复前释放仍然按下的键。
     fn desktop_cancel(&mut self, _params: &Value) -> Result<Value> {
-        self.finish_turn();
+        input::release_buttons()?;
         Ok(json!({ "ok": true }))
     }
 
-    /// 关闭桌面会话：释放输入状态，回复 `stopped` 表示是否因 Escape 中断。
+    /// Closing the desktop client leaves the window client in the same leased turn.
     fn desktop_close(&mut self) -> Result<Value> {
-        self.finish_turn();
-        Ok(json!({
-            "ok": true,
-            "stopped": false, // interrupt 成功时 helper 已退出，不会再处理 close。
-        }))
+        input::release_buttons()?;
+        self.shots.clear();
+        Ok(json!({ "ok": true, "stopped": false }))
     }
 
     // ---------------------------------------------------------------- cursor
@@ -1423,33 +1393,16 @@ impl Server {
 
     // ---------------------------------------------------------------- desktop
 
-    /// 整桌面截图。Sky 的 `windows_desktop` 会话入口：不做窗口裁剪，
-    /// 抓的是主显示器上实际合成出来的全部内容。
+    /// Capture the physical virtual desktop at native resolution unless a width is requested.
     fn capture_desktop(&mut self, params: &Value) -> Result<Value> {
-        let foreground = input::foreground_window();
-        let hwnd = if foreground.0.is_null() {
-            // 没有前台窗口时用桌面窗口定位显示器。
-            window::desktop_window()?
-        } else {
-            foreground
-        };
-        let area = lunacua_native::win::dpi::monitor_bounds(hwnd)
-            .map(|r| Rect {
-                x: r.left,
-                y: r.top,
-                width: r.right - r.left,
-                height: r.bottom - r.top,
-            })
-            .ok_or(Error::WindowNotUsable { id: 0 })?;
-        self.capturer.invalidate();
-        let shot = self.capturer.capture_rect(
-            hwnd,
-            area,
-            params
-                .get("maxWidth")
-                .and_then(Value::as_u64)
-                .unwrap_or(DEFAULT_CAPTURE_WIDTH) as u32,
-        )?;
+        let max_width = params.get("maxWidth").and_then(Value::as_u64).unwrap_or(0);
+        let shot = lunacua_native::win::capture::capture_desktop(max_width.try_into()
+            .map_err(|_| Error::InvalidParams { detail: "maxWidth exceeds u32".into() })?)?;
+        // The JSON-RPC envelope and geometry need less than 1 KiB. Report an
+        // oversized image as an RPC error rather than breaking the transport.
+        if 4 * shot.jpeg.len().div_ceil(3) > crate::framing::MAX_WRITE_FRAME - 1024 {
+            return Err(Error::Unsupported { feature: "desktop screenshot exceeds transport size; request maxWidth" });
+        }
         // 登记截图：桌面级坐标动作必须引用它，否则模型给的坐标无法确认与
         // 当前屏幕是同一套。
         let id = self.shots.record(Rect {
@@ -1461,10 +1414,11 @@ impl Server {
         Ok(json!({
             "id": id.to_string(),
             "mediaType": "image/jpeg",
-            "url": format!("data:image/jpeg;base64,{}", base64(&shot.jpeg)),
             "bytes": shot.jpeg.len(),
             "originX": shot.origin_x,
             "originY": shot.origin_y,
+            "sourceWidth": shot.source_width,
+            "sourceHeight": shot.source_height,
             "width": shot.width,
             "height": shot.height,
             "data": base64(&shot.jpeg),
@@ -1669,11 +1623,14 @@ fn parse_button(params: &Value) -> Result<input::MouseButton> {
     }
 }
 
-/// 从若干候选键里读一个整数。前一个键缺失时读下一个。
-fn read_i32(params: &Value, keys: &[&str]) -> Option<i32> {
-    keys.iter()
-        .find_map(|key| params.get(*key).and_then(Value::as_i64))
-        .map(|value| value as i32)
+fn desktop_wheel_units(params: &Value) -> Result<(i32, i32)> {
+    let axis = |key: &str, alias: &str, sign: i32| match params.get(key).or_else(|| params.get(alias)) {
+        None => Ok(0),
+        Some(v) => v.as_i64().and_then(|n| i32::try_from(n).ok()).and_then(|n| n.checked_mul(sign))
+            .ok_or_else(|| Error::InvalidParams { detail: format!("{key} must fit in a native wheel delta") }),
+    };
+    // Sky uses screen axes (down is positive); Win32 WHEEL uses up-positive units.
+    Ok((axis("deltaX", "scrollX", 1)?, axis("deltaY", "scrollY", -1)?))
 }
 
 fn parse_xy(value: &Value) -> Option<(i32, i32)> {
@@ -1816,6 +1773,12 @@ mod approval_tests {
 #[cfg(test)]
 mod view_pointer_tests {
     use super::*;
+    #[test]
+    fn desktop_wheel_preserves_subnotch_units_and_scrolls_positive_y_down() {
+        assert_eq!(desktop_wheel_units(&json!({"deltaX":120,"deltaY":30})).unwrap(), (120, -30));
+        assert_eq!(desktop_wheel_units(&json!({"scrollY":-120})).unwrap(), (0, 120));
+        assert!(desktop_wheel_units(&json!({"deltaY":-2147483648i64})).is_err());
+    }
     #[test]
     fn rejects_bad_wheel_units_and_maps_positive_values_down_and_right() {
         assert_eq!(wheel_units(&json!({"deltaX":-2,"deltaY":3})).unwrap(), (-240, -360));

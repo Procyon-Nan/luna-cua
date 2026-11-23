@@ -164,7 +164,12 @@ pub fn foreground_window() -> HWND {
 /// 校验 `SendInput` 返回的事件数是否等于请求数。不相等说明有事件被系统
 /// 丢弃（通常是 UIPI 或完整性级别不匹配），此时结果不可知。
 fn send(inputs: &[INPUT]) -> Result<()> {
-    send_tracked(inputs, &mut HELD_BUTTONS.lock().unwrap())
+    let mut held = HELD_BUTTONS.lock().unwrap();
+    super::action::ensure_input_frame().and_then(|()| send_tracked(inputs, &mut held)).or_else(|error| {
+        // A short click can stop after button-down, even without an active drag handle.
+        release_held(&mut held)?;
+        Err(error)
+    })
 }
 
 // Only the prefix accepted by Windows may contribute a mouse button that cleanup has to lift.
@@ -246,6 +251,7 @@ fn release_keys(held: &mut Vec<HeldKey>) -> Result<()> {
 }
 
 fn send_keys(events: &[INPUT]) -> Result<()> {
+    super::action::ensure_input_frame()?;
     let mut held = HELD_KEYS.lock().unwrap();
     if !held.is_empty() { return Err(Error::InputOutcomeUnknown { detail: "keyboard cleanup is pending".into() }); }
     let sent = unsafe { SendInput(events, std::mem::size_of::<INPUT>() as i32) } as usize;
@@ -337,7 +343,9 @@ pub fn click_at(screen_x: i32, screen_y: i32, button: MouseButton, count: u32) -
 /// 与 `click_at` 一样走虚拟桌面绝对坐标：多显示器时指针可以落到负坐标区域。
 pub fn move_pointer(screen_x: i32, screen_y: i32) -> Result<()> {
     let (nx, ny) = to_absolute(screen_x, screen_y);
-    let flags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
+    // Preserve the intermediate points of freehand strokes in the application's message queue.
+    let flags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK
+        | windows::Win32::UI::Input::KeyboardAndMouse::MOUSEEVENTF_MOVE_NOCOALESCE;
     send(&[mouse_input(flags, nx, ny, 0)])
 }
 
@@ -555,53 +563,59 @@ fn release_held(held: &mut u8) -> Result<()> {
 
 // ---------------------------------------------------------------- 剪贴板
 
-/// 把文本写入剪贴板，并**读回校验**。
-///
-/// 读回是必须的：剪贴板是全局资源，写入与粘贴之间可能被别的进程改写。
-/// Sky 用了同样的做法（`verify clipboard text before paste`）。
-pub fn set_clipboard_text(text: &str) -> Result<()> {
+fn clipboard_error(call: &'static str) -> impl FnOnce(windows::core::Error) -> Error {
+    move |e| Error::Win32 { call, code: e.code().0 as u32 }
+}
+
+fn unicode_payload(text: &str) -> Result<windows::core::Owned<windows::Win32::Foundation::HGLOBAL>> {
+    if text.contains('\0') { return Err(Error::InvalidParams { detail: "clipboard text cannot contain NUL".into() }); }
     let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
-    let bytes = wide.len() * 2;
-    // SAFETY: 全局内存的分配、拷贝、交接顺序都符合 Win32 要求；
-    // 所有权在 SetClipboardData 成功后转移给系统。
     unsafe {
-        if OpenClipboard(None).is_err() {
-            return Err(Error::Win32 {
-                call: "OpenClipboard",
-                code: windows::Win32::Foundation::GetLastError().0,
+        let handle = windows::core::Owned::new(GlobalAlloc(GMEM_MOVEABLE, wide.len() * 2).map_err(clipboard_error("GlobalAlloc"))?);
+        let ptr = GlobalLock(*handle) as *mut u16;
+        if ptr.is_null() { return Err(Error::Win32 { call: "GlobalLock", code: windows::Win32::Foundation::GetLastError().0 }); }
+        std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
+        let _ = GlobalUnlock(*handle);
+        Ok(handle)
+    }
+}
+
+// The caller owns the allocation or holds the clipboard open until decoding finishes.
+unsafe fn unicode_text(allocation: windows::Win32::Foundation::HGLOBAL) -> Result<String> {
+    unsafe {
+        let ptr = GlobalLock(allocation);
+        if ptr.is_null() { return Err(Error::Win32 { call: "GlobalLock", code: windows::Win32::Foundation::GetLastError().0 }); }
+        let units = std::slice::from_raw_parts(ptr as *const u16,
+            windows::Win32::System::Memory::GlobalSize(allocation) / 2);
+        let text = units.iter().position(|u| *u == 0)
+            .map(|len| String::from_utf16_lossy(&units[..len]))
+            .ok_or(Error::InputOutcomeUnknown { detail: "clipboard text has no terminator".into() });
+        let _ = GlobalUnlock(allocation);
+        text
+    }
+}
+
+/// Prepare the Unicode data, replace the clipboard, then verify before sending Ctrl+V.
+pub fn set_clipboard_text(text: &str) -> Result<()> {
+    use windows::core::w;
+    use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, HWND_MESSAGE};
+    let handle = unicode_payload(text)?;
+    unsafe {
+        // EmptyClipboard assigns ownership to the HWND passed to OpenClipboard.
+        let owner = CreateWindowExW(Default::default(), w!("STATIC"), None, Default::default(),
+            0, 0, 0, 0, Some(HWND_MESSAGE), None, None, None).map_err(clipboard_error("CreateWindowExW(clipboard)"))?;
+        let result = OpenClipboard(Some(owner)).map_err(clipboard_error("OpenClipboard")).and_then(|()| {
+            let write = EmptyClipboard().map_err(clipboard_error("EmptyClipboard")).and_then(|()| {
+                SetClipboardData(13, Some(windows::Win32::Foundation::HANDLE(handle.0)))
+                    .map_err(clipboard_error("SetClipboardData"))
             });
-        }
-
-        let result = (|| -> Result<()> {
-            EmptyClipboard().map_err(|e| Error::Win32 {
-                call: "EmptyClipboard",
-                code: e.code().0 as u32,
-            })?;
-            let handle = GlobalAlloc(GMEM_MOVEABLE, bytes).map_err(|e| Error::Win32 {
-                call: "GlobalAlloc",
-                code: e.code().0 as u32,
-            })?;
-            let ptr = GlobalLock(handle) as *mut u16;
-            if ptr.is_null() {
-                return Err(Error::Win32 {
-                    call: "GlobalLock",
-                    code: 0,
-                });
-            }
-            std::ptr::copy_nonoverlapping(wide.as_ptr(), ptr, wide.len());
-            let _ = GlobalUnlock(handle);
-            // CF_UNICODETEXT = 13
-            SetClipboardData(13, Some(windows::Win32::Foundation::HANDLE(handle.0))).map_err(|e| Error::Win32 {
-                call: "SetClipboardData",
-                code: e.code().0 as u32,
-            })?;
-            Ok(())
-        })();
-
-        let _ = CloseClipboard();
+            if write.is_ok() { std::mem::forget(handle); } // ownership passed to Windows
+            let close = CloseClipboard().map_err(clipboard_error("CloseClipboard"));
+            write.and(close)
+        });
+        let _ = DestroyWindow(owner);
         result?;
     }
-
     // 读回校验。
     let actual = read_clipboard_text()?;
     if actual != text {
@@ -635,21 +649,7 @@ pub fn read_clipboard_text() -> Result<String> {
                 call: "GetClipboardData",
                 code: e.code().0 as u32,
             })?;
-            let ptr = GlobalLock(windows::Win32::Foundation::HGLOBAL(handle.0));
-            if ptr.is_null() {
-                return Err(Error::Win32 {
-                    call: "GlobalLock",
-                    code: 0,
-                });
-            }
-            let mut len = 0usize;
-            let wide = ptr as *const u16;
-            while *wide.add(len) != 0 {
-                len += 1;
-            }
-            let text = String::from_utf16_lossy(std::slice::from_raw_parts(wide, len));
-            let _ = GlobalUnlock(windows::Win32::Foundation::HGLOBAL(handle.0));
-            Ok(text)
+            unicode_text(windows::Win32::Foundation::HGLOBAL(handle.0))
         })();
         let _ = CloseClipboard();
         result
@@ -748,5 +748,17 @@ mod tests {
         // 验证 emoji 会拆成两个 UTF-16 码元（两个 INPUT 对）。
         let units: Vec<u16> = "😀".encode_utf16().collect();
         assert_eq!(units.len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod clipboard_tests {
+    use super::*;
+    #[test]
+    fn unicode_clipboard_payload_preserves_non_bmp_and_multiline_text() {
+        let text = "测试 ❤️ 😀\r\nsecond line";
+        let allocation = unicode_payload(text).unwrap();
+        assert_eq!(unsafe { unicode_text(*allocation) }.unwrap(), text);
+        assert!(unicode_payload("a\0b").is_err());
     }
 }

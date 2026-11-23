@@ -171,9 +171,13 @@ pub fn parse_key(name: &str) -> Option<VIRTUAL_KEY> {
         ("PAGE_DOWN", VK_NEXT),
         ("PAGEDOWN", VK_NEXT),
         ("UP", VK_UP),
+        ("ARROWUP", VK_UP),
         ("DOWN", VK_DOWN),
+        ("ARROWDOWN", VK_DOWN),
         ("LEFT", VK_LEFT),
+        ("ARROWLEFT", VK_LEFT),
         ("RIGHT", VK_RIGHT),
+        ("ARROWRIGHT", VK_RIGHT),
         ("MENU", VK_APPS),
         ("HELP", VK_HELP),
         ("SELECT", VK_SELECT),
@@ -334,6 +338,7 @@ mod tests {
 
     #[test]
     fn aliases_collapse() {
+        assert_eq!(parse_key("ArrowDown"), parse_key("Down"));
         let page_up = parse_key("Page_Up").map(|k| k.0);
         assert_eq!(page_up, parse_key("PRIOR").map(|k| k.0));
         assert_eq!(page_up, Some(33));

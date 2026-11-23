@@ -59,6 +59,7 @@ export class Transport extends EventEmitter {
   private buffer: Buffer = Buffer.alloc(0)
   private nextId = 1
   private readonly pending = new Map<number, PendingRequest>()
+  private interrupted = false
   private closed = false
   private readonly requestTimeoutMs: number
   private stderrTail = ''
@@ -101,6 +102,8 @@ export class Transport extends EventEmitter {
                   (detail ? `: ${detail}` : ''),
               )
       this.shutdown(error, code === 0)
+      // Physical Escape exits directly after releasing input, even if stdout is blocked.
+      if (code === 130 && !this.interrupted) this.emit('event.state', { phase: 'interrupted' })
     })
   }
 
@@ -264,6 +267,7 @@ export class Transport extends EventEmitter {
 
     const method = message.method
     if (typeof method === 'string') {
+      if (method === 'event.state' && (message.params as { phase?: string })?.phase === 'interrupted') this.interrupted = true
       this.emit('event', { method, params: message.params })
       this.emit(method, message.params)
     }

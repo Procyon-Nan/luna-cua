@@ -105,6 +105,18 @@ test('same turn serializes; competitors receive desktop_busy through the end of 
   assert.deepEqual(log, ['first', 'second', 'after close'])
 })
 
+test('cleanup failure is reported without blocking the next desktop owner', async t => {
+  const f = fixture(t, async (_, key) => ({
+    async run() { return key },
+    async close() { if (key.endsWith(':1')) throw Error('screenshot cleanup failed') },
+  }))
+  await f.begin(1)
+  await f.run(1, 'first')
+  await assert.rejects(f.hooks.get('agent/turn-failed')({ agent:f.agent, turn:1 }), /cleanup failed/)
+  await f.begin(2)
+  assert.equal(await f.run(2, 'next'), 'foo:bar:2')
+})
+
 for (const cause of ['tool timeout', 'agent stopped', 'unload']) {
   test(cause + ' fences the cell even when open settles late', async t => {
     const started = Promise.withResolvers(), opened = Promise.withResolvers()
@@ -199,4 +211,17 @@ test('helper idle expiration releases the local owner while the ChatLuna turn is
   await assert.rejects(f.run(1, 'await w.observe(); while (true) {}'), /aborted|ended|closed/)
   await assert.rejects(f.run(1, 'show(1)'), /active ChatLuna/)
   assert.equal((await f.run(1, 'show(typeof w)', other)).content[0].text, 'undefined')
+})
+
+test('an Escape exit interrupts in-flight JS and prohibits reacquiring the desktop in the same turn', async t => {
+  const helper = fileURLToPath(new URL('./click-helper.mjs', import.meta.url))
+  const f = fixture(t, (config, key, signal) =>
+    DesktopCell.start(new Session({ binaryPath: process.execPath, args:[helper],
+      env:{FIXTURE_ESCAPE_AFTER_OBSERVE:'1'} }), config, key, signal))
+  await f.begin(1)
+  await f.run(1, 'var [w] = await computer.windows()')
+  await assert.rejects(f.run(1, 'await w.observe(); while(true){}'), /stopped by the user with Escape/)
+  await assert.rejects(f.run(1, 'show(1)'), /do not retry in this turn/)
+  await f.begin(2)
+  assert.equal((await f.run(2, 'show(2)')).content[0].text, '2')
 })

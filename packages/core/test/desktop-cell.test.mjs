@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { readFile } from 'node:fs/promises'
 import { fileURLToPath } from 'node:url'
 import { DesktopCell } from '../lib/chatluna/desktop-cell.js'
 import { Session } from '../lib/session.js'
@@ -11,31 +12,96 @@ const start = (config = {}, env) => {
   return { session, cell: DesktopCell.start(session, config, 'fixture', signal) }
 }
 
-test('desktop icon references expire; only verified launches can continue in the destination', async t => {
-  for (const verified of [true, false]) {
-    const cell = await start({}, verified ? {} : { FIXTURE_UNVERIFIED_HANDOFF:'1' }).cell
-    t.after(() => cell.close())
-    const run = code => cell.run(code, signal)
-    await run('var first = await computer.desktop()')
-    await assert.rejects(() => run('first.open(first.icons[0].id)'), /show the desktop/)
-    await run('await computer.showDesktop(); var d = await computer.desktop()')
-    await assert.rejects(() => run('first.open(first.icons[0].id)'), /expired/)
-    const opened = await run(`
-      var r = await d.open(d.icons[0].id);
-      var wins = await computer.windows(), mail = wins.find(w => w.windowId === r.handoffWindowId && w.focused);
-      if (mail) { var v = await mail.observe(); show(v) } else show(wins);
-    `)
-    assert.equal(opened.content.filter(b => b.type === 'file').length, verified ? 1 : 0)
-    if (verified) assert.equal(JSON.parse(opened.content[0].text).window.windowId, 'mail')
-    await assert.rejects(() => run('d.open(d.icons[0].id)'), /expired/)
-    if (verified) {
-      const terminal = await run('await v.click({x:5,y:2,clickCount:2,expectApp:"Sheet"})')
-      assert.deepEqual(terminal.content, [{ type:'text', text:'click: sent; verified foreground: sheet' }])
-    } else {
-      await assert.rejects(() => run('(await computer.windows()).find(w => w.focused).activate()'), /only read back/)
+test('desktop pixels map to the captured monitor and a transient foreground does not stop the launch', async t => {
+  const cell = await start().cell
+  t.after(() => cell.close())
+  const run = code => cell.run(code, signal)
+  await assert.rejects(run('await desktop.click({x:25,y:10})'), /new desktop screenshot/)
+  const shot = await run('await computer.showDesktop(); var screen=async()=>{const [s]=await desktop.get_screenshot(); await nodeRepl.emitImage(s.data_url)}; await screen()')
+  assert.equal(shot.content[0].type, 'file')
+  assert.equal(shot.content[0].data.data, 'YWJj')
+  const silent = await run('var [snapshot]=await desktop.get_screenshot()')
+  assert.equal(silent.content.some(b=>b.type==='file'), false)
+  await assert.rejects(run('await desktop.click({x:25,y:10,expectApp:"Mail"})'), /accepts x/)
+  await run('await screen()')
+  const launch = await run('var sent=await desktop.click({x:25,y:10,click_count:2}); if(sent!==undefined)throw Error("expected void"); await screen(); nodeRepl.write(String((await computer.windows()).filter(w=>w.focused).length))')
+  assert.equal(launch.content[0].type, 'file')
+  assert.equal(launch.content[1].text, '0')
+  const observed = await run('var app=(await computer.windows()).find(w=>w.focused); var view=await app.observe(); show(view)')
+  assert.equal(JSON.parse(observed.content[0].text).window.windowId, 'mail')
+  await run('await view.click({x:5,y:2,clickCount:2,expectApp:"Sheet"})')
+})
+
+// Read the fixture's input ledger through a second RPC, independently of the JS return value.
+const ledger = async session => {
+  const { documentText } = await session.observe({ windowId:'sheet', includeTree:true, includeScreenshot:false })
+  return documentText === '0' ? [] : JSON.parse(documentText)
+}
+
+test('Sky desktop inputs reach the helper with physical points, wheel units and Unicode intact', async t => {
+  const { cell: opening, session } = start()
+  const cell = await opening
+  t.after(() => cell.close())
+  const run = code => cell.run(code, signal)
+  const shot = await run(`
+    var [s] = await desktop.get_screenshot()
+    nodeRepl.write(JSON.stringify({path:s.filepath, bytes:Array.from(s.bytes), typed:s.bytes instanceof Uint8Array}))
+  `)
+  const { path, bytes, typed } = JSON.parse(shot.content[0].text)
+  assert.deepEqual(bytes, [97, 98, 99])
+  assert.equal(typed, true)
+  assert.deepEqual(await readFile(path), Buffer.from(bytes))
+  await run(`
+    await desktop.press_key({key:'Win+r'}); await desktop.type_text({text:'mspaint'})
+    await desktop.press_key({key:'Enter'}); await desktop.paste({text:'爱心 ♥'})
+    await desktop.move({x:12,y:4}); await desktop.scroll({x:25,y:10,delta_y:-240,delta_x:120})
+    await desktop.drag({path:[{x:10,y:10},{x:14,y:8},{x:18,y:12}]})
+    var pen = desktop.drag_handle(); await pen.start({x:23,y:18})
+  `)
+  await run('await desktop.get_screenshot(); await pen.move_to({x:27,y:14}); await pen.end()')
+  const actions = (await ledger(session)).flatMap(([method, p]) => {
+    switch (method) {
+      case 'desktop_drag': return [['down', p.path[0]], ...p.path.slice(1).map(point => ['move',point]), ['up']]
+      case 'desktop_mouse_down': return [['down',p.point]]
+      case 'desktop_move': return [['move',p.point]]
+      case 'desktop_mouse_up': return [['up']]
+      case 'desktop_scroll': return [['scroll',p.point,p.deltaX,p.deltaY]]
+      default: return [[method,p.key ?? p.text]]
     }
-    await cell.close()
-  }
+  })
+  assert.deepEqual(actions, [
+    ['desktop_press_key','Win+r'], ['desktop_type_text','mspaint'], ['desktop_press_key','Enter'], ['desktop_paste','爱心 ♥'],
+    ['move',{x:-176,y:28}], ['scroll',{x:-150,y:40},120,-240],
+    ['down',{x:-180,y:40}], ['move',{x:-172,y:36}], ['move',{x:-164,y:44}], ['up'],
+    ['down',{x:-154,y:56}], ['move',{x:-146,y:48}], ['up'],
+  ])
+  await run('await desktop.close(); await desktop.close()')
+  await assert.rejects(readFile(path), { code: 'ENOENT' })
+  await assert.rejects(run('await desktop.get_screenshot()'), /closed/i)
+})
+
+test('an uncertain click cancels held input and requires a fresh screen before retry', async t => {
+  const { cell: opening, session } = start({}, { FIXTURE_PARTIAL_CLICK:'1' })
+  const cell = await opening
+  t.after(() => cell.close())
+  const click = 'await desktop.click({x:25,y:10,click_count:2})'
+  await assert.rejects(cell.run('await desktop.get_screenshot(); ' + click, signal), /possibly_sent/)
+  await assert.rejects(cell.run(click, signal), /new desktop screenshot/)
+  assert.deepEqual((await ledger(session)).map(([method]) => method), ['desktop_cancel'])
+})
+
+test('a failed drag releases the held pointer and the handle cannot send a later move', async t => {
+  const { cell: opening, session } = start({}, { FIXTURE_MOVE_FAILS:'1' })
+  const cell = await opening
+  t.after(() => cell.close())
+  const run = code => cell.run(code, signal)
+  await run('await desktop.get_screenshot(); var pen=desktop.drag_handle(); await pen.start({x:9,y:9})')
+  await assert.rejects(run('await pen.move_to({x:18,y:13})'), /display changed/)
+  await assert.rejects(run('await pen.move_to({x:19,y:13})'))
+  const methods = (await ledger(session)).map(([m]) => m)
+  assert.deepEqual(methods.slice(0,2), ['desktop_mouse_down','desktop_move'])
+  assert.equal(methods.length, 3)
+  assert.ok(['desktop_mouse_up','desktop_cancel'].includes(methods[2]))
 })
 
 test('two windows and JS bindings persist across tool calls; image, dispatch and read-back use the wire', async t => {
@@ -76,7 +142,10 @@ test('read-only, old helpers, and closed cells cannot dispatch', async t => {
   const cell = await start({ enableWrites: false }).cell
   t.after(() => cell.close())
   await cell.run('var [w] = await computer.windows(); var v = await w.observe({tree:true})', signal)
-  for (const code of ['await w.activate()', 'await v.click({element:"entry"})', 'v.type("x")',
+  await cell.run('await desktop.get_screenshot()', signal)
+  for (const code of ['await desktop.press_key({key:"Win+r"})', 'await desktop.type_text({text:"mspaint"})',
+    'await desktop.paste({text:"paint"})', 'await desktop.drag({path:[{x:1,y:1},{x:2,y:2}]})',
+    'await desktop.drag_handle().start({x:1,y:1})', 'await w.activate()', 'await v.click({element:"entry"})', 'v.type("x")',
     'v.press("Enter")', 'v.scroll({x:1,y:2,deltaX:0,deltaY:-1})', 'v.drag([{x:1,y:2},{x:3,y:4}])']) {
     await assert.rejects(async () => cell.run(code, signal), /writes are disabled/)
   }

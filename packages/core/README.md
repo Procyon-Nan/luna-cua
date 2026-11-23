@@ -41,6 +41,21 @@ await view.click({element:"obs-3-12"}); view = await target.observe({tree:true})
 
 观察选项包括 `tree`、`screenshot`、`documentText`、`maxWidth`。截图默认开启；只取树时传 `{tree:true,screenshot:false}`。JS 可读元数据；图像字节只随 `show(view)` 的工具结果返回。回合结束、失败、取消或插件卸载时回收环境与 helper。另一个使用新版 helper 的进程争用桌面时立即收到 `desktop_busy`。
 
+Windows 桌面会话提供常驻的 `desktop`。先定义 `var screen = async () => { const [s] = await desktop.get_screenshot(); await nodeRepl.emitImage(s.data_url) }`。执行 `await computer.showDesktop(); await screen()`，看图选点，下一次调用执行 `await desktop.click({x,y,click_count:2}); await screen()`。点击返回 void。若面板有启动动画，可在同一次调用截图前执行 `await new Promise(r => setTimeout(r,600))`；普通文本用 `nodeRepl.write(...)` 输出。仅需确认前台时读取窗口元数据，不截图。
+
+Windows 整桌面的操作与原版 Sky 使用相同的方法和参数：
+
+| 操作 | 调用 |
+|---|---|
+| 观察 | `const [shot] = await desktop.get_screenshot(); await nodeRepl.emitImage(shot.data_url)`；亦可读取 `shot.bytes`、`shot.filepath`。 |
+| 打开系统界面、按键 | `await desktop.press_key({key:"Win+r"})`、`await desktop.press_key({key:"Enter"})`。 |
+| 输入当前焦点 | `await desktop.type_text({text})` 逐字输入；`await desktop.paste({text})` 替换剪贴板并粘贴。 |
+| 点击、移动、滚动 | `desktop.click({x,y,click_count,mouse_button})`、`desktop.move({x,y})`、`desktop.scroll({x,y,delta_x,delta_y})`，滚轮一格为 120，正 X 向右、正 Y 向下。 |
+| 连续或分步拖动 | `await desktop.drag({path:[{x,y}, ...]})`；也可用 `desktop.drag_handle()`，依次 `start(point)`、`move_to(point)`、`end()`。 |
+| 结束 | `await desktop.close()` 关闭该客户端，清理临时截图和输入；回合结束自动清理。 |
+
+先截图再发送桌面输入。截图按虚拟桌面拼接各显示器，默认使用实际像素；坐标以返回图像的左上角为原点。窗口模式的焦点控件约束仅适用于窗口方法。管理员启用了应用或 URL 拒绝规则时，使用窗口接口而不开放整屏。
+
 | 配置 | 默认 | 含义 |
 |---|---|---|
 | `binaryPath` | 自动查找 | 同时支持 `desktopLease` 与 `observedActions` 的 helper。开发时可指定当前构建的 `target/debug/lunacua-helper.exe` 的绝对路径。 |

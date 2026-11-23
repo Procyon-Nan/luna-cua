@@ -72,20 +72,27 @@ for await (const chunk of process.stdin) {
         body = { result: { dispatched: 'sent', route: 'send_input', elapsedMs: 1 } }
       }
     } else if (method === 'shell_show') {
-      if (params.expectedForeground !== foreground) body = focusError
-      else { foreground = 'desktop'; body = { result: { surfaceId: foreground } } }
-    } else if (method === 'shell_icons') {
-      const observationId = String(++desktopObservation)
-      body = { result: { surfaceId:'desktop', observationId, icons:[{id:observationId + '-1',name:'Launcher'}] } }
-    } else if (method === 'shell_open') {
-      if (foreground !== 'desktop' || params.observationId !== String(desktopObservation) || params.elementId !== desktopObservation + '-1') body = focusError
-      else {
-        foreground = 'mail'
-        body = { result: { dispatched:'sent', route:'send_input', elapsedMs:1,
-          ...(process.env.FIXTURE_UNVERIFIED_HANDOFF ? { foregroundChanged:true } : { handoffWindowId:foreground }) } }
+      body = { result: null } // Windows can leave the minimized app marked foreground.
+    } else if (method === 'capture_desktop') {
+      body = { result: { id: String(++desktopObservation), width: 100, height: 50, originX: -200, originY: 20,
+        sourceWidth: 200, sourceHeight: 100, mediaType:'image/jpeg', data:'YWJj', bytes:3 } }
+    } else if (method === 'desktop_click') {
+      if (!isDeepStrictEqual(params,{screenshotId:String(desktopObservation),point:{x:-150,y:40},clickCount:2,button:"left"})) body = focusError
+      else if (process.env.FIXTURE_PARTIAL_CLICK) body = { result:{ dispatched:'possibly_sent', route:'send_input' } }
+      else { foreground = 'transition'; body = { result:{ dispatched:'sent', route:'send_input' } } }
+    } else if (method === 'desktop_cancel' || method === 'desktop_close') {
+      events.push([method, params])
+      body = { result: { ok: true, stopped: false } }
+    } else if (['desktop_move', 'desktop_scroll', 'desktop_drag', 'desktop_mouse_down', 'desktop_mouse_up',
+                'desktop_press_key', 'desktop_type_text', 'desktop_paste'].includes(method)) {
+      events.push([method, params])
+      if (method === 'desktop_move' && process.env.FIXTURE_MOVE_FAILS) {
+        body = { error: { code: -32602, message: 'fixture: display changed', data: { dispatched: 'not_sent' } } }
+      } else {
+        body = { result: { dispatched:'sent', route:method === 'desktop_paste' ? 'clipboard' : 'send_input' } }
       }
     } else if (method === 'capabilities') {
-      body = { result: { ...wire.capabilities, desktopIcons:true, foregroundHandoff: process.env.FIXTURE_OLD_ACTIONS !== '1', desktopLease: process.env.FIXTURE_NO_LEASE !== '1',
+      body = { result: { ...wire.capabilities, desktopView:true, foregroundHandoff: process.env.FIXTURE_OLD_ACTIONS !== '1', desktopLease: process.env.FIXTURE_NO_LEASE !== '1',
         observedActions: process.env.FIXTURE_OLD_ACTIONS !== '1', protocolVersion: Number(process.env.FIXTURE_PROTOCOL ?? wire.capabilities.protocolVersion) } }
     } else if (method === 'policy.get') {
       body = { result: { policy } }
@@ -106,6 +113,7 @@ for await (const chunk of process.stdin) {
     } else if (method === 'list_windows') {
       body = { result: { foregroundId: process.env.FIXTURE_NO_FOREGROUND ? null : foreground,
         windows: windows.map(w => ({ ...w, focused: w.windowId === foreground })) } }
+      if (foreground === 'transition') foreground = 'mail'
     } else if (method === 'observe' && params.includeScreenshot && params.windowId !== foreground) {
       body = focusError
     } else if (method === 'observe') {
@@ -121,6 +129,7 @@ for await (const chunk of process.stdin) {
       body = { result: {} }
     }
     write({ id, ...body })
+    if (method === 'observe' && process.env.FIXTURE_ESCAPE_AFTER_OBSERVE) process.exit(130)
     if (method === 'observe' && process.env.FIXTURE_EXPIRE_AFTER_OBSERVE) {
       write({ method:'event.state', params:{phase:'expired'} })
     }

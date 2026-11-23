@@ -77,3 +77,11 @@ test('rejects oversized cells, unavailable promise continuations and excessive h
   await assert.rejects(flood('while(true) show(1)'), /call limit/)
   assert.equal(calls, 128)
 })
+
+test('a cell can wait for a window transition; detached timers cannot act in the next cell', async t => {
+  const values = []
+  const run = await make(t, async (_, [value]) => { values.push(value) })
+  await run('var id=setTimeout(()=>show("canceled"),0); clearTimeout(id); await new Promise(r=>setTimeout(r,15)); show("ready")')
+  await assert.rejects(run('setTimeout(()=>show("late"),10)'), /outstanding/)
+  assert.deepEqual(values, ['ready'])
+})

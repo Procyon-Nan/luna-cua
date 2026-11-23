@@ -75,9 +75,9 @@ ctx.plugin(computerUse)
 
 ChatLuna 注册一个 `computer_run({code})`。同一回合内，窗口和观察可跨调用复用。先用 `computer.windows()` 选窗，目标在后台时才调用 `activate()`。用 `var view = await win.observe(); show(view)` 返回画面，等模型看过后选择目标。下一次调用中连续执行动作和刷新，例如 `await view.click({x,y}); view = await win.observe(); show(view)`。这样模型下一步直接看到点击后的窗口，并能基于同一张图继续操作。
 
-双击桌面图标或启动器项目后，如果还要操作新应用，在**执行双击的同一次调用**里按回执的 `handoffWindowId` 查找仍在前台的窗口，并观察该窗口。只要求打开应用时，已核验的前台回执就足够。未确认交接时先看窗口列表；后台候选需要显式激活，不能仅凭 `sent` 重复双击。
+从桌面打开应用时，先显示桌面并观察截图，在图标位置双击，随即读回桌面或枚举前台窗口。启动器窗口内按预期应用双击后，如果还要操作新应用，在**执行双击的同一次调用**里按回执的 `handoffWindowId` 查找仍在前台的窗口，并观察该窗口。只要求打开应用时，已核验的前台回执就足够。未确认交接时先看窗口列表；后台候选需要显式激活，不能仅凭 `sent` 重复双击。
 
-Windows 模型入口支持枚举、切窗、观察、点击、文字输入、按键、滚动和拖动。键盘操作绑定观察时的焦点，滚动和拖动使用当前截图上的像素。整桌面操作仍在底层 SDK。管理员在 `%LOCALAPPDATA%/luna-cua/policy.json` 配置允许操作的应用。helper 需要同时支持 `desktopLease` 与 `observedActions`。见 [SDK 使用说明](packages/core/README.md)。
+Windows 模型入口支持枚举、切窗、观察、点击、文字输入、按键、滚动和拖动。窗口模式下，键盘操作绑定观察时的焦点，滚动和拖动使用当前窗口截图上的像素。整桌面模式支持合成截图、按键、输入、粘贴、滚轮与路径拖动，可从系统界面打开应用并在画布绘制。管理员在 `%LOCALAPPDATA%/luna-cua/policy.json` 配置允许操作的应用。helper 需要同时支持 `desktopLease` 与 `observedActions`。见 [SDK 使用说明](packages/core/README.md)。
 
 ## 文档
 

@@ -13,7 +13,6 @@ export type ViewClick = ({ element: string } | Point) & { clickCount?: 1 | 2; ex
 export interface ViewScroll extends Point { deltaX: number; deltaY: number }
 
 export type ObservedInput =
-  | { method: 'shell_open'; observationId: string; elementId: string }
   | ({ method: 'click' } & ClickParams)
   | { method: 'view_type'; observationId: string; text: string }
   | { method: 'view_press'; observationId: string; key: string }

@@ -1,9 +1,10 @@
 import { randomUUID } from 'node:crypto'
 import { resolveHelperPath } from '../locate.js'
 import { ActionFailure, Session } from '../session.js'
-import type { DesktopIcons, DispatchEvent, Observation, Receipt } from '../types.js'
+import type { DispatchEvent, Observation, Receipt } from '../types.js'
 import type { DesktopWindow, ViewOptions, WindowView } from '../window.js'
 import { ComputerKernel } from './kernel.js'
+import { DesktopClient } from './desktop-client.js'
 
 type Block = { type: 'text'; text: string } |
   { type: 'file'; mediaType: string; data: { type: 'data'; data: string } }
@@ -15,10 +16,10 @@ export interface ChatlunaConfig {
 }
 interface Config extends ChatlunaConfig {
   onDispatch?: (event: DispatchEvent) => void
-  onExpired?: () => void
+  onStop?: (phase: 'expired' | 'interrupted') => void
 }
 
-// Only metadata crosses into QuickJS. The host returns image bytes directly to ChatLuna.
+// Window observations keep their images on the host; desktop screenshots expose data_url.
 function describe({ screenshots, ...observation }: Observation) {
   return { ...observation, screenshots: screenshots?.map(({ data, url, ...meta }) => meta) }
 }
@@ -48,14 +49,18 @@ function applyViewAction(view: WindowView, method: string, arg: unknown): Promis
   }
 }
 
+const desktopMode = Symbol('desktop')
+
 export class DesktopCell {
   private readonly windows = new Map<string, DesktopWindow>()
   private readonly views = new Map<string, WindowView>()
-  private icons?: DesktopIcons
+  private readonly desktop: DesktopClient
   // Set the baseline once; rediscovery after external focus changes cannot authorize taking it back.
-  private foreground?: string | null
+  private foreground?: string | null | typeof desktopMode
 
-  private constructor(private session: Session, private kernel: ComputerKernel, private writes: boolean) {}
+  private constructor(private session: Session, private kernel: ComputerKernel, private writes: boolean, private desktopAvailable: boolean) {
+    this.desktop = new DesktopClient(session)
+  }
 
   static open(config: Config, turn: string, signal: AbortSignal) {
     signal.throwIfAborted()
@@ -70,7 +75,7 @@ export class DesktopCell {
     try {
       signal.throwIfAborted()
       if (config.onDispatch) session.onDispatch(config.onDispatch)
-      session.onState(phase => { if (phase === 'expired') config.onExpired?.() })
+      session.onState(phase => { if (phase === 'expired' || phase === 'interrupted') config.onStop?.(phase) })
       const caps = await session.capabilities()
       if (!caps.desktopLease || !caps.observedActions) throw new Error('computer_run requires a helper with desktopLease and observedActions support')
       signal.throwIfAborted()
@@ -82,7 +87,11 @@ export class DesktopCell {
       }
       kernel = await ComputerKernel.create(signal)
       signal.throwIfAborted()
-      return new DesktopCell(session, kernel, config.enableWrites !== false)
+      // A full-screen image cannot honor a window- or URL-specific restriction.
+      const desktopAvailable = !!caps.desktopView && policy.enabled !== false && policy.defaultAppAccess !== 'deny' &&
+        !policy.aumids?.deny?.length && policy.allowBrowserAndComputerUse !== false &&
+        policy.browserUrlPolicy?.default !== 'deny' && !policy.browserUrlPolicy?.rules?.some(rule => rule.action === 'deny')
+      return new DesktopCell(session, kernel, config.enableWrites !== false, desktopAvailable)
     } catch (error) {
       kernel?.dispose()
       await session.dispose()
@@ -95,14 +104,15 @@ export class DesktopCell {
   get isClosed() { return this.kernel.isClosed || !this.session.alive }
 
   private foregroundForInput() {
+    if (this.desktop.dragging) throw new Error('Finish the active desktop drag before window input')
     if (!this.writes) throw new Error('desktop writes are disabled')
-    if (!this.foreground) throw new Error('foreground changed, unavailable, or input stopped; this turn can only read back')
+    if (typeof this.foreground !== 'string') throw new Error('foreground changed, unavailable, or input stopped; this turn can only read back')
     return this.foreground
   }
 
   private updateWindows({ windows: current, foregroundId: focused }: Awaited<ReturnType<Session['windowSnapshot']>>) {
     if (this.foreground === undefined) this.foreground = focused
-    else if (this.foreground !== focused) this.foreground = null
+    else if (this.foreground !== desktopMode && this.foreground !== focused) this.foreground = null
 
     const refs = new Map([...this.windows].map(([ref, w]) => [w.windowId, ref]))
     const ids = new Set(current.map(w => w.windowId))
@@ -137,7 +147,14 @@ export class DesktopCell {
       textLeft -= Math.max(1, part.length)
       content.push({ type: 'text', text: part + (part.length < text.length ? '\n[truncated]' : '') })
     }
-    const invoke = async (method: string, [ref, arg]: unknown[]) => {
+    const image = (mediaType: string, data: string) => {
+      const size = Buffer.byteLength(data, 'base64')
+      if (!filesLeft || size > imageLeft) throw new Error('cell image limit reached; request a smaller screenshot')
+      filesLeft--
+      imageLeft -= size
+      content.push({ type: 'file', mediaType, data: { type: 'data', data } })
+    }
+    const invoke = async (method: string, [ref, arg, owner]: unknown[]) => {
       check()
       const keyboard = method === 'type' || method === 'press'
       try {
@@ -147,38 +164,44 @@ export class DesktopCell {
           check()
           return this.updateWindows(current)
         }
-        if (method === 'desktop' || method === 'showDesktop') {
-          if (!(await this.session.capabilities()).desktopIcons) throw new Error('this helper lacks desktop icon support')
-          if (this.foreground === undefined) this.updateWindows(await this.session.windowSnapshot())
+        if (method === 'emitImage') {
+          if (typeof ref !== 'string' || !ref.startsWith('data:image/jpeg;base64,')) throw new Error('emitImage expects a desktop screenshot data_url')
+          image('image/jpeg', ref.slice('data:image/jpeg;base64,'.length))
+          return null
+        }
+        if (method === 'desktop' || method === 'desktopInput' || method === 'showDesktop' || method === 'desktopClose') {
+          if (!this.desktopAvailable) throw new Error('full desktop requires desktopView support and unrestricted application access; use window observations')
+          if (method === 'desktopClose') { await this.desktop.close(); return null }
+          if (method === 'desktop') return await this.desktop.screenshot(check)
+          if (!this.writes) throw new Error('desktop writes are disabled')
+          if (this.foreground === null) throw new Error('input stopped; this turn can only read back')
           if (method === 'showDesktop') {
-            const expected = this.foregroundForInput()
-            this.icons = undefined
+            this.desktop.assertOpen()
+            if (this.desktop.dragging) throw new Error('Finish the active drag before showing the desktop')
+            this.desktop.invalidate()
             inputInFlight = method
-            this.foreground = (await this.session.showDesktop(expected)).surfaceId
-            receipts.push('desktop shown')
-            return null
+            await this.session.showDesktop()
+            receipts.push('show desktop requested')
+          } else {
+            if (typeof ref !== 'string') throw new Error('missing desktop method')
+            inputInFlight = 'desktop ' + ref
+            await this.desktop.input(ref, arg, typeof owner === 'string' ? owner : undefined)
+            receipts.push(inputInFlight + ': sent')
           }
-          const snapshot = await this.session.desktopIcons()
-          check()
-          this.icons = snapshot
-          return { ref: snapshot.observationId, icons: snapshot.icons }
+          this.views.clear()
+          this.foreground = desktopMode
+          return null
         }
         if (typeof ref !== 'string') throw new Error('invalid desktop reference')
-        if (method === 'openIcon') {
-          const snap = this.icons
-          if (snap?.observationId !== ref) throw new Error('desktop observation expired')
-          if (this.foregroundForInput() !== snap.surfaceId) throw new Error('show the desktop and observe its icons before opening one')
-          if (typeof arg !== 'string' || !snap.icons.some(icon => icon.id === arg)) throw new Error('select an icon from this observation')
-          this.icons = undefined
-          inputInFlight = method
-          const receipt = await this.session.openDesktopIcon(snap.observationId, arg)
-          this.afterClick(receipt)
-          receipts.push('desktop double-click: ' + describeReceipt(receipt))
-          return receipt
-        }
         if (method === 'activate' || method === 'observe') {
           const w = this.windows.get(ref)
           if (!w) throw new Error('window expired; enumerate again')
+          // Desktop clicks can open a window asynchronously. Listing windows during the
+          // transition does not select a window; bind when the caller chooses one.
+          if (this.foreground === desktopMode) {
+            const { foregroundId } = await this.session.windowSnapshot()
+            if (method === 'activate' || foregroundId === w.windowId) this.foreground = foregroundId
+          }
           if (method === 'activate') {
             const expected = this.foregroundForInput()
             if (w.windowId === expected) {
@@ -188,7 +211,7 @@ export class DesktopCell {
               receipts.push('already foreground: ' + w.windowId)
               return null
             }
-            this.icons = undefined
+            this.desktop.invalidate()
             inputInFlight = 'activate'
             await w.activate(expected)
             this.foreground = w.windowId
@@ -207,17 +230,14 @@ export class DesktopCell {
         if (!view) throw new Error('view expired; observe the window again')
         if (method === 'showView') {
           const { screenshots = [] } = view.observation
-          const size = screenshots.reduce((n, s) => n + Buffer.byteLength(s.data, 'base64'), 0)
-          if (screenshots.length > filesLeft || size > imageLeft) throw new Error('cell image limit reached; request a smaller screenshot')
           // The model reads IDs from the formatted tree; keep image geometry ahead of long text.
           const { screenshots: images, elements, tree, documentText, ...meta } = describe(view.observation)
           print({ ...meta, screenshots: images, tree, documentText })
-          imageLeft -= size
-          filesLeft -= screenshots.length
-          for (const shot of screenshots) content.push({ type: 'file', mediaType: shot.mediaType, data: { type: 'data', data: shot.data } })
+          for (const shot of screenshots) image(shot.mediaType, shot.data)
           return null
         }
         if (this.foregroundForInput() !== view.observation.window.windowId) throw new Error('activate this window and observe it before input')
+        this.desktop.invalidate()
         inputInFlight = method
         const receipt = await applyViewAction(view, method, arg)
         if (method === 'click') this.afterClick(receipt)
@@ -225,10 +245,11 @@ export class DesktopCell {
         receipts.push(method + ': ' + describeReceipt(receipt))
         return receipt
       } catch (error) {
+        if (method === 'desktop' || method === 'desktopInput') await this.desktop.cancelDrag()
         if (error instanceof ActionFailure) receipts.push(method + ': ' + error.dispatched)
         const data = (error as { data?: { kind?: string } } | null)?.data
         if (data?.kind === 'foreground_changed' || data?.kind === 'keyboard_focus_changed' ||
-            ((keyboard || method === 'click' || method === 'openIcon' || method === 'showDesktop') &&
+            ((keyboard || method === 'click' || method === 'showDesktop') &&
               error instanceof ActionFailure && error.dispatched === 'possibly_sent')) {
           if (method === 'observe' && this.windows.get(ref as string)?.windowId !== this.foreground) {
             throw new Error('cannot capture a background window; request its tree or activate it first', { cause: error })
@@ -241,6 +262,8 @@ export class DesktopCell {
     try {
       await this.kernel.run(code, invoke, signal)
     } catch (error) {
+      // A failed cell must not leave the user's button held between tool calls.
+      await this.desktop.cancelDrag()
       // Preserve completed dispatch evidence even when a later line of JS fails.
       if (inputInFlight) receipts.push(inputInFlight + ': possibly_sent; observe before further input')
       if (!receipts.length) throw error
@@ -251,11 +274,12 @@ export class DesktopCell {
     return { content }
   }
 
-  close(): Promise<void> {
+  async close(): Promise<void> {
     this.kernel.dispose()
     this.windows.clear()
     this.views.clear()
-    return this.session.dispose()
+    try { await this.session.dispose() }
+    finally { this.desktop.dispose() }
   }
 }
 

@@ -13,6 +13,7 @@
 //! - UIA 线程：由 `Uia` 内部管理，主线程只做 `recv_timeout`。
 //! - 父进程监视线程：通知主线程停止接收动作并释放租约。
 
+mod escape;
 mod framing;
 mod protocol;
 mod window_protocol;
@@ -87,7 +88,8 @@ fn main() {
                 }
             };
             if matches!(request.as_ref().ok().and_then(|r| r["method"].as_str()),
-                Some("shutdown" | "interrupt" | "turn.end" | "session.end" | "turn.start" | "session.start")) {
+                Some("shutdown" | "interrupt" | "turn.end" | "session.end" | "turn.start" | "session.start"
+                    | "desktop_cancel" | "desktop_close")) {
                 epoch = lunacua_native::win::action::stop_observed_input();
             }
             if tx.send(Message::Request(epoch, request)).is_err() { break; }
@@ -148,7 +150,8 @@ fn main() {
             Err(e) => {
                 let mut data = json!({ "kind": error_kind(&e) });
                 // 观察绑定动作的投递后错误必须保留不确定状态。
-                if matches!(method.as_str(), "click" | "view_type" | "view_press" | "view_scroll" | "view_drag" | "shell_show" | "shell_open") {
+                if matches!(method.as_str(), "click" | "view_type" | "view_press" | "view_scroll" | "view_drag" | "shell_show" | "desktop_click" | "desktop_move" | "desktop_scroll" | "desktop_drag"
+                    | "desktop_mouse_down" | "desktop_mouse_up" | "desktop_type_text" | "desktop_press_key" | "desktop_paste") {
                     data["dispatched"] = json!(match e {
                         lunacua_native::Error::InputOutcomeUnknown { .. } => "possibly_sent",
                         _ => "not_sent",

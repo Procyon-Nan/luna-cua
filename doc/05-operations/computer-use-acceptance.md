@@ -35,3 +35,9 @@
 **启动器实测（2026-11-23，Windows 11 x64）**：经生产 DesktopCell 从 Explorer 读到 Maye Lite、双击桌面图标、核对启动器前台；该面板的 UIA 树只有根节点。按窗口截图辨认 RustDesk 项目并双击（本机 Maye Lite 开启“双击运行项目”），观察到此前未运行的 RustDesk 进程及其前台主窗口。此样本中点击回执为 `sent`，helper 在焦点中转时停止了后续输入；前台结果由独立只读查询核对。随后补充了启动器隐藏时经系统外壳的交接判定和回归测试；复验遇到前台变化，在显示桌面前停写。
 
 **启动器模型回合（同日 09:57–09:58）**：本地 ChatLuna 会话记录显示，模型仅调用 `computer_run`，共 7 次。从 Explorer 桌面双击 Maye Lite 后，另行枚举窗口、激活并查看面板截图。首次面板点击将来源误填为预期应用；随后省略 `expectApp` 双击 RustDesk，通过窗口枚举核对前台并回复用户。此回合验证了指定的界面路径；到 RustDesk 的自动交接未获验证。
+
+**截图桌面入口复验（2026-11-23，Windows）**：从 ChatGPT 前台请求显示桌面，在返回的 1280×720 截图中选择 Maye Lite 并双击。首次经系统前台查询确认 Maye Lite。后两次双击返回 sent，但 Maye Lite 在后台；通过窗口列表选择、激活并读回了启动器截图。未启动 RustDesk。
+
+**Sky 桌面交互复验（2026-11-23，Windows）**：用真实 helper 手写执行 3 次 ChatLuna DesktopCell 调用：显示桌面并展示截图；按截图双击 Maye Lite、等待启动动画后在同一次调用展示面板截图；在面板双击 RustDesk、同一次调用只读窗口元数据确认其成为前台。前两次各返回一张截图，第三次返回 rustdesk.exe、无截图。
+
+**画图验收（2026-11-23，Windows，真实 helper）**：4 次手写模型侧调用依次执行：截图并按 Win+R；向运行框输入 mspaint 并读回确认；按 Enter 并确认 mspaint.exe 位于前台且画布空白；按观察到的画布位置拖过 101 个点并截图。确认两侧弧线和底部尖角构成完整爱心。只保留[画布裁图](assets/windows-paint-heart.png)，没有保存或覆盖用户文档。

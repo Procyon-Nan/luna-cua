@@ -14,15 +14,47 @@ let running = false
 const bridge = ctx.newFunction('callHost', (method, ref, payload) => {
   if (!running) throw new Error('No active computer cell')
   const json = ctx.getString(payload!)
-  if (Buffer.byteLength(json) > 256 * 1024) throw new Error('Host arguments exceed 256 KiB')
+  const name = ctx.getString(method!)
+  const limit = name === 'emitImage' ? 12 * 1024 * 1024 : 256 * 1024
+  if (Buffer.byteLength(json) > limit) throw new Error('Host arguments exceed the size limit')
   Atomics.store(flag, 0, 0)
-  port.postMessage({ type: 'call', method: ctx.getString(method!),
+  port.postMessage({ type: 'call', method: name,
     ref: ctx.typeof(ref!) === 'string' ? ctx.getString(ref!) : null, json })
   Atomics.wait(flag, 0, 0)
   return ctx.newString(receiveMessageOnPort(port)!.message)
 })
 ctx.setProp(ctx.global, 'callHost', bridge)
 bridge.dispose()
+
+// Timers belong to the active cell. Only its dedicated worker sleeps; aborting the
+// kernel still terminates it immediately. Never run a detached callback in a later cell.
+const timers = new Map<number, { due: number; callback: QuickJSHandle }>()
+let timerId = 0
+Scope.withScope(scope => {
+  const schedule = scope.manage(ctx.newFunction('setTimeout', (fn, delay) => {
+    if (!running || !fn || ctx.typeof(fn) !== 'function') throw new Error('setTimeout expects a callback')
+    if (timers.size >= 128) throw new Error('Cell timer limit reached')
+    const ms = delay ? ctx.getNumber(delay) : 0
+    const id = ++timerId
+    timers.set(id, { due: performance.now() + Math.max(0, ms || 0), callback: fn.dup() })
+    return ctx.newNumber(id)
+  }))
+  const clear = scope.manage(ctx.newFunction('clearTimeout', id => {
+    const key = id && ctx.getNumber(id)
+    if (key !== undefined) { timers.get(key)?.callback.dispose(); timers.delete(key) }
+  }))
+  ctx.setProp(ctx.global, 'setTimeout', schedule)
+  ctx.setProp(ctx.global, 'clearTimeout', clear)
+})
+
+// Decode lazily: a screen used only for emitImage need not allocate a second JPEG.
+const imageBytes = ctx.newFunction('jpegBytes', url => {
+  const data = ctx.getString(url!)
+  const bytes = Uint8Array.from(Buffer.from(data.slice(data.indexOf(',') + 1), 'base64'))
+  return ctx.newArrayBuffer(bytes.buffer)
+})
+ctx.setProp(ctx.global, 'jpegBytes', imageBytes)
+imageBytes.dispose()
 
 // Bind real references inside closures. Guest-supplied JSON never supplies a window/view ref.
 const setup = `
@@ -57,10 +89,38 @@ const setup = `
     const list = call('windows', null, [])
     for (let i = 0; i < list.length; i++) list[i] = window(list[i])
     return list
-  }, desktop() {
-    const {ref, icons} = call('desktop', null, [])
-    return freeze({icons, open: id => call('openIcon', ref, [id])})
   }, showDesktop: () => call('showDesktop', null, []) }) })
+  const decode = globalThis.jpegBytes, Bytes = Uint8Array
+  delete globalThis.jpegBytes
+  const input = method => async value => { call('desktopInput', method, [value]) }
+  let nextDrag = 0
+  defineProperty(globalThis, 'desktop', { value: freeze({
+    target: 'windows_desktop',
+    get_screenshot: async () => call('desktop', null, []).map(shot => {
+      let bytes
+      return freeze({ ...shot, get bytes() { return bytes ??= new Bytes(decode(shot.data_url)) } })
+    }),
+    click: input('click'), move: input('move'), scroll: input('scroll'), drag: input('drag'),
+    type_text: input('type_text'), press_key: input('press_key'), paste: input('paste'),
+    drag_handle() {
+      const id = String(++nextDrag)
+      let state = 'idle'
+      function step(method, expected, next) {
+        return async point => {
+          if (state !== expected) throw new hostError('drag handle ' + method + ' is not available in state ' + state)
+          state = next
+          try { call('desktopInput', method, [point, id]) }
+          catch (error) { state = 'ended'; throw error }
+        }
+      }
+      return freeze({ start: step('start','idle','dragging'), move_to: step('move_to','dragging','dragging'), end: step('end','dragging','ended') })
+    },
+    close: async () => { call('desktopClose', null, []) }
+  }) })
+  defineProperty(globalThis, 'nodeRepl', { value: freeze({
+    emitImage: async dataUrl => { call('emitImage', null, [dataUrl]) },
+    write: text => { call('show', null, [text]) }
+  }) })
   defineProperty(globalThis, 'show', { value(value) {
     const ref = getView(value)
     if (ref !== undefined) call('showView', ref, [])
@@ -102,7 +162,16 @@ function run(source: string, scope: Scope) {
     if (jobs === 4096) return { fatal: true, error: { message: 'Cell exceeded its promise job limit' } }
     const job = rt.executePendingJobs(1)
     if (job.error) return { fatal: true, error: describe(scope.manage(job.error), scope) }
-    if (!job.value) return { fatal: true, error: { message: 'Cell awaits an unresolved promise' } }
+    if (!job.value) {
+      const next = [...timers.entries()].sort((a, b) => a[1].due - b[1].due)[0]
+      if (!next) return { fatal: true, error: { message: 'Cell awaits an unresolved promise' } }
+      const [id, { callback, due }] = next
+      Atomics.wait(flag, 0, Atomics.load(flag, 0), Math.max(0, due - performance.now()))
+      timers.delete(id)
+      const fired = scope.manage(ctx.callFunction(callback, ctx.undefined))
+      callback.dispose()
+      if (fired.error) return { error: describe(fired.error, scope) }
+    }
   }
 }
 
@@ -110,9 +179,13 @@ port.on('message', (source: string) => {
   running = true
   try {
     const result = Scope.withScope(scope => run(source, scope))
-    port.postMessage(rt.hasPendingJob()
-      ? { type: 'end', fatal: true, error: result.error ?? { message: 'Cell left outstanding promise jobs' } }
+    port.postMessage(rt.hasPendingJob() || timers.size
+      ? { type: 'end', fatal: true, error: result.error ?? { message: 'Cell left outstanding promise jobs or timers' } }
       : { type: 'end', ...result })
-  } finally { running = false }
+  } finally {
+    running = false
+    for (const timer of timers.values()) timer.callback.dispose()
+    timers.clear()
+  }
 })
 port.postMessage('ready')

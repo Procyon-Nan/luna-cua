@@ -198,9 +198,7 @@ pub fn click(
         });
     }
     if button == MouseButton::Right && count > 1 {
-        return Err(Error::Unsupported {
-            feature: "right double click is not supported",
-        });
+        return Err(Error::Unsupported { feature: "right double click is not supported" });
     }
     let record = shots.require(shot)?;
     shots.validate_point(&record, x, y)?;
@@ -268,14 +266,11 @@ pub fn drag(
     }
     let (start, rest) = path.split_first().expect("length checked");
     input::mouse_down(start.0, start.1, button)?;
-    for &(x, y) in rest {
-        if let Err(e) = input::move_pointer(x, y) {
-            // 已经按下了键，必须先松开再报错，否则用户的桌面会卡在拖拽状态。
-            let _ = input::mouse_up(button);
-            return Err(e);
-        }
-    }
-    settle(input::mouse_up(button))
+    // Button-down already reached Windows. The input layer releases held buttons on error.
+    rest.iter().try_for_each(|&(x, y)| input::move_pointer(x, y))
+        .and_then(|()| input::mouse_up(button))
+        .map(|()| Dispatched::Sent)
+        .map_err(|e| Error::InputOutcomeUnknown { detail: format!("drag interrupted after button-down: {e}") })
 }
 
 /// 在桌面上按一次键。
@@ -288,7 +283,7 @@ pub fn type_text(text: &str) -> Result<Dispatched> {
     settle(input::type_text(text))
 }
 
-/// 通过剪贴板粘贴文本。支持中文与 emoji 的长文本只能走这条路径。
+/// 通过剪贴板粘贴文本。长文本可一次性送入焦点控件。
 pub fn paste(text: &str) -> Result<Dispatched> {
     settle(input::paste_text(text))
 }

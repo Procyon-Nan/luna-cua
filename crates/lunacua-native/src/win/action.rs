@@ -197,10 +197,15 @@ pub fn begin_input_frame(epoch: u64) {
     FRAME_EPOCH.set(epoch);
 }
 
-pub fn ensure_foreground(hwnd: HWND) -> Result<()> {
+pub(super) fn ensure_input_frame() -> Result<()> {
     if FRAME_EPOCH.get() != INPUT_EPOCH.load(std::sync::atomic::Ordering::Acquire) {
         return Err(Error::ObservationInvalidated { reason: "desktop session is closing" });
     }
+    Ok(())
+}
+
+pub fn ensure_foreground(hwnd: HWND) -> Result<()> {
+    ensure_input_frame()?;
     let foreground = input::foreground_window();
     if foreground.is_invalid() || root_of(foreground) != root_of(hwnd) {
         return Err(Error::ForegroundChanged);
