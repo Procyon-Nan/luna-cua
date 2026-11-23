@@ -54,13 +54,13 @@ Windows 整桌面的操作与原版 Sky 使用相同的方法和参数：
 | 连续或分步拖动 | `await desktop.drag({path:[{x,y}, ...]})`；也可用 `desktop.drag_handle()`，依次 `start(point)`、`move_to(point)`、`end()`。 |
 | 结束 | `await desktop.close()` 关闭该客户端，清理临时截图和输入；回合结束自动清理。 |
 
-先截图再发送桌面输入。截图按虚拟桌面拼接各显示器，默认使用实际像素；坐标以返回图像的左上角为原点。窗口模式的焦点控件约束仅适用于窗口方法。管理员启用了应用或 URL 拒绝规则时，使用窗口接口而不开放整屏。
+建议先截图确认界面。新客户端可直接向当前焦点发送按键、文本或粘贴；按坐标操作时需要截图。截图按虚拟桌面拼接各显示器，默认使用实际像素；坐标以返回图像的左上角为原点。窗口模式的焦点控件约束仅适用于窗口方法。管理员启用了应用或 URL 拒绝规则时，使用窗口接口而不开放整屏。
 
 | 配置 | 默认 | 含义 |
 |---|---|---|
 | `binaryPath` | 自动查找 | 同时支持 `desktopLease` 与 `observedActions` 的 helper。开发时可指定当前构建的 `target/debug/lunacua-helper.exe` 的绝对路径。 |
 | `enableWrites` | `true` | 关闭时保留枚举和观察，拒绝切窗及所有键盘、指针输入。 |
-| `requestTimeoutMs` | 60000 | 单个 helper RPC 的超时，单位毫秒。 |
+| `requestTimeoutMs` | 按方法 | 单个 helper RPC 的超时，单位毫秒。桌面截图、逐字输入、粘贴及启动应用默认 15 秒，其余 `desktop_*` 请求 10 秒，其他请求 60 秒。 |
 
 ChatLuna 的 `tool:computer_run` 是唯一的用户授权入口。工具获准后，打开应用、读取窗口、输入、按键和点击均不再询问。每次工具调用是否需要确认，由 ChatLuna 的用户等级、权限规则与审批模式决定。
 

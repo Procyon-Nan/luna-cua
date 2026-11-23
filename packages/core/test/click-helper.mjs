@@ -74,6 +74,11 @@ for await (const chunk of process.stdin) {
     } else if (method === 'shell_show') {
       body = { result: null } // Windows can leave the minimized app marked foreground.
     } else if (method === 'capture_desktop') {
+      if (desktopObservation === 1 && process.env.FIXTURE_FAILED_REFRESH) {
+        delete process.env.FIXTURE_FAILED_REFRESH
+        write({id, error:{code:-32603, message:'fixture: capture failed'}})
+        continue
+      }
       body = { result: { id: String(++desktopObservation), width: 100, height: 50, originX: -200, originY: 20,
         sourceWidth: 200, sourceHeight: 100, mediaType:'image/jpeg', data:'YWJj', bytes:3 } }
     } else if (method === 'desktop_click') {
@@ -83,9 +88,10 @@ for await (const chunk of process.stdin) {
     } else if (method === 'desktop_cancel' || method === 'desktop_close') {
       events.push([method, params])
       body = { result: { ok: true, stopped: false } }
-    } else if (['desktop_move', 'desktop_scroll', 'desktop_drag', 'desktop_mouse_down', 'desktop_mouse_up',
+    } else if (['desktop_move', 'desktop_scroll', 'desktop_mouse_down', 'desktop_mouse_up',
                 'desktop_press_key', 'desktop_type_text', 'desktop_paste'].includes(method)) {
       events.push([method, params])
+      if (method === 'desktop_move' && process.env.FIXTURE_STALL_MOVE) continue
       if (method === 'desktop_move' && process.env.FIXTURE_MOVE_FAILS) {
         body = { error: { code: -32602, message: 'fixture: display changed', data: { dispatched: 'not_sent' } } }
       } else {

@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { ActionFailure, type Session } from '../session.js'
-import type { DesktopReceipt, MouseButton, Point, Screenshot } from '../types.js'
+import type { DesktopReceipt, MouseButton, Screenshot } from '../types.js'
 
 type Frame = Required<Pick<Screenshot, 'id' | 'originX' | 'originY' | 'sourceWidth' | 'sourceHeight' | 'width' | 'height'>>
 
@@ -15,15 +15,19 @@ function args(value: unknown, method: string, allowed: string[]): Record<string,
   return value as Record<string, unknown>
 }
 
-function pixel(frame: Frame, value: unknown): Point {
+function location(frame: Frame | undefined, value: unknown) {
+  if (!frame) throw new Error('Take a new desktop screenshot before selecting a pixel')
   const { x, y } = value as { x?: unknown; y?: unknown } ?? {}
   if (typeof x !== 'number' || typeof y !== 'number' || !Number.isInteger(x) || !Number.isInteger(y) ||
       x < 0 || y < 0 || x >= frame.width || y >= frame.height) {
     throw new Error('select a pixel inside the latest desktop screenshot (' + frame.width + 'x' + frame.height + ')')
   }
   return {
-    x: frame.originX + Math.floor(x * frame.sourceWidth / frame.width),
-    y: frame.originY + Math.floor(y * frame.sourceHeight / frame.height),
+    screenshotId: frame.id,
+    point: {
+      x: frame.originX + Math.floor(x * frame.sourceWidth / frame.width),
+      y: frame.originY + Math.floor(y * frame.sourceHeight / frame.height),
+    },
   }
 }
 
@@ -37,6 +41,7 @@ function delta(value: unknown): number {
 // model sees only the pixels of its most recent screenshot.
 export class DesktopClient {
   private frame?: Frame
+  private needsScreenshot = false
   private directory?: string
   private dragOwner?: string
   private closed = false
@@ -48,11 +53,18 @@ export class DesktopClient {
 
   invalidate() { this.frame = undefined }
   get dragging() { return this.dragOwner !== undefined }
+  cancelOwnedDrag(id: string) {
+    if (this.dragOwner === id) return this.cancelDrag()
+  }
 
   async screenshot(check: () => void) {
     this.assertOpen()
     this.invalidate()
-    const shot = await this.session.captureDesktop()
+    this.needsScreenshot = true
+    const shot = await this.session.captureDesktop().catch(async error => {
+      if (error?.code === -32009 && this.session.alive) await this.cancelDrag(true)
+      throw error
+    })
     check()
     this.assertOpen()
     const { id, width, height, sourceWidth, sourceHeight, originX, originY } = shot
@@ -62,6 +74,7 @@ export class DesktopClient {
     const filepath = join(this.directory, randomUUID() + '.jpg')
     writeFileSync(filepath, Buffer.from(shot.data, 'base64'), { mode: 0o600 })
     this.frame = { id, width, height, sourceWidth, sourceHeight, originX, originY }
+    this.needsScreenshot = false
     return [{ filepath, data_url: shot.url ?? 'data:image/jpeg;base64,' + shot.data, width, height }]
   }
 
@@ -79,7 +92,7 @@ export class DesktopClient {
   async input(method: string, value: unknown, owner?: string) {
     this.assertOpen()
     const frame = this.frame
-    if (!frame) throw new Error('Take a new desktop screenshot before sending input')
+    if (this.needsScreenshot && method !== 'end') throw new Error('Take a new desktop screenshot before sending input')
     if (this.dragging && this.dragOwner !== owner) throw new Error('Finish the active drag before using another input')
     if ((method === 'move_to' || method === 'end') && this.dragOwner !== owner) throw new Error('The drag is no longer active')
     let request: () => Promise<DesktopReceipt>
@@ -88,20 +101,14 @@ export class DesktopClient {
       const { click_count = 1, mouse_button = 'left' } = o
       if (click_count !== 1 && click_count !== 2 && click_count !== 3) throw new Error('click_count must be 1, 2 or 3')
       if (typeof mouse_button !== 'string' || !['left','right','middle','l','r','m'].includes(mouse_button)) throw new Error('invalid mouse_button')
-      const point = pixel(frame, o)
-      request = () => this.session.desktopClick({ point, screenshotId: frame.id, clickCount: click_count, button: mouse_button as MouseButton })
-    } else if (method === 'drag') {
-      const { path } = args(value, method, ['path'])
-      if (!Array.isArray(path) || path.length < 2) throw new Error('drag requires at least two points')
-      const points = path.map(p => pixel(frame, p))
-      request = () => this.session.desktopDrag({ path: points, screenshotId: frame.id })
+      const p = location(frame, o)
+      request = () => this.session.desktopClick({ ...p, clickCount: click_count, button: mouse_button as MouseButton })
     } else if (method === 'scroll') {
       const o = args(value, method, ['x','y','delta_x','delta_y'])
-      const point = pixel(frame, o), deltaX = delta(o.delta_x), deltaY = delta(o.delta_y)
-      request = () => this.session.desktopScroll({ point, screenshotId: frame.id, deltaX, deltaY })
+      const p = location(frame, o), deltaX = delta(o.delta_x), deltaY = delta(o.delta_y)
+      request = () => this.session.desktopScroll({ ...p, deltaX, deltaY })
     } else if (method === 'move' || method === 'move_to' || method === 'start') {
-      const point = pixel(frame, args(value, method, ['x','y']))
-      const p = { point, screenshotId: frame.id }
+      const p = location(frame, args(value, method, ['x','y']))
       if (method === 'start') this.dragOwner = owner
       request = () => method === 'start' ? this.session.desktopMouseDown(p) : this.session.desktopMove(p)
     } else if (method === 'end') {
@@ -121,7 +128,6 @@ export class DesktopClient {
       if (receipt.dispatched !== 'sent') throw new ActionFailure(new Error(method + ': ' + receipt.dispatched), receipt.dispatched === 'not_sent')
       if (method === 'end') this.dragOwner = undefined
     } catch (error) {
-      this.invalidate()
       const failure = error instanceof ActionFailure ? error : new ActionFailure(error)
       // The helper can still be executing a timed-out write. Cancellation is
       // ordered after it and releases any synthetic button left down.

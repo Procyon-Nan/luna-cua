@@ -310,11 +310,9 @@ JSON-RPC 2.0 三种：
 
 四条强制规则：
 
-1. **至少截过一次图**。一张都没有时任何输入动作 → `-32602`
-   `Take a new desktop screenshot before sending input`（Sky 原文）。
+1. **坐标操作需要桌面截图**。首次截图前可直接向当前焦点发送按键、文本或粘贴。模型客户端刷新截图失败后，须重新截图成功才能继续输入。
 2. **给了 `screenshotId` 就必须命中最近 8 张之一**，否则 → `-32602`
-   `unknown screenshotId <id>`。省略时用**最近一张**——Sky 只维护「有没有截过
-   图」这一个布尔条件，我们把「哪一张」也纳入校验。
+   `unknown screenshotId <id>`。省略时用最近一张。
 3. **坐标必须落在该截图覆盖的屏幕区域内**（`originX/originY/width/height`）
    → 否则 `-32602` `(<x>, <y>) is outside screenshot bounds`（Sky 原文）。
 4. **`clickCount` 限 1..3**，右键不支持多击。

@@ -38,6 +38,16 @@ const ledger = async session => {
   return documentText === '0' ? [] : JSON.parse(documentText)
 }
 
+test('keyboard, text and paste reach the current focus before the first screenshot', async t => {
+  const { cell: opening, session } = start()
+  const cell = await opening
+  t.after(() => cell.close())
+  await cell.run('await computer.windows(); await desktop.press_key({key:"Win+r"}); await desktop.type_text({text:"mspaint"}); await desktop.paste({text:"文字"})', signal)
+  assert.deepEqual((await ledger(session)).map(([m,p]) => [m,p.key ?? p.text]), [
+    ['desktop_press_key','Win+r'], ['desktop_type_text','mspaint'], ['desktop_paste','文字'],
+  ])
+})
+
 test('Sky desktop inputs reach the helper with physical points, wheel units and Unicode intact', async t => {
   const { cell: opening, session } = start()
   const cell = await opening
@@ -61,7 +71,6 @@ test('Sky desktop inputs reach the helper with physical points, wheel units and 
   await run('await desktop.get_screenshot(); await pen.move_to({x:27,y:14}); await pen.end()')
   const actions = (await ledger(session)).flatMap(([method, p]) => {
     switch (method) {
-      case 'desktop_drag': return [['down', p.path[0]], ...p.path.slice(1).map(point => ['move',point]), ['up']]
       case 'desktop_mouse_down': return [['down',p.point]]
       case 'desktop_move': return [['move',p.point]]
       case 'desktop_mouse_up': return [['up']]
@@ -80,14 +89,60 @@ test('Sky desktop inputs reach the helper with physical points, wheel units and 
   await assert.rejects(run('await desktop.get_screenshot()'), /closed/i)
 })
 
-test('an uncertain click cancels held input and requires a fresh screen before retry', async t => {
+test('both drag APIs complete a 241-point heart in one cell and return its screenshot', async t => {
+  const { cell: opening, session } = start()
+  const cell = await opening
+  t.after(() => cell.close())
+  const run = code => cell.run(code, signal)
+  const path = Array.from({length:241}, (_, i) => {
+    const a = i * Math.PI / 120
+    return { x:Math.round(50 + 16*Math.sin(a)**3),
+      y:Math.round(25 - 13*Math.cos(a) + 5*Math.cos(2*a) + 2*Math.cos(3*a) + Math.cos(4*a)) }
+  })
+  await run('var path=' + JSON.stringify(path) + '; await desktop.get_screenshot()')
+  for (const draw of ['await desktop.drag({path})',
+    'var h=desktop.drag_handle(); await h.start(path[0]); for (const p of path.slice(1)) await h.move_to(p); await h.end()']) {
+    const result = await run(draw + '; await nodeRepl.emitImage((await desktop.get_screenshot())[0].data_url)')
+    assert.equal(result.content.filter(b => b.type === 'file').length, 1)
+    assert.match(result.content.at(-1).text, /start: sent\ndesktop move_to: sent × 240\ndesktop end: sent/)
+  }
+  const stroke = path.map(({x,y},i) => [i ? 'desktop_move' : 'desktop_mouse_down', {x:-200+2*x,y:20+2*y}])
+  stroke.push(['desktop_mouse_up', undefined])
+  assert.deepEqual((await ledger(session)).map(([m,p]) => [m,p.point]), [...stroke,...stroke])
+})
+
+test('a timed-out desktop input cancels once and the same cell session can observe again', async t => {
+  const session = new Session({ binaryPath:process.execPath, args:[helper], requestTimeoutMs:500,
+    env:{FIXTURE_STALL_MOVE:'1'} })
+  const cell = await DesktopCell.start(session, {}, 'timeout', signal)
+  t.after(() => cell.close())
+  const run = code => cell.run(code, signal)
+  await assert.rejects(run('await desktop.get_screenshot(); await desktop.drag({path:[{x:1,y:1},{x:2,y:2}]})'), /timed out/)
+  await run('await desktop.get_screenshot(); await desktop.press_key({key:"Enter"})')
+  assert.deepEqual((await ledger(session)).map(([m])=>m), ['desktop_mouse_down','desktop_move','desktop_cancel','desktop_press_key'])
+})
+
+test('an uncertain click cancels held input without locking the keyboard or replaying the click', async t => {
   const { cell: opening, session } = start({}, { FIXTURE_PARTIAL_CLICK:'1' })
   const cell = await opening
   t.after(() => cell.close())
   const click = 'await desktop.click({x:25,y:10,click_count:2})'
   await assert.rejects(cell.run('await desktop.get_screenshot(); ' + click, signal), /possibly_sent/)
-  await assert.rejects(cell.run(click, signal), /new desktop screenshot/)
-  assert.deepEqual((await ledger(session)).map(([method]) => method), ['desktop_cancel'])
+  await cell.run('await desktop.press_key({key:"Shift"})', signal)
+  assert.deepEqual((await ledger(session)).map(([method]) => method), ['desktop_cancel','desktop_press_key'])
+})
+
+test('a failed screenshot blocks input until a successful refresh', async t => {
+  const {cell: opening, session} = start({}, {FIXTURE_FAILED_REFRESH:'1'})
+  const cell = await opening
+  t.after(() => cell.close())
+  const run = code => cell.run(code, signal)
+  await run('await desktop.get_screenshot()')
+  await assert.rejects(run('await desktop.get_screenshot()'), /capture failed/)
+  await assert.rejects(run('await desktop.press_key({key:"Shift"})'), /new desktop screenshot/)
+  await assert.rejects(run('await desktop.move({x:1,y:1})'), /new desktop screenshot/)
+  await run('await desktop.get_screenshot(); await desktop.move({x:1,y:1})')
+  assert.deepEqual((await ledger(session)).map(([m]) => m), ['desktop_move'])
 })
 
 test('a failed drag releases the held pointer and the handle cannot send a later move', async t => {
@@ -102,6 +157,25 @@ test('a failed drag releases the held pointer and the handle cannot send a later
   assert.deepEqual(methods.slice(0,2), ['desktop_mouse_down','desktop_move'])
   assert.equal(methods.length, 3)
   assert.ok(['desktop_mouse_up','desktop_cancel'].includes(methods[2]))
+})
+
+test('caught JS errors release their drag, while a rejected second handle leaves the owner active', async t => {
+  const { cell: opening, session } = start()
+  const cell = await opening
+  t.after(() => cell.close())
+  await cell.run(`
+    await desktop.get_screenshot()
+    var p = {x:2,y:3}, bad = {x:1n,y:3}, h = desktop.drag_handle()
+    await h.start(p)
+    try { await desktop.drag_handle().start(p) } catch {}
+    await h.move_to(p)
+    try { await h.move_to(bad) } catch {}
+    try { await desktop.drag({path:[p,bad]}) } catch {}
+    await desktop.press_key({key:'Shift'})
+  `, signal)
+  assert.deepEqual((await ledger(session)).map(([m]) => m), [
+    'desktop_mouse_down','desktop_move','desktop_cancel','desktop_mouse_down','desktop_cancel','desktop_press_key',
+  ])
 })
 
 test('two windows and JS bindings persist across tool calls; image, dispatch and read-back use the wire', async t => {

@@ -68,14 +68,10 @@ test('a closed worker drops a late host response without dispatching subsequent 
   assert.deepEqual(calls, ['windows'])
 })
 
-test('rejects oversized cells, unavailable promise continuations and excessive host calls', async t => {
-  let calls = 0
-  const run = await make(t, () => { calls++ })
+test('rejects oversized cells and unavailable promise continuations', async t => {
+  const run = await make(t, () => assert.fail('unexpected host call'))
   await assert.rejects(run(' '.repeat(65537)), /64 KiB/)
   await assert.rejects(run('await new Promise(() => {})'), /unresolved/)
-  const flood = await make(t, () => { calls++ })
-  await assert.rejects(flood('while(true) show(1)'), /call limit/)
-  assert.equal(calls, 128)
 })
 
 test('a cell can wait for a window transition; detached timers cannot act in the next cell', async t => {

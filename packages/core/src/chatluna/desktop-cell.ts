@@ -134,6 +134,11 @@ export class DesktopCell {
   async run(code: string, signal: AbortSignal): Promise<Result> {
     const content: Block[] = []
     const receipts: string[] = []
+    let lastReceipt = '', repetitions = 0
+    const record = (message: string) => {
+      if (lastReceipt === message) receipts[receipts.length - 1] = message + ' × ' + ++repetitions
+      else { receipts.push(message); lastReceipt = message; repetitions = 1 }
+    }
     let textLeft = 32_768, imageLeft = 8 * 1024 * 1024, filesLeft = 4
     let inputInFlight: string | undefined
     const check = () => {
@@ -158,6 +163,7 @@ export class DesktopCell {
       check()
       const keyboard = method === 'type' || method === 'press'
       try {
+        if (method === 'cancelDrag' && typeof ref === 'string') { await this.desktop.cancelOwnedDrag(ref); return null }
         if (method === 'show') { print(ref); return null }
         if (method === 'windows') {
           const current = await this.session.windowSnapshot()
@@ -181,12 +187,12 @@ export class DesktopCell {
             this.desktop.invalidate()
             inputInFlight = method
             await this.session.showDesktop()
-            receipts.push('show desktop requested')
+            record('show desktop requested')
           } else {
             if (typeof ref !== 'string') throw new Error('missing desktop method')
             inputInFlight = 'desktop ' + ref
             await this.desktop.input(ref, arg, typeof owner === 'string' ? owner : undefined)
-            receipts.push(inputInFlight + ': sent')
+            record(inputInFlight + ': sent')
           }
           this.views.clear()
           this.foreground = desktopMode
@@ -208,14 +214,14 @@ export class DesktopCell {
               // An old focused flag cannot authorize taking focus back from another window.
               this.updateWindows(await this.session.windowSnapshot())
               this.foregroundForInput()
-              receipts.push('already foreground: ' + w.windowId)
+              record('already foreground: ' + w.windowId)
               return null
             }
             this.desktop.invalidate()
             inputInFlight = 'activate'
             await w.activate(expected)
             this.foreground = w.windowId
-            receipts.push('activated: ' + w.windowId)
+            record('activated: ' + w.windowId)
             return null
           }
           const view = await w.observe(options(arg))
@@ -242,11 +248,11 @@ export class DesktopCell {
         const receipt = await applyViewAction(view, method, arg)
         if (method === 'click') this.afterClick(receipt)
         else if (receipt.foregroundChanged || (keyboard && receipt.dispatched === 'possibly_sent')) this.foreground = null
-        receipts.push(method + ': ' + describeReceipt(receipt))
+        record(method + ': ' + describeReceipt(receipt))
         return receipt
       } catch (error) {
-        if (method === 'desktop' || method === 'desktopInput') await this.desktop.cancelDrag()
-        if (error instanceof ActionFailure) receipts.push(method + ': ' + error.dispatched)
+        if (method === 'desktop' || (method === 'desktopInput' && owner === undefined)) await this.desktop.cancelDrag()
+        if (error instanceof ActionFailure) record((inputInFlight ?? method) + ': ' + error.dispatched)
         const data = (error as { data?: { kind?: string } } | null)?.data
         if (data?.kind === 'foreground_changed' || data?.kind === 'keyboard_focus_changed' ||
             ((keyboard || method === 'click' || method === 'showDesktop') &&
@@ -265,7 +271,7 @@ export class DesktopCell {
       // A failed cell must not leave the user's button held between tool calls.
       await this.desktop.cancelDrag()
       // Preserve completed dispatch evidence even when a later line of JS fails.
-      if (inputInFlight) receipts.push(inputInFlight + ': possibly_sent; observe before further input')
+      if (inputInFlight) record(inputInFlight + ': possibly_sent; observe before further input')
       if (!receipts.length) throw error
       throw new Error(String(error) + '\n' + receipts.join('\n'), { cause: error })
     }

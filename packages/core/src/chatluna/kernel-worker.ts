@@ -94,13 +94,31 @@ const setup = `
   delete globalThis.jpegBytes
   const input = method => async value => { call('desktopInput', method, [value]) }
   let nextDrag = 0
+  function withDrag(id, action) {
+    try { return action() }
+    catch (error) {
+      // Guest getters and argument serialization can fail before the host sees a move.
+      call('cancelDrag', id, [])
+      throw error
+    }
+  }
   defineProperty(globalThis, 'desktop', { value: freeze({
     target: 'windows_desktop',
     get_screenshot: async () => call('desktop', null, []).map(shot => {
       let bytes
       return freeze({ ...shot, get bytes() { return bytes ??= new Bytes(decode(shot.data_url)) } })
     }),
-    click: input('click'), move: input('move'), scroll: input('scroll'), drag: input('drag'),
+    click: input('click'), move: input('move'), scroll: input('scroll'),
+    async drag({path}) {
+      if (!Array.isArray(path) || path.length < 2) throw new hostError('drag requires at least two points')
+      const [first, ...rest] = path
+      const id = String(++nextDrag)
+      withDrag(id, () => {
+        call('desktopInput', 'start', [first, id])
+        for (const point of rest) call('desktopInput', 'move_to', [point, id])
+        call('desktopInput', 'end', [null, id])
+      })
+    },
     type_text: input('type_text'), press_key: input('press_key'), paste: input('paste'),
     drag_handle() {
       const id = String(++nextDrag)
@@ -109,7 +127,7 @@ const setup = `
         return async point => {
           if (state !== expected) throw new hostError('drag handle ' + method + ' is not available in state ' + state)
           state = next
-          try { call('desktopInput', method, [point, id]) }
+          try { withDrag(id, () => call('desktopInput', method, [point, id])) }
           catch (error) { state = 'ended'; throw error }
         }
       }
@@ -150,7 +168,7 @@ function describe(handle: QuickJSHandle, scope: Scope) {
 function run(source: string, scope: Scope) {
   const result = scope.manage(ctx.evalCode(source, 'computer-cell.js', ASYNC_GLOBAL))
   if (result.error) return { error: describe(result.error, scope) }
-  for (let jobs = 0; ; jobs++) {
+  for (;;) {
     const state = ctx.getPromiseState(result.value)
     if (state.type === 'rejected') {
       return { error: describe(scope.manage(state.error), scope) }
@@ -159,7 +177,6 @@ function run(source: string, scope: Scope) {
       state.value.dispose()
       return {}
     }
-    if (jobs === 4096) return { fatal: true, error: { message: 'Cell exceeded its promise job limit' } }
     const job = rt.executePendingJobs(1)
     if (job.error) return { fatal: true, error: describe(scope.manage(job.error), scope) }
     if (!job.value) {

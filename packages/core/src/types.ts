@@ -395,10 +395,7 @@ export interface Point {
 /** 桌面级坐标动作的公共参数。 */
 export interface DesktopPointParams {
   point: Point
-  /**
-   * 来自 `captureDesktop` 的 `id`。省略时用最近一张桌面截图——Sky 的客户端
-   * 就是这么做的：它只维护「有没有截过图」这一个布尔前置条件。
-   */
+  /** 来自 `captureDesktop` 的 `id`，省略时使用最近一张桌面截图。 */
   screenshotId?: string
   button?: MouseButton
   clickCount?: number

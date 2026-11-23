@@ -61,12 +61,12 @@ export class Transport extends EventEmitter {
   private readonly pending = new Map<number, PendingRequest>()
   private interrupted = false
   private closed = false
-  private readonly requestTimeoutMs: number
+  private readonly requestTimeoutMs?: number
   private stderrTail = ''
 
   constructor(options: TransportOptions) {
     super()
-    this.requestTimeoutMs = options.requestTimeoutMs ?? 60_000
+    this.requestTimeoutMs = options.requestTimeoutMs
 
     const args = [...(options.args ?? [])]
     if (options.parentPid !== undefined) {
@@ -143,7 +143,10 @@ export class Transport extends EventEmitter {
 
     return new Promise<T>((resolve, reject) => {
       const entry: PendingRequest = { resolve: resolve as (v: unknown) => void, reject }
-      const effective = timeoutMs ?? this.requestTimeoutMs
+      const effective = timeoutMs ?? this.requestTimeoutMs ?? (
+        ['capture_desktop', 'desktop_type_text', 'desktop_paste', 'launch_app'].includes(method) ? 15_000 :
+        method.startsWith('desktop_') ? 10_000 : 60_000
+      )
       if (effective > 0) {
         entry.timer = setTimeout(() => {
           // 超时不代表动作没发生。helper 侧的回执可能还在路上，

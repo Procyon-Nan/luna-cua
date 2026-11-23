@@ -2,7 +2,7 @@ import { once } from 'node:events'
 import { Worker } from 'node:worker_threads'
 
 type Invoke = (method: string, args: unknown[]) => Promise<unknown>
-type Active = { invoke: Invoke; finish: (error?: Error) => void; calls: number }
+type Active = { invoke: Invoke; finish: (error?: Error) => void }
 
 // Each turn gets its own QuickJS heap; Node and the desktop live outside it.
 export class ComputerKernel {
@@ -34,7 +34,6 @@ export class ComputerKernel {
         const cell = kernel.active
         if (!cell) return
         if (msg.type === 'call') {
-          if (++cell.calls > 128) return kernel.close(new Error('Host call limit exceeded'))
           void kernel.reply(cell, msg.method, msg.ref, msg.json)
         } else if (msg.type === 'end') {
           const error = msg.error && Object.assign(new Error(msg.error.message), msg.error)
@@ -59,7 +58,7 @@ export class ComputerKernel {
       const abort = () => this.close(new Error('Computer cell aborted', { cause: signal.reason }))
       const timer = setTimeout(() => this.close(new Error('Computer cell timed out')), 30_000)
       signal.addEventListener('abort', abort, { once: true })
-      this.active = { invoke, calls: 0, finish: error => {
+      this.active = { invoke, finish: error => {
         clearTimeout(timer)
         signal.removeEventListener('abort', abort)
         this.active = undefined
