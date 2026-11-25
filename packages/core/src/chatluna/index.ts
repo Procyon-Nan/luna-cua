@@ -4,7 +4,7 @@ import { defineTool } from '@chatluna/tool'
 import type { Context } from 'cordis'
 import Schema from 'schemastery'
 
-import type { DispatchEvent } from '../types.js'
+import type { CursorStyle, DispatchEvent } from '../types.js'
 import { DesktopCell, type ChatlunaConfig } from './desktop-cell.js'
 import { DesktopTurns } from './turns.js'
 
@@ -23,6 +23,11 @@ export const Config: Schema<ChatlunaConfig> = Schema.object({
   mode: Schema.union(['window', 'desktop'] as const).default('window').description('Windows 操作模式：按窗口操作，或使用整桌面截图与键鼠。'),
   binaryPath: Schema.string().description('本机 lunacua-helper 可执行文件的路径。'),
   enableWrites: Schema.boolean().default(true).description('允许启动应用、激活窗口及发送输入。'),
+  cursorStyle: Schema.union<Schema<CursorStyle>>([
+    Schema.const<CursorStyle>('hidden').description('隐藏'),
+    Schema.const<CursorStyle>('system').description('系统光标'),
+    Schema.const<CursorStyle>('highlight').description('醒目标记'),
+  ]).default('hidden').description('模型截图中的光标样式，对窗口和全桌面模式均生效。醒目标记突出实际指针位置。'),
   requestTimeoutMs: Schema.natural().description('单次 helper 协议请求的超时，单位毫秒。'),
 })
 
@@ -40,7 +45,8 @@ const guidance = {
   desktop: [
     'Windows full desktop (desktop): use screenshots, keyboard and pointer input. The host provides the client; reuse it across calls. Before acting, inspect the current desktop: var screen=async()=>{const [s]=await desktop.get_screenshot();await nodeRepl.emitImage(s.data_url)}; await screen().',
     'Coordinates are pixels relative to the latest screenshot, which combines the visible monitors. Take a new screenshot after a display layout change. Input goes to the current focus. If the application is still updating, inspect the visible result before continuing.',
-    'Use desktop.click({x,y,click_count:2}) for a double-click (omit click_count for a single click), desktop.move({x,y}) for hover, and desktop.scroll({x,y,delta_x,delta_y}) to scroll (120 per notch). The cursor stays where you move it. Await each action.',
+    'Aim for the center of the visible target. To double-click and see the result: await desktop.click({x,y,click_count:2}); await screen(). Omit click_count for a single click. If the expected change is absent, locate the target again in the new screenshot before retrying; a sent receipt only confirms input dispatch.',
+    'Use desktop.move({x,y}) for hover and desktop.scroll({x,y,delta_x,delta_y}) to scroll (120 per notch). The cursor stays where you move it. Await each action.',
     'Use desktop.drag({path}) for a stroke through screenshot pixels. To inspect during a drag, use var h=desktop.drag_handle(); await h.start({x,y}); await h.move_to({x,y}); await h.end() when finished.',
     'Use desktop.press_key({key}) for a key or a plus-separated chord, desktop.type_text({text}) to type, and desktop.paste({text}) to paste via the clipboard. Close the desktop client with await desktop.close() when finished. On physical Escape, a closed session or failed cleanup, stop and report it.',
   ],
@@ -71,6 +77,9 @@ export function apply(ctx: Context, config: ChatlunaConfig = {}) {
     description: [
       'Run JavaScript for local computer interaction. Bindings persist across calls in this turn. Use nodeRepl.write(value) for text output.',
       ...guidance[mode],
+      ...(config.cursorStyle === 'highlight' ? [
+        'Your stationary pointer appears as a small red arrow pointing up-left, with a solid black outline and blue glow. Only its upper-left tip marks the click position. Click the center of the visible target directly in screenshot pixels; the arrow body or glow can overlap an icon even when the tip is outside it.',
+      ] : []),
     ].join('\n'),
     args: ToolSchema.args({ code: ToolSchema.string().required().description('JavaScript desktop cell') }),
     traits,

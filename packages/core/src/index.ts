@@ -1,13 +1,4 @@
-/**
- * luna-cua 的 TypeScript 侧。
- *
- * 三个产物共用这一层：
- * - LivingFairy 插件用 `ComputerUseService` 驱动 helper
- * - ChatLuna 工具用 `createTools` 生成注册项
- * - 桌宠用 `onDispatch` 接收派发事件
- *
- * 这一层不含任何 UI 或 ChatLuna 依赖——协议、会话、工具定义都是纯 TypeScript。
- */
+/** 独立 SDK 入口。LivingFairy 通过 @lunacua/core/chatluna 注册 computer_run。 */
 
 export * from './types.js'
 export { Transport, type TransportOptions } from './transport.js'

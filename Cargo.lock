@@ -33,7 +33,6 @@ name = "lunacua-overlay"
 version = "0.1.0"
 dependencies = [
  "lunacua-native",
- "serde",
  "serde_json",
  "windows",
 ]

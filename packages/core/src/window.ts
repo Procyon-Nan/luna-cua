@@ -1,5 +1,5 @@
 import type { Session } from './session.js'
-import type { ClickParams, Observation, Point, Receipt, WindowSummary } from './types.js'
+import type { ClickParams, CursorStyle, Observation, Point, Receipt, WindowSummary } from './types.js'
 import { ActionFailure, ClickFailure } from './click-failure.js'
 
 export interface ViewOptions {
@@ -7,6 +7,7 @@ export interface ViewOptions {
   screenshot?: boolean
   documentText?: boolean
   maxWidth?: number
+  cursorStyle?: CursorStyle
 }
 
 export type ViewClick = ({ element: string } | Point) & { clickCount?: 1 | 2; expectApp?: string }
@@ -48,12 +49,12 @@ export function bindWindow(
       assertCurrent()
       await session.activateWindow(windowId, expectedForeground)
     },
-    async observe({ tree = false, screenshot = true, documentText, maxWidth }: ViewOptions = {}) {
+    async observe({ tree = false, screenshot = true, documentText, maxWidth, cursorStyle }: ViewOptions = {}) {
       assertCurrent()
       if (!tree && !screenshot) throw new Error('select a screenshot, a tree, or both')
       const version = revision()
       const observation = await session.observe({
-        windowId, includeTree: tree, includeScreenshot: screenshot, includeDocumentText: documentText, maxWidth,
+        windowId, includeTree: tree, includeScreenshot: screenshot, includeDocumentText: documentText, maxWidth, cursorStyle,
       })
       assertCurrent()
       if (windowId !== observation.window.windowId) throw new Error('helper returned a different window')

@@ -1,14 +1,12 @@
 //! helper 侧的覆盖层控制端。
 //!
 //! 覆盖层是独立进程：helper 拉起它，通过 stdin 下行指令，从 stdout 读事件。
-//! 渲染失败由覆盖层自己内部重建；helper 只在收到 `Recreated` 时重发最近一帧
-//! 状态。真正不可恢复时覆盖层退出，helper 把覆盖层标记为不可用——**指针消失
-//! 不应该让整个 computer-use 会话失败**。
+//! 渲染资源由覆盖层自行重建并重画；helper 读取就绪状态和故障通知。
 
 use std::io::{BufReader, Read, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::protocol::{Command as OverlayCommand, Event, Pulse};
@@ -21,24 +19,6 @@ pub struct Overlay {
     stdin: ChildStdin,
     ready: Arc<AtomicBool>,
     child: Child,
-    /// 最近一次下发的内容，重建后原样重发。
-    last: SharedSnapshot,
-    /// 覆盖层进程的 pid，用于诊断。
-    pid: u32,
-}
-
-
-type SharedSnapshot = Arc<Mutex<Snapshot>>;
-
-/// 需要重发的那部分状态：尺寸、光标、状态条。
-#[derive(Default, Clone)]
-struct Snapshot {
-    origin_x: i32,
-    origin_y: i32,
-    width: u32,
-    height: u32,
-    cursor: Option<(i32, i32, bool)>,
-    pill: Option<String>,
 }
 
 impl Overlay {
@@ -61,18 +41,14 @@ impl Overlay {
         let stdout = child.stdout.take().ok_or("overlay stdout unavailable")?;
 
         let ready = Arc::new(AtomicBool::new(false));
-        let last: SharedSnapshot = Arc::new(Mutex::new(Snapshot::default()));
-        start_event_reader(stdout, ready.clone(), last.clone());
+        start_event_reader(stdout, ready.clone());
 
         let overlay = Overlay {
             stdin,
             ready: ready.clone(),
             child,
-            last,
-            pid,
         };
 
-        // 等 ready：超时不杀进程，只是标记不可用——覆盖层可能仍在初始化。
         let started = Instant::now();
         while started.elapsed() < READY_TIMEOUT {
             if ready.load(Ordering::Relaxed) {
@@ -84,7 +60,7 @@ impl Overlay {
     }
 
     pub fn pid(&self) -> u32 {
-        self.pid
+        self.child.id()
     }
 
     pub fn is_ready(&self) -> bool {
@@ -93,13 +69,6 @@ impl Overlay {
 
     /// 按虚拟桌面尺寸重建。窗口尺寸变化时必须重新下发。
     pub fn resize(&mut self, origin_x: i32, origin_y: i32, width: u32, height: u32) -> Result<(), String> {
-        {
-            let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
-            last.origin_x = origin_x;
-            last.origin_y = origin_y;
-            last.width = width;
-            last.height = height;
-        }
         self.send(&OverlayCommand::Resize {
             origin_x,
             origin_y,
@@ -110,10 +79,6 @@ impl Overlay {
 
     /// 移动光标。`pulse` 非空时画一次点击波纹。
     pub fn cursor(&mut self, x: i32, y: i32, pressed: bool, pulse: Option<Pulse>) -> Result<(), String> {
-        {
-            let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
-            last.cursor = Some((x, y, pressed));
-        }
         self.send(&OverlayCommand::Cursor {
             x,
             y,
@@ -124,40 +89,9 @@ impl Overlay {
 
     /// 设置状态条文本。`None` 隐藏。
     pub fn pill(&mut self, text: Option<&str>) -> Result<(), String> {
-        {
-            let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
-            last.pill = text.map(str::to_string);
-        }
         self.send(&OverlayCommand::Pill {
             text: text.map(str::to_string),
         })
-    }
-
-    /// 把最后一次下发的状态整体重发。覆盖层重建后必须调用。
-    pub fn resend(&mut self) -> Result<(), String> {
-        let snapshot = self.last.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        if snapshot.width > 0 && snapshot.height > 0 {
-            self.send(&OverlayCommand::Resize {
-                origin_x: snapshot.origin_x,
-                origin_y: snapshot.origin_y,
-                width: snapshot.width,
-                height: snapshot.height,
-            })?;
-        }
-        if let Some((x, y, pressed)) = snapshot.cursor {
-            self.send(&OverlayCommand::Cursor {
-                x,
-                y,
-                pressed,
-                pulse: None,
-            })?;
-        }
-        if snapshot.pill.is_some() {
-            self.send(&OverlayCommand::Pill {
-                text: snapshot.pill,
-            })?;
-        }
-        Ok(())
     }
 
     fn send(&mut self, command: &OverlayCommand) -> Result<(), String> {
@@ -191,28 +125,25 @@ impl Drop for Overlay {
     }
 }
 
-/// 读线程：把 `Recreated` 转成「重发状态」，其他事件写日志。
+/// 读线程更新就绪状态，记录重建和故障通知。
 fn start_event_reader(
     stdout: std::process::ChildStdout,
     ready: Arc<AtomicBool>,
-    _last: SharedSnapshot,
 ) {
     std::thread::spawn(move || {
         let mut reader = BufReader::new(stdout);
         loop {
             let mut prefix = [0u8; 4];
             if reader.read_exact(&mut prefix).is_err() {
-                ready.store(false, Ordering::Relaxed);
-                return;
+                break;
             }
             let len = u32::from_le_bytes(prefix) as usize;
             if len > 1 << 20 {
-                return;
+                break;
             }
             let mut payload = vec![0u8; len];
             if reader.read_exact(&mut payload).is_err() {
-                ready.store(false, Ordering::Relaxed);
-                return;
+                break;
             }
             match serde_json::from_slice::<Event>(&payload) {
                 Ok(Event::Ready { .. }) => ready.store(true, Ordering::Relaxed),
@@ -221,14 +152,14 @@ fn start_event_reader(
                 }
                 Ok(Event::Failed { reason }) => {
                     eprintln!("lunacua-helper: overlay failed: {reason}");
-                    ready.store(false, Ordering::Relaxed);
-                    return;
+                    break;
                 }
                 Err(e) => {
                     eprintln!("lunacua-helper: overlay sent an unreadable event: {e}");
                 }
             }
         }
+        ready.store(false, Ordering::Relaxed);
     });
 }
 

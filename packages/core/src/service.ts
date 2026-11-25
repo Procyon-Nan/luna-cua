@@ -13,14 +13,11 @@ import { Session } from './session.js'
 import { resolveHelperPath } from './locate.js'
 import type {
   AppSummary,
-  Audio,
   AudioParams,
-  Bounds,
   ClickParams,
   DesktopCaptureParams,
   DesktopDragParams,
   DesktopPointerParams,
-  DesktopReceipt,
   DispatchEvent,
   DragHandle,
   DragParams,
@@ -32,97 +29,24 @@ import type {
   PasteParams,
   Policy,
   PolicyState,
-  Receipt,
-  Screenshot,
   ScrollParams,
   SetValueParams,
   Stability,
   TypeParams,
+  WaitParams,
   WindowSummary,
 } from './types.js'
 
-/** 工具调用需要的动作子集。显式列出而不是转发整个 Session。 */
-export interface ComputerUseActions {
-  listWindows(): Promise<WindowSummary[]>
-  listApps(): Promise<AppSummary[]>
-  launchApp(app: string): Promise<LaunchReceipt>
-  activateWindow(windowId: string): Promise<void>
-  getPolicy(): Promise<PolicyState>
-  setPolicy(policy: Policy): Promise<PolicyState>
-  approveApp(
-    app: string,
-    persistent?: boolean,
-  ): Promise<{ app: string; persistent: boolean; downgraded: boolean }>
-  startTurn(turnId?: string): Promise<{ turnId: string; epoch: number }>
-  endTurn(): Promise<{ ok: true; wasActive: boolean }>
-  observe(params: ObserveParams): Promise<Observation>
-  waitForStable(params: {
-    windowId: string
-    timeoutMs?: number
-    stableSamples?: number
-  }): Promise<Stability>
-  click(params: ClickParams): Promise<Receipt>
-  typeText(params: TypeParams): Promise<Receipt>
-  pressKey(params: KeyParams): Promise<Receipt>
-  scroll(params: ScrollParams): Promise<Receipt>
-  setValue(params: SetValueParams): Promise<Receipt>
-  drag(params: DragParams): Promise<Receipt>
-  paste(params: PasteParams): Promise<Receipt>
-  startAudioRecording(params?: AudioParams): Promise<{
-    recording: boolean
-    maxDurationMs: number
-  }>
-  stopAudioRecording(): Promise<Audio>
-  captureDesktop(
-    params?: DesktopCaptureParams,
-  ): Promise<Screenshot>
-  suppressSystemCursor(): Promise<{ suppressed: boolean; childPid?: number }>
-  restoreSystemCursor(): Promise<{ suppressed: boolean }>
-  startOverlay(): Promise<{
-    overlay: boolean
-    pid: number
-    bounds: Bounds
-  }>
-  stopOverlay(): Promise<{ overlay: boolean }>
-  overlayCursor(params: {
-    x: number
-    y: number
-    pressed?: boolean
-    pulse?: boolean
-  }): Promise<{ overlay: boolean; x: number; y: number }>
-  overlayPill(params?: {
-    text?: string
-  }): Promise<{ overlay: boolean; visible: boolean }>
-  desktopClick(
-    params: DesktopPointerParams,
-  ): Promise<DesktopReceipt>
-  desktopMove(
-    params: DesktopPointerParams,
-  ): Promise<DesktopReceipt>
-  desktopScroll(
-    params: DesktopPointerParams & {
-      deltaX?: number
-      deltaY?: number
-    },
-  ): Promise<DesktopReceipt>
-  desktopDrag(
-    params: DesktopDragParams,
-  ): Promise<DesktopReceipt>
-  desktopMouseDown(
-    params: DesktopPointerParams,
-  ): Promise<DesktopReceipt>
-  desktopMouseUp(params?: {
-    button?: MouseButton
-  }): Promise<DesktopReceipt>
-  desktopTypeText(params: { text: string }): Promise<DesktopReceipt>
-  desktopPressKey(params: { key: string }): Promise<DesktopReceipt>
-  desktopPaste(params: { text: string }): Promise<DesktopReceipt>
-  desktopCancel(): Promise<{ ok: boolean }>
-  desktopClose(): Promise<{ ok: boolean; stopped: boolean }>
-  desktopDragHandle(
-    button?: MouseButton,
-  ): DragHandle
-}
+/** 工具可调用的公开动作；进程生命周期由服务单独管理。 */
+export interface ComputerUseActions extends Pick<ComputerUseService,
+  | 'listWindows' | 'listApps' | 'launchApp' | 'activateWindow'
+  | 'getPolicy' | 'setPolicy' | 'approveApp' | 'startTurn' | 'endTurn'
+  | 'observe' | 'waitForStable' | 'click' | 'typeText' | 'pressKey' | 'scroll' | 'setValue' | 'drag' | 'paste'
+  | 'startAudioRecording' | 'stopAudioRecording' | 'captureDesktop' | 'suppressSystemCursor' | 'restoreSystemCursor'
+  | 'startOverlay' | 'stopOverlay' | 'overlayCursor' | 'overlayPill'
+  | 'desktopClick' | 'desktopMove' | 'desktopScroll' | 'desktopDrag' | 'desktopMouseDown' | 'desktopMouseUp'
+  | 'desktopTypeText' | 'desktopPressKey' | 'desktopPaste' | 'desktopCancel' | 'desktopClose' | 'desktopDragHandle'
+> {}
 
 export interface ComputerUseServiceOptions {
   /** helper 路径。省略时按 `resolveHelperPath` 查找。 */
@@ -135,16 +59,13 @@ export interface ComputerUseServiceOptions {
   requestTimeoutMs?: number
 }
 
-export class ComputerUseService implements ComputerUseActions {
-  private readonly options: ComputerUseServiceOptions
+export class ComputerUseService {
   private session: Session | null = null
   /** 串行化用的队列尾。每次调用接在上一次之后。 */
   private queue: Promise<unknown> = Promise.resolve()
   private disposed = false
 
-  constructor(options: ComputerUseServiceOptions = {}) {
-    this.options = options
-  }
+  constructor(private readonly options: ComputerUseServiceOptions = {}) {}
 
   get epoch(): number | null {
     return this.session?.epoch ?? null
@@ -275,11 +196,7 @@ export class ComputerUseService implements ComputerUseActions {
     return this.run((s) => s.observe(params))
   }
 
-  waitForStable(params: {
-    windowId: string
-    timeoutMs?: number
-    stableSamples?: number
-  }): Promise<Stability> {
+  waitForStable(params: WaitParams): Promise<Stability> {
     return this.run((s) => s.waitForStable(params))
   }
 
@@ -400,17 +317,17 @@ export class ComputerUseService implements ComputerUseActions {
    * 拖拽句柄。状态机放在这里而不是 `Session` 上：每次调用都要经过 `run()`
    * 的会话保障与串行化，否则句柄会在 helper 重启后继续往死进程发请求。
    */
-  desktopDragHandle(button: MouseButton = 'left') {
-    let state: 'idle' | 'dragging' | 'ended' = 'idle'
+  desktopDragHandle(button: MouseButton = 'left'): DragHandle {
+    let state: 'idle' | 'starting' | 'dragging' | 'ended' = 'idle'
     return {
-      start: async (point: { x: number; y: number }) => {
+      start: async point => {
         if (state !== 'idle') throw new Error('drag handle can only be started once')
-        state = 'starting' as 'idle'
+        state = 'starting'
         const receipt = await this.desktopMouseDown({ point, button })
         state = 'dragging'
         return receipt
       },
-      move_to: async (point: { x: number; y: number }) => {
+      move_to: async point => {
         if (state !== 'dragging') throw new Error('drag handle must be started before moving')
         return this.desktopMove({ point, button })
       },

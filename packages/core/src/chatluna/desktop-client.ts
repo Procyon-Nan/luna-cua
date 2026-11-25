@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { ActionFailure, type Session } from '../session.js'
-import type { DesktopReceipt, MouseButton } from '../types.js'
+import type { CursorStyle, DesktopReceipt, MouseButton } from '../types.js'
 
 function args(value: unknown, method: string, allowed: string[]): Record<string, unknown> {
   if (!value || typeof value !== 'object' || Array.isArray(value) ||
@@ -40,10 +40,10 @@ export class DesktopClient {
     if (this.dragOwner === id) return this.cancelDrag()
   }
 
-  async screenshot(check: () => void) {
+  async screenshot(cursorStyle: CursorStyle, check: () => void) {
     this.assertOpen()
     this.needsScreenshot = true
-    const shot = await this.session.captureDesktop().catch(async error => {
+    const shot = await this.session.captureDesktop({ cursorStyle }).catch(async error => {
       if (error?.code === -32009 && this.session.alive) await this.cancelDrag(true)
       throw error
     })

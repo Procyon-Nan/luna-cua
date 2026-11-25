@@ -47,7 +47,7 @@ if (target) {
 }
 ```
 
-观察选项包括 `tree`、`screenshot`、`documentText`、`maxWidth`。截图默认开启；只取树时传 `{tree:true,screenshot:false}`。窗口截图自动随 `observe()` 所在的工具调用返回。`show(view)` 可另外输出窗口、树和正文等文本信息，不会重复附图。回合结束、失败、取消或插件卸载时回收环境与 helper。另一个使用新版 helper 的进程争用桌面时立即收到 `desktop_busy`。
+观察选项包括 `tree`、`screenshot`、`documentText`。截图以原始像素返回，默认开启；只取树时传 `{tree:true,screenshot:false}`。窗口截图自动随 `observe()` 所在的工具调用返回。`show(view)` 可另外输出窗口、树和正文等文本信息，不会重复附图。回合结束、失败、取消或插件卸载时回收环境与 helper。另一个使用新版 helper 的进程争用桌面时立即收到 `desktop_busy`。
 
 窗口仍在打开时，刷新目录并按原 ID 取窗口，无需再次启动。目录保存在脚本变量中；名称不唯一时，只输出匹配项的名称和 ID。需要区分同一应用的多个窗口时，按窗口标题选择。`computer.windows()` 用于查看当前打开的窗口，或重新定位已知窗口。
 
@@ -69,6 +69,7 @@ Windows 整桌面的操作与原版 Sky 使用相同的方法和参数：
 | 配置 | 默认 | 含义 |
 |---|---|---|
 | `mode` | `window` | `window` 与 `desktop` 互斥。若策略禁止全桌面，使用它会报错；管理员可改用窗口模式。 |
+| `cursorStyle` | `hidden` | 两种模式共用。截图可隐藏光标、显示系统光标（`system`）或用箭尖标出静止指针的位置（`highlight`）。 |
 | `binaryPath` | 自动查找 | 可指定当前构建的 `target/debug/lunacua-helper.exe` 的绝对路径。 |
 | `enableWrites` | `true` | 关闭时保留当前模式的观察能力，拒绝启动应用、切窗及键盘、指针输入。 |
 | `requestTimeoutMs` | 按方法 | 单个 helper RPC 的超时，单位毫秒。桌面截图、逐字输入、粘贴及启动应用默认 15 秒，其余 `desktop_*` 请求 10 秒，其他请求 60 秒。 |

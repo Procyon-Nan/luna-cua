@@ -39,6 +39,11 @@ for await (const chunk of process.stdin) {
     if (buffered.length < 4 + size) break
     const { id, method, params } = JSON.parse(buffered.subarray(4, 4 + size))
     buffered = buffered.subarray(4 + size)
+    if (process.env.FIXTURE_CURSOR_STYLE && (method === 'capture_desktop' || method === 'observe') &&
+        (params.cursorStyle !== process.env.FIXTURE_CURSOR_STYLE || (method === 'observe' && params.maxWidth !== 0))) {
+      write({ id, error: { code: -32602, message: 'unexpected cursor style or screenshot resolution' } })
+      continue
+    }
     let body
     if (method === 'click' && params.observationId === 'v') {
       if (foreground !== observedWindow) {

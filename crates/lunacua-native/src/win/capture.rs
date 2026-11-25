@@ -25,7 +25,7 @@ use windows::Win32::Foundation::{GetLastError, HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, D3D11_BIND_FLAG,
-    D3D11_CPU_ACCESS_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_SDK_VERSION,
+    D3D11_CPU_ACCESS_READ, D3D11_CPU_ACCESS_WRITE, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ_WRITE, D3D11_SDK_VERSION,
     D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
@@ -36,14 +36,14 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::Graphics::Imaging::{
     IWICBitmapClipper, IWICBitmapEncoder, IWICBitmapFrameEncode, IWICBitmapScaler,
-    IWICBitmapSource, IWICFormatConverter, IWICImagingFactory, IWICStream,
+    IWICBitmapSource, IWICFormatConverter, IWICImagingFactory,
     WICBitmapDitherTypeNone, WICBitmapEncoderNoCache, WICBitmapInterpolationModeFant,
     WICBitmapPaletteTypeCustom, WICRect, CLSID_WICImagingFactory, GUID_ContainerFormatJpeg,
     GUID_WICPixelFormat24bppBGR, GUID_WICPixelFormat32bppBGR,
 };
-use windows::Win32::System::Com::StructuredStorage::PROPBAG2;
+use windows::Win32::System::Com::StructuredStorage::{CreateStreamOnHGlobal, PROPBAG2};
 use windows::Win32::System::Com::{
-    CoCreateInstance, IStream, CLSCTX_INPROC_SERVER, STREAM_SEEK_CUR, STREAM_SEEK_SET,
+    CoCreateInstance, CLSCTX_INPROC_SERVER, STREAM_SEEK_END, STREAM_SEEK_SET,
 };
 use windows::Win32::System::Variant::{VARENUM, VARIANT, VT_R4};
 use windows::Win32::System::WinRT::Direct3D11::{
@@ -53,6 +53,22 @@ use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemIntero
 
 use crate::error::{Error, Result};
 use crate::win::window::{window_bounds, Rect};
+use crate::win::cursor_marker;
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CursorStyle {
+    #[default]
+    Hidden,
+    System,
+    Highlight,
+}
+
+impl CursorStyle {
+    fn position(self) -> Result<Option<(i32, i32)>> {
+        if self == Self::Highlight { cursor_marker::position() } else { Ok(None) }
+    }
+}
 
 /// JPEG 质量。Sky 的 `ImageQuality` 实参没能从二进制取出（internals 17 节列为
 /// 未恢复项）。
@@ -71,6 +87,8 @@ struct Frame {
 }
 
 struct CaptureSession {
+    monitor: isize,
+    include_cursor: bool,
     frame_pool: Direct3D11CaptureFramePool,
     session: GraphicsCaptureSession,
     device: ID3D11Device,
@@ -101,16 +119,12 @@ pub struct Shot {
 
 /// 截图器。按显示器缓存 WGC 会话。
 pub struct Capturer {
-    monitor: Option<isize>,
     session: Option<CaptureSession>,
 }
 
 impl Capturer {
     pub fn new() -> Self {
-        Capturer {
-            monitor: None,
-            session: None,
-        }
+        Capturer { session: None }
     }
 
     /// 抓取窗口区域，返回 JPEG 与几何。
@@ -118,14 +132,15 @@ impl Capturer {
     /// `max_width = 0` 表示保持原尺寸。
     pub fn capture_window(&mut self, hwnd: HWND, max_width: u32) -> Result<Shot> {
         let bounds = window_bounds(hwnd)?;
-        self.capture_rect(hwnd, bounds, max_width)
+        self.capture_rect(hwnd, bounds, max_width, CursorStyle::Hidden)
     }
 
     /// 抓取一块屏幕区域（物理像素，屏幕坐标）。
     ///
     /// 窗口截图与整桌面截图走同一条路径：WGC 只有显示器级捕获，任何「区域
     /// 截图」都是先抓显示器再裁剪。
-    pub fn capture_rect(&mut self, hwnd_for_monitor: HWND, area: Rect, max_width: u32) -> Result<Shot> {
+    pub fn capture_rect(&mut self, hwnd_for_monitor: HWND, area: Rect, max_width: u32, cursor_style: CursorStyle) -> Result<Shot> {
+        let include_cursor = cursor_style == CursorStyle::System;
         // SAFETY: 纯查询。
         let monitor = unsafe { MonitorFromWindow(hwnd_for_monitor, MONITOR_DEFAULTTONEAREST) };
         if monitor.0.is_null() {
@@ -135,13 +150,14 @@ impl Capturer {
             });
         }
 
-        if self.monitor != Some(monitor.0 as isize) || self.session.is_none() {
-            self.session = Some(CaptureSession::new(monitor)?);
-            self.monitor = Some(monitor.0 as isize);
+        if self.session.as_ref().is_none_or(|s| s.monitor != monitor.0 as isize || s.include_cursor != include_cursor) {
+            self.session = Some(CaptureSession::new(monitor, include_cursor)?);
         }
 
         let session = self.session.as_mut().expect("session just ensured");
+        let before = cursor_style.position()?;
         let frame = session.grab()?;
+        let marker = cursor_marker::stationary(before, cursor_style.position()?);
 
         let (origin_x, origin_y) = monitor_origin(monitor)?;
         let crop = Rect {
@@ -161,7 +177,8 @@ impl Capturer {
         }
 
         let (jpeg, width, height) = session.with_pixels(&frame, |pixels, pitch| unsafe {
-            encode(pixels, pitch, (frame.width, frame.height), crop, max_width)
+            encode(pixels, pitch, (frame.width, frame.height), crop, max_width,
+                marker.map(|(x, y)| (x - origin_x, y - origin_y)))
         })?;
         Ok(Shot {
             jpeg,
@@ -177,12 +194,13 @@ impl Capturer {
     /// 丢弃缓存的会话（显示器配置变化、设备丢失、抓取范围越界）。
     pub fn invalidate(&mut self) {
         self.session = None;
-        self.monitor = None;
     }
 }
 
 /// Capture every visible monitor into one image in virtual-screen pixel coordinates.
-pub fn capture_desktop(max_width: u32) -> Result<Shot> {
+pub fn capture_desktop(max_width: u32, cursor_style: CursorStyle) -> Result<Shot> {
+    let include_cursor = cursor_style == CursorStyle::System;
+    let before = cursor_style.position()?;
     let monitors = displays()?;
     let bounds = monitors.iter().map(|(_, rect)| *rect).reduce(union)
         .ok_or(Error::Unsupported { feature: "desktop capture without visible displays" })?;
@@ -198,28 +216,31 @@ pub fn capture_desktop(max_width: u32) -> Result<Shot> {
         })?;
         canvas.resize(len as usize, 0);
     }
-    let shot = |(jpeg, width, height)| Shot {
-        jpeg, width, height, origin_x: bounds.x, origin_y: bounds.y,
-        source_width: dimensions.0, source_height: dimensions.1,
+    let encode_desktop = |pixels: &mut [u8], pitch| {
+        let marker = cursor_marker::stationary(before, cursor_style.position()?)
+            .map(|(x, y)| (x - bounds.x, y - bounds.y));
+        let (jpeg, width, height) = unsafe { encode(pixels, pitch, dimensions, full, max_width, marker) }?;
+        Ok(Shot {
+            jpeg, width, height, origin_x: bounds.x, origin_y: bounds.y,
+            source_width: dimensions.0, source_height: dimensions.1,
+        })
     };
     for (monitor, rect) in monitors {
         // A fresh WGC session yields a frame after the action that requested this capture.
-        let mut session = CaptureSession::new(monitor)?;
+        let mut session = CaptureSession::new(monitor, include_cursor)?;
         let frame = session.grab()?;
         if frame.width != rect.width as u32 || frame.height != rect.height as u32 {
             return Err(Error::WindowBoundsChanged);
         }
         if canvas.is_empty() {
-            return session.with_pixels(&frame, |pixels, pitch| unsafe {
-                encode(pixels, pitch, dimensions, full, max_width)
-            }).map(shot);
+            return session.with_pixels(&frame, encode_desktop);
         }
         session.with_pixels(&frame, |pixels, pitch| {
             place_display(&mut canvas, bounds, rect, pixels, pitch);
             Ok(())
         })?;
     }
-    unsafe { encode(&canvas, dimensions.0 * 4, dimensions, full, max_width) }.map(shot)
+    encode_desktop(&mut canvas, dimensions.0 * 4)
 }
 
 fn displays() -> Result<Vec<(HMONITOR, Rect)>> {
@@ -261,7 +282,7 @@ impl Default for Capturer {
 }
 
 impl CaptureSession {
-    fn new(monitor: HMONITOR) -> Result<Self> {
+    fn new(monitor: HMONITOR, include_cursor: bool) -> Result<Self> {
         // SAFETY: 全部是 COM/WinRT 调用；接口由 RAII 管理。
         // 截图线程使用 MTA：WGC 的自由线程帧池与 D3D 设备都不需要 STA 消息泵。
         unsafe {
@@ -334,9 +355,11 @@ impl CaptureSession {
                     call: "CreateCaptureSession",
                     hr: e.code().0,
                 })?;
-            // 光标不进截图：覆盖层自己画，且截图里的光标会与派发坐标混淆。
+            session.SetIsCursorCaptureEnabled(include_cursor).map_err(|e| Error::HResult {
+                call: "SetIsCursorCaptureEnabled",
+                hr: e.code().0,
+            })?;
             // 边框开关在 Windows 11 才可用，失败无害。
-            let _ = session.SetIsCursorCaptureEnabled(false);
             let _ = session.SetIsBorderRequired(false);
             session.StartCapture().map_err(|e| Error::HResult {
                 call: "StartCapture",
@@ -349,6 +372,8 @@ impl CaptureSession {
             })?;
 
             Ok(CaptureSession {
+                monitor: monitor.0 as isize,
+                include_cursor,
                 frame_pool,
                 session,
                 device,
@@ -405,7 +430,7 @@ impl CaptureSession {
                 },
                 Usage: D3D11_USAGE_STAGING,
                 BindFlags: D3D11_BIND_FLAG(0).0 as u32,
-                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                CPUAccessFlags: (D3D11_CPU_ACCESS_READ | D3D11_CPU_ACCESS_WRITE).0 as u32,
                 MiscFlags: 0,
             };
             let mut staging: Option<ID3D11Texture2D> = None;
@@ -431,7 +456,7 @@ impl CaptureSession {
     }
 
     /// Borrow the staging texture only while it is mapped. RowPitch may include padding.
-    fn with_pixels<T>(&self, frame: &Frame, read: impl FnOnce(&[u8], u32) -> Result<T>) -> Result<T> {
+    fn with_pixels<T>(&mut self, frame: &Frame, use_pixels: impl FnOnce(&mut [u8], u32) -> Result<T>) -> Result<T> {
         // SAFETY: Map/Unmap 严格配对，映射内存只在 Unmap 前使用。
         unsafe {
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
@@ -439,7 +464,7 @@ impl CaptureSession {
                 .Map(
                     &frame.texture,
                     0,
-                    D3D11_MAP_READ,
+                    D3D11_MAP_READ_WRITE,
                     0,
                     Some(&mut mapped),
                 )
@@ -448,10 +473,10 @@ impl CaptureSession {
                     hr: e.code().0,
                 })?;
 
-            let pixels = std::slice::from_raw_parts(
-                mapped.pData as *const u8, mapped.RowPitch as usize * frame.height as usize,
+            let pixels = std::slice::from_raw_parts_mut(
+                mapped.pData.cast::<u8>(), mapped.RowPitch as usize * frame.height as usize,
             );
-            let result = read(pixels, mapped.RowPitch);
+            let result = use_pixels(pixels, mapped.RowPitch);
             self.context.Unmap(&frame.texture, 0);
             result
         }
@@ -464,12 +489,16 @@ impl CaptureSession {
 /// `IWICBitmapScaler` 用 Fant 插值缩放（文字最清晰的一档），
 /// `IWICBitmapFrameEncode::WriteSource` 直接消费，CPU 侧只有一次 `Map`。
 unsafe fn encode(
-    src: &[u8],
+    src: &mut [u8],
     pitch: u32,
     screen: (u32, u32),
     crop: Rect,
     max_width: u32,
+    marker: Option<(i32, i32)>,
 ) -> Result<(Vec<u8>, u32, u32)> {
+    if let Some((x, y)) = marker.filter(|&(x, y)| crop.contains(x, y)) {
+        cursor_marker::paint(src, pitch, screen.0, screen.1, x, y);
+    }
     let factory: IWICImagingFactory =
         CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).map_err(|e| {
             Error::HResult {
@@ -555,22 +584,11 @@ unsafe fn encode(
         hr: e.code().0,
     })?;
 
-    // JPEG 编码器只写不读，缓冲区按「原始 BGRA 的一半」预估。质量 80 的实际
-    // 输出远低于此；超出时在写出前用 Stat() 判定并报错，不会静默截断。
-    let capacity = (out_w as usize * out_h as usize * 2).max(64 * 1024);
-    let buffer = vec![0u8; capacity];
-
-    let stream: IWICStream = factory.CreateStream().map_err(|e| Error::HResult {
-        call: "WIC.CreateStream",
+    // COM owns and grows the stream as the JPEG encoder writes.
+    let stream = CreateStreamOnHGlobal(Default::default(), true).map_err(|e| Error::HResult {
+        call: "CreateStreamOnHGlobal",
         hr: e.code().0,
     })?;
-    stream
-        .InitializeFromMemory(&buffer)
-        .map_err(|e| Error::HResult {
-            call: "IWICStream.InitializeFromMemory",
-            hr: e.code().0,
-        })?;
-
     let encoder: IWICBitmapEncoder = factory
         .CreateEncoder(&GUID_ContainerFormatJpeg, std::ptr::null())
         .map_err(|e| Error::HResult {
@@ -637,39 +655,23 @@ unsafe fn encode(
         hr: e.code().0,
     })?;
 
-    let istream: IStream = stream.cast().map_err(|e| Error::HResult {
-        call: "IWICStream as IStream",
-        hr: e.code().0,
-    })?;
-    // `IWICStream::InitializeFromMemory` 的 `Stat().cbSize` 报的是**预分配缓冲区
-    // 容量**，不是编码器实际写入的长度。写入长度只能从当前 seek 位置取。
     let mut size = 0u64;
-    istream
-        .Seek(0, STREAM_SEEK_CUR, Some(&mut size))
-        .map_err(|e| Error::HResult {
-            call: "IStream.Seek(CUR)",
-            hr: e.code().0,
-        })?;
-    if size as usize > buffer.len() {
-        return Err(Error::Unsupported {
-            feature: "JPEG output exceeded the preallocated buffer",
-        });
-    }
-
-    istream
-        .Seek(0, STREAM_SEEK_SET, None)
-        .map_err(|e| Error::HResult {
-            call: "IStream.Seek",
-            hr: e.code().0,
-        })?;
+    stream.Seek(0, STREAM_SEEK_END, Some(&mut size)).map_err(|e| Error::HResult {
+        call: "IStream.Seek(END)", hr: e.code().0,
+    })?;
+    let size = u32::try_from(size).map_err(|_| Error::Unsupported {
+        feature: "JPEG output exceeds IStream read size",
+    })?;
+    stream.Seek(0, STREAM_SEEK_SET, None).map_err(|e| Error::HResult {
+        call: "IStream.Seek(SET)", hr: e.code().0,
+    })?;
     let mut out = vec![0u8; size as usize];
-    let mut read = 0u32;
-    let _ = istream.Read(out.as_mut_ptr() as *mut _, size as u32, Some(&mut read));
-    if read as usize != out.len() {
-        return Err(Error::HResult {
-            call: "IStream.Read (short read)",
-            hr: read as i32,
-        });
+    let mut read = 0;
+    stream.Read(out.as_mut_ptr().cast(), size, Some(&mut read)).ok().map_err(|e| Error::HResult {
+        call: "IStream.Read", hr: e.code().0,
+    })?;
+    if read != size {
+        return Err(Error::Internal { detail: format!("IStream.Read returned {read} of {size} JPEG bytes") });
     }
     Ok((out, out_w, out_h))
 }

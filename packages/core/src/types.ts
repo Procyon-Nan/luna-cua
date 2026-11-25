@@ -10,6 +10,8 @@
  * 而不是静默点到别的地方。
  */
 
+export type CursorStyle = 'hidden' | 'system' | 'highlight'
+
 /** 物理像素矩形。屏幕坐标或窗口相对坐标，由字段所在位置决定。 */
 export interface Bounds {
   x: number
@@ -272,6 +274,7 @@ export interface ObserveParams {
   windowId: string
   includeTree?: boolean
   includeScreenshot?: boolean
+  cursorStyle?: CursorStyle
   includeDocumentText?: boolean
   /** 只保留名称或角色匹配该关键词的子树 */
   query?: string
@@ -353,6 +356,7 @@ export interface AudioParams {
 }
 
 export interface DesktopCaptureParams {
+  cursorStyle?: CursorStyle
   /** 截图的最大宽度，0 表示保持原尺寸。 */
   maxWidth?: number
 }

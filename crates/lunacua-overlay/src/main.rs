@@ -104,10 +104,13 @@ fn selftest() {
     for frame in 0..3 {
         match renderer.draw(&state) {
             Ok(()) => println!("frame {frame} ok"),
-            Err(e) => println!("frame {frame} failed: {e}"),
+            Err(e) => { eprintln!("frame {frame} failed: {e}"); std::process::exit(1); }
         }
         std::thread::sleep(std::time::Duration::from_millis(120));
     }
+    renderer.recreate("selftest").expect("recreate overlay");
+    assert!(!DESTROYED.with(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)));
+    renderer.draw(&state).expect("draw current state after recreation");
     println!("selftest ok");
 }
 
@@ -136,10 +139,6 @@ fn run(renderer: &mut Renderer, commands: &Receiver<Vec<u8>>, wake: HANDLE) -> R
     renderer.resize(0, 0, 1, 1)?;
 
     loop {
-        if DESTROYED.with(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)) {
-            return Ok(());
-        }
-
         // 波纹进行中要逐帧画衰减，否则等指令。
         let timeout = if pulse_started.is_some() { 16 } else { u32::MAX };
         // SAFETY: 句柄有效；本线程拥有窗口的消息队列。
@@ -153,6 +152,10 @@ fn run(renderer: &mut Renderer, commands: &Receiver<Vec<u8>>, wake: HANDLE) -> R
             drain_commands(renderer, commands, &mut state, &mut pulse_started)?;
         } else if reason != WAIT_TIMEOUT {
             return Err(format!("MsgWaitForMultipleObjects failed: {}", reason.0));
+        }
+
+        if DESTROYED.with(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)) {
+            return Ok(());
         }
 
         // 波纹按时间衰减；过期就清掉。
@@ -170,11 +173,9 @@ fn run(renderer: &mut Renderer, commands: &Receiver<Vec<u8>>, wake: HANDLE) -> R
         }
 
         if let Err(e) = renderer.draw(&state) {
-            // 设备丢失：重建后继续，并告知 helper 重发状态。
-            match renderer.recreate(&e) {
-                Ok(()) => emit(&Event::Recreated { reason: e }),
-                Err(fatal) => return Err(fatal),
-            }
+            renderer.recreate(&e)?;
+            renderer.draw(&state)?;
+            emit(&Event::Recreated { reason: e });
         }
     }
 }
@@ -208,8 +209,7 @@ fn drain_commands(
                 *pulse_started = pulse.map(|_| Instant::now());
             }
             Command::Pill { text } => state.pill = text,
-            // 退出请求：主循环下一次检查窗口状态时结束。这里直接给出错误
-            // 会让 helper 以为是故障，所以单独用 DESTROYED 之外的标志。
+            // 与窗口关闭一样，在绘制前正常退出。
             Command::Shutdown => {
                 DESTROYED.with(|flag| flag.store(true, std::sync::atomic::Ordering::Relaxed));
             }

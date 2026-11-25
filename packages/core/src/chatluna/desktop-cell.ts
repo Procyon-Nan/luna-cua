@@ -1,19 +1,20 @@
 import { randomUUID } from 'node:crypto'
 import { resolveHelperPath } from '../locate.js'
 import { ActionFailure, Session } from '../session.js'
-import type { DispatchEvent, Observation, Receipt } from '../types.js'
+import type { CursorStyle, DispatchEvent, Observation, Receipt } from '../types.js'
 import type { DesktopWindow, ViewOptions, WindowView } from '../window.js'
 import { ComputerKernel, type ComputerMode } from './kernel.js'
 import { DesktopClient } from './desktop-client.js'
 
 type Block = { type: 'text'; text: string } |
-  { type: 'file'; mediaType: string; data: { type: 'data'; data: string } }
+  { type: 'file'; mediaType: string; imageDetail: 'original'; data: { type: 'data'; data: string } }
 type Result = { content: Block[] }
 export interface ChatlunaConfig {
   mode?: ComputerMode
   binaryPath?: string
   requestTimeoutMs?: number
   enableWrites?: boolean
+  cursorStyle?: CursorStyle
 }
 interface Config extends ChatlunaConfig {
   onDispatch?: (event: DispatchEvent) => void
@@ -25,20 +26,17 @@ function describe({ screenshots, ...observation }: Observation) {
   return { ...observation, screenshots: screenshots?.map(({ data, url, ...meta }) => meta) }
 }
 
-function record(value: unknown): Record<string, unknown> {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('expected an object')
-  return value as Record<string, unknown>
-}
-
-function options(value: unknown): ViewOptions {
-  const o = value == null ? {} : record(value)
-  for (const [k, v] of Object.entries(o)) {
-    if (k === 'maxWidth') {
-      if (typeof v === 'number' && Number.isSafeInteger(v) && v > 0 && v <= 4096) continue
-    } else if (['tree', 'screenshot', 'documentText'].includes(k) && typeof v === 'boolean') continue
-    throw new Error('invalid observe option: ' + k)
+function viewOptions(value: unknown, cursorStyle: CursorStyle): ViewOptions {
+  const options: ViewOptions = { cursorStyle, maxWidth: 0 }
+  if (value == null) return options
+  if (typeof value !== 'object' || Array.isArray(value)) throw new Error('expected an object')
+  for (const [k, v] of Object.entries(value)) {
+    if ((k !== 'tree' && k !== 'screenshot' && k !== 'documentText') || typeof v !== 'boolean') {
+      throw new Error('invalid observe option: ' + k)
+    }
+    options[k] = v
   }
-  return o
+  return options
 }
 
 // QuickJS supplies JSON. The bound SDK method validates its argument and classifies preflight errors.
@@ -59,7 +57,7 @@ export class DesktopCell {
   private launchedExecutable?: string
 
   private constructor(private session: Session, private kernel: ComputerKernel,
-    private writes: boolean, private desktop?: DesktopClient) {}
+    private writes: boolean, private cursorStyle: CursorStyle, private desktop?: DesktopClient) {}
 
   static open(config: Config, turn: string, signal: AbortSignal) {
     signal.throwIfAborted()
@@ -96,7 +94,7 @@ export class DesktopCell {
       }
       kernel = await ComputerKernel.create(signal, mode)
       signal.throwIfAborted()
-      return new DesktopCell(session, kernel, config.enableWrites !== false,
+      return new DesktopCell(session, kernel, config.enableWrites !== false, config.cursorStyle ?? 'hidden',
         mode === 'desktop' ? new DesktopClient(session) : undefined)
     } catch (error) {
       kernel?.dispose()
@@ -168,10 +166,10 @@ export class DesktopCell {
     }
     const image = (mediaType: string, data: string) => {
       const size = Buffer.byteLength(data, 'base64')
-      if (!filesLeft || size > imageLeft) throw new Error('cell image limit reached; request a smaller screenshot')
+      if (!filesLeft || size > imageLeft) throw new Error('cell image limit reached')
       filesLeft--
       imageLeft -= size
-      content.push({ type: 'file', mediaType, data: { type: 'data', data } })
+      content.push({ type: 'file', mediaType, imageDetail: 'original', data: { type: 'data', data } })
     }
     const invoke = async (method: string, [ref, arg, owner]: unknown[]) => {
       check()
@@ -186,7 +184,7 @@ export class DesktopCell {
             return null
           }
           if (method === 'desktopClose') { await this.desktop.close(); return null }
-          if (method === 'desktop') return await this.desktop.screenshot(check)
+          if (method === 'desktop') return await this.desktop.screenshot(this.cursorStyle, check)
           if (method !== 'desktopInput' || typeof ref !== 'string') throw new Error('invalid desktop operation')
           if (!this.writes) throw new Error('desktop writes are disabled')
           inputInFlight = 'desktop ' + ref
@@ -240,7 +238,7 @@ export class DesktopCell {
             record('activated: ' + w.windowId)
             return null
           }
-          const view = await w.observe(options(arg))
+          const view = await w.observe(viewOptions(arg, this.cursorStyle))
           check()
           for (const shot of view.observation.screenshots ?? []) image(shot.mediaType, shot.data)
           for (const [id, old] of this.views) if (old.observation.window.windowId === w.windowId) this.views.delete(id)

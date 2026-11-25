@@ -9,12 +9,10 @@
 
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     VIRTUAL_KEY, VK_ADD, VK_APPS, VK_BACK, VK_CANCEL, VK_CAPITAL, VK_CLEAR, VK_CONTROL,
-    VK_DECIMAL, VK_DELETE, VK_DIVIDE, VK_DOWN, VK_END, VK_ESCAPE, VK_EXECUTE, VK_F1, VK_F10,
-    VK_F11, VK_F12, VK_F13, VK_F14, VK_F15, VK_F16, VK_F17, VK_F18, VK_F19, VK_F2, VK_F20,
-    VK_F3, VK_F4, VK_F5, VK_F6, VK_F7, VK_F8, VK_F9, VK_HELP, VK_HOME, VK_INSERT, VK_LCONTROL,
+    VK_DECIMAL, VK_DELETE, VK_DIVIDE, VK_DOWN, VK_END, VK_ESCAPE, VK_EXECUTE, VK_F1,
+    VK_HELP, VK_HOME, VK_INSERT, VK_LCONTROL,
     VK_LEFT, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_MODECHANGE, VK_MULTIPLY, VK_NEXT,
-    VK_NUMLOCK, VK_NUMPAD0, VK_NUMPAD1, VK_NUMPAD2, VK_NUMPAD3, VK_NUMPAD4, VK_NUMPAD5,
-    VK_NUMPAD6, VK_NUMPAD7, VK_NUMPAD8, VK_NUMPAD9, VK_OEM_1, VK_OEM_2, VK_OEM_3, VK_OEM_4,
+    VK_NUMLOCK, VK_NUMPAD0, VK_OEM_1, VK_OEM_2, VK_OEM_3, VK_OEM_4,
     VK_OEM_5, VK_OEM_6, VK_OEM_7, VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PERIOD, VK_OEM_PLUS,
     VK_PAUSE, VK_PRINT, VK_PRIOR, VK_RCONTROL, VK_RETURN, VK_RIGHT, VK_RMENU, VK_RSHIFT,
     VK_RWIN, VK_SCROLL, VK_SELECT, VK_SEPARATOR, VK_SHIFT, VK_SNAPSHOT, VK_SPACE, VK_SUBTRACT,
@@ -43,65 +41,20 @@ impl Keystroke {
 /// 而不是猜一个键。
 pub fn parse_key(name: &str) -> Option<VIRTUAL_KEY> {
     let normalized = normalize(name);
-    if normalized.is_empty() {
-        return None;
-    }
-
-    // 单字符：字母与数字直接取 ASCII 码。
-    if normalized.len() == 1 {
-        let ch = normalized.chars().next()?;
-        if ch.is_ascii_alphabetic() {
-            return Some(VIRTUAL_KEY(ch.to_ascii_uppercase() as u16));
-        }
-        if ch.is_ascii_digit() {
-            return Some(VIRTUAL_KEY(ch as u16));
+    if let [ch] = normalized.as_bytes() {
+        if ch.is_ascii_alphanumeric() {
+            return Some(VIRTUAL_KEY(u16::from(*ch)));
         }
     }
 
-    // F1..F20
-    if let Some(rest) = normalized.strip_prefix('F') {
-        if let Ok(n) = rest.parse::<u16>() {
-            if (1..=20).contains(&n) {
-                return Some(match n {
-                    1 => VK_F1,
-                    2 => VK_F2,
-                    3 => VK_F3,
-                    4 => VK_F4,
-                    5 => VK_F5,
-                    6 => VK_F6,
-                    7 => VK_F7,
-                    8 => VK_F8,
-                    9 => VK_F9,
-                    10 => VK_F10,
-                    11 => VK_F11,
-                    12 => VK_F12,
-                    13 => VK_F13,
-                    14 => VK_F14,
-                    15 => VK_F15,
-                    16 => VK_F16,
-                    17 => VK_F17,
-                    18 => VK_F18,
-                    19 => VK_F19,
-                    _ => VK_F20,
-                });
-            }
+    // Windows 为 F1..F20 和 NUMPAD0..NUMPAD9 各保留了一段连续键码。
+    if let Some(n) = normalized.strip_prefix('F').and_then(|s| s.parse::<u16>().ok()) {
+        if (1..=20).contains(&n) {
+            return Some(VIRTUAL_KEY(VK_F1.0 + n - 1));
         }
     }
-
-    // 小键盘数字：KP_0 / KP0 / NUMPAD_0 / NUM_0 …
     if let Some(digit) = numpad_digit(&normalized) {
-        return Some(match digit {
-            0 => VK_NUMPAD0,
-            1 => VK_NUMPAD1,
-            2 => VK_NUMPAD2,
-            3 => VK_NUMPAD3,
-            4 => VK_NUMPAD4,
-            5 => VK_NUMPAD5,
-            6 => VK_NUMPAD6,
-            7 => VK_NUMPAD7,
-            8 => VK_NUMPAD8,
-            _ => VK_NUMPAD9,
-        });
+        return Some(VIRTUAL_KEY(VK_NUMPAD0.0 + u16::from(digit)));
     }
 
     const TABLE: &[(&str, VIRTUAL_KEY)] = &[
@@ -279,17 +232,11 @@ pub fn parse_key(name: &str) -> Option<VIRTUAL_KEY> {
 /// 只按 `+` 切分并 trim，与 Sky 的 JS 层一致（`split("+")` 后归一化在 helper
 /// 里完成）。末段是主键，前面都是修饰键。
 pub fn parse_chord(spec: &str) -> Result<Keystroke> {
-    let parts: Vec<&str> = spec.split('+').map(str::trim).filter(|s| !s.is_empty()).collect();
-    if parts.is_empty() {
-        return Err(Error::Unsupported { feature: "key is required" });
-    }
-    let key_name = parts[parts.len() - 1];
-    let key = parse_key(key_name).ok_or(Error::Unsupported {
-        feature: "unsupported key",
-    })?;
-
-    let mut modifiers = Vec::with_capacity(parts.len().saturating_sub(1));
-    for name in &parts[..parts.len() - 1] {
+    let mut parts = spec.split('+').map(str::trim).filter(|s| !s.is_empty());
+    let key_name = parts.next_back().ok_or(Error::Unsupported { feature: "key is required" })?;
+    let key = parse_key(key_name).ok_or(Error::Unsupported { feature: "unsupported key" })?;
+    let mut modifiers = Vec::new();
+    for name in parts {
         let vk = parse_key(name).ok_or(Error::Unsupported {
             feature: "unsupported modifier",
         })?;
@@ -304,7 +251,9 @@ pub fn parse_chord(spec: &str) -> Result<Keystroke> {
 }
 
 fn is_modifier(vk: VIRTUAL_KEY) -> bool {
-    matches!(vk.0, 0x11 | 0xA0 | 0xA1 | 0xA2 | 0xA3 | 0x10 | 0xA4 | 0xA5 | 0x5B | 0x5C)
+    matches!(vk, VK_CONTROL | VK_LCONTROL | VK_RCONTROL
+        | VK_SHIFT | VK_LSHIFT | VK_RSHIFT
+        | VK_MENU | VK_LMENU | VK_RMENU | VK_LWIN | VK_RWIN)
 }
 
 fn normalize(name: &str) -> String {
@@ -356,6 +305,19 @@ mod tests {
         let k = parse_chord("Control+Shift+a").unwrap();
         assert_eq!(k.modifiers.len(), 2);
         assert_eq!(k.key.0, 65);
+    }
+
+    #[test]
+    fn alt_chords_accept_generic_and_sided_aliases() {
+        for (alias, expected) in [
+            ("Alt", VK_MENU), ("alt", VK_MENU), ("Option", VK_MENU),
+            ("Alt_L", VK_LMENU), ("Alt_R", VK_RMENU),
+        ] {
+            let chord = parse_chord(&format!("{alias}+F4")).unwrap();
+            assert_eq!(chord.modifiers, vec![expected], "{alias}");
+            assert_eq!(chord.key, windows::Win32::UI::Input::KeyboardAndMouse::VK_F4);
+        }
+        assert!(parse_chord("a+F4").is_err());
     }
 
     #[test]

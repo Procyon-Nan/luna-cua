@@ -161,7 +161,6 @@ impl Renderer {
                 .and_then(|()| text_format.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER))
                 .map_err(|e| format!("configure text format failed: {e}"))?;
 
-            let hwnd = create_overlay_window()?;
             let (d3d, used_warp) = create_d3d_device(warp)?;
             let d2d = create_d2d_device(&factory, &d3d)?;
             let dcomp: IDCompositionDesktopDevice = DCompositionCreateDevice3(&d2d)
@@ -172,7 +171,7 @@ impl Renderer {
                 text_format,
                 dcomp,
                 _keepalive: KeepAlive { _d3d: d3d, _d2d: d2d, _dwrite: dwrite },
-                hwnd,
+                hwnd: create_overlay_window()?,
                 target: None,
                 visual: None,
                 surface: None,
@@ -299,7 +298,7 @@ impl Renderer {
             //
             // 实测：用 `surface.EndDraw` 收尾可以连续画任意多帧；调了
             // `dc.EndDraw` 则第三帧必然失败。
-            std::mem::forget(dc);
+            drop(dc);
             surface
                 .EndDraw()
                 .map_err(|e| format!("surface EndDraw failed: {e}"))?;
@@ -314,17 +313,14 @@ impl Renderer {
     pub fn recreate(&mut self, reason: &str) -> Result<(), String> {
         let (width, height) = (self.width, self.height);
         let (origin_x, origin_y) = (self.origin_x, self.origin_y);
-        // 硬件链失败过一次就固定走 WARP，避免每次重建都重新踩一遍硬件。
         let warp = self.warp || std::env::var("LUNA_CUA_CURSOR_FORCE_WARP").is_ok();
-        // SAFETY: 旧窗口在这里销毁；新链建好后替换本结构。
-        unsafe {
-            let _ = DestroyWindow(self.hwnd);
-        }
         let mut fresh = Renderer::create_with(warp).map_err(|e| format!("recreate after {reason}: {e}"))?;
         fresh
             .resize(origin_x, origin_y, width, height)
             .map_err(|e| format!("recreate after {reason}: {e}"))?;
         *self = fresh;
+        // 旧窗口在替换时发出 WM_DESTROY；事件循环继续服务新窗口。
+        DESTROYED.with(|flag| flag.store(false, Ordering::Relaxed));
         Ok(())
     }
 }
@@ -381,8 +377,10 @@ fn create_overlay_window() -> Result<HWND, String> {
         .map_err(|e| format!("CreateWindowExW failed: {e}"))?;
 
         // 截图排除自己：否则模型会在截图里看到自己画的光标。
-        SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE)
-            .map_err(|e| format!("SetWindowDisplayAffinity failed: {e}"))?;
+        if let Err(e) = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) {
+            let _ = DestroyWindow(hwnd);
+            return Err(format!("SetWindowDisplayAffinity failed: {e}"));
+        }
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         Ok(hwnd)
     }

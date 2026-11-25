@@ -198,9 +198,7 @@
 **缓解**（已实现）：
 
 - 覆盖层是**独立进程**（`crates/lunacua-overlay`）。它崩溃不拖累输入能力。
-- 绘制失败时销毁窗口、重建整条链（D3D → D2D → DComp → 窗口），然后重画；
-  硬件链失败过一次就固定走 WARP。
-- 重建后向上发 `event.recreated`，helper 重发最近一帧状态。
+- 绘制失败时重建渲染资源，由覆盖层用已有状态重画，并向 helper 报告 `recreated`。
 - `LUNA_CUA_CURSOR_FORCE_WARP=1` 强制软件渲染（对 Sky 的
   `CODEX_CUA_CURSOR_FORCE_WARP`）。
 

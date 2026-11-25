@@ -170,6 +170,7 @@ JSON-RPC 2.0 三种：
   "windowId": "win32:0x00041A0C",
   "includeTree": true,          // 默认 true
   "includeScreenshot": false,   // 默认 false
+  "cursorStyle": "hidden",      // 仅截图：hidden（默认）、system 或 highlight
   "includeDocumentText": false,
   "query": "optional filter"
 }
@@ -248,7 +249,7 @@ JSON-RPC 2.0 三种：
 {"observationId": "obs_7f3a", "from": {"x":200,"y":300}, "to": {"x":400,"y":300}, "durationMs": 500}
 
 // capture_desktop：整桌面截图，不需要窗口。省略 maxWidth 时按原始像素截图。
-{"maxWidth": 1600}
+{"maxWidth": 1600, "cursorStyle": "system"}
 
 // start_audio_recording / stop_audio_recording：WASAPI loopback
 {"maxDurationMs": 60000}      // 默认 60000，上限 300000

@@ -5,6 +5,7 @@ pub mod audio;
 pub mod capture;
 pub mod classify;
 pub mod cursor_manager;
+mod cursor_marker;
 pub mod desktop;
 pub mod dpi;
 pub mod guard;

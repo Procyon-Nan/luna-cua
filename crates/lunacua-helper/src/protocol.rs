@@ -8,6 +8,7 @@
 //!   元素」变成显式错误，而不是静默点到别的地方。
 //! - **回执的 `dispatched` 在调用 OS API 那一刻确定**，不是事后推断。
 
+use serde::Deserialize;
 use serde_json::{json, Value};
 use crate::window_protocol::{ClickTarget, VERSION};
 use windows::Win32::Foundation::HWND;
@@ -16,7 +17,7 @@ use lunacua_native::error::{Error, Result};
 use lunacua_native::win::action::{self, Dispatched};
 use lunacua_native::win::apps;
 use lunacua_native::win::audio;
-use lunacua_native::win::capture::Capturer;
+use lunacua_native::win::capture::{Capturer, CursorStyle};
 use lunacua_native::win::cursor_manager::CursorManager;
 use lunacua_native::win::desktop::{self, Shots};
 use lunacua_native::win::input;
@@ -41,9 +42,21 @@ const PULSE_MS: u32 = 320;
 /// 舒适区还要更小。
 const TREE_BUDGET: usize = 64 * 1024;
 
-/// 截图默认缩放宽度。2560 宽的原图 base64 后接近 400 KB，对模型是浪费；
-/// 1280 宽的文字仍然清晰。
-const DEFAULT_CAPTURE_WIDTH: u64 = 1280;
+/// 独立窗口 RPC 的默认截图宽度；ChatLuna 显式传 0 保留原始像素。
+const DEFAULT_CAPTURE_WIDTH: u32 = 1280;
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CaptureOptions {
+    max_width: Option<u32>,
+    #[serde(default)]
+    cursor_style: CursorStyle,
+}
+
+fn capture_options(params: &Value) -> Result<CaptureOptions> {
+    Option::<CaptureOptions>::deserialize(params).map(Option::unwrap_or_default)
+        .map_err(|e| Error::InvalidParams { detail: format!("invalid screenshot options: {e}") })
+}
 
 /// 把动作层的派发回调转成 JSON-RPC 通知帧。
 ///
@@ -100,7 +113,6 @@ impl PendingApproval {
 pub struct Server {
     pub uia: Uia,
     pub registry: Registry,
-    pub capturer: Capturer,
     /// 已开始但未结束的会话。
     session_open: bool,
     /// 正在进行的音频录制。同一时刻最多一个。
@@ -144,7 +156,6 @@ impl Server {
         Ok(Server {
             uia,
             registry: Registry::new(epoch),
-            capturer: Capturer::new(),
             session_open: false,
             recorder: None,
             cursor: None,
@@ -666,6 +677,7 @@ impl Server {
         if !include_text && !include_screenshot {
             return Err(Error::InvalidParams { detail: "request a screenshot, a tree, or both".into() });
         }
+        let capture = include_screenshot.then(|| capture_options(params)).transpose()?;
         let started = std::time::Instant::now();
         let document = params.get("includeDocumentText").and_then(Value::as_bool).unwrap_or(false);
         let browser = lunacua_native::win::classify::is_browser(&info.process_name);
@@ -753,16 +765,11 @@ impl Server {
             "url": url,
         });
 
-        if include_screenshot {
-            // 观察不能抢占焦点。捕获调用前后核对当前前台及窗口几何。
+        if let Some(options) = capture {
+            // 每次读取新会话的帧；离开捕获调用即释放桌面捕获资源。
             action::ensure_foreground(hwnd)?;
-            self.capturer.invalidate();
-            let captured = self.capturer.capture_rect(
-                hwnd, info.bounds,
-                params
-                    .get("maxWidth")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(DEFAULT_CAPTURE_WIDTH) as u32,
+            let captured = Capturer::new().capture_rect(
+                hwnd, info.bounds, options.max_width.unwrap_or(DEFAULT_CAPTURE_WIDTH), options.cursor_style,
             );
             action::ensure_foreground(hwnd)?;
             if window::resolve(info.id)?.bounds != info.bounds {
@@ -1387,9 +1394,10 @@ impl Server {
 
     /// Capture the physical virtual desktop at native resolution unless a width is requested.
     fn capture_desktop(&mut self, params: &Value) -> Result<Value> {
-        let max_width = params.get("maxWidth").and_then(Value::as_u64).unwrap_or(0);
-        let shot = lunacua_native::win::capture::capture_desktop(max_width.try_into()
-            .map_err(|_| Error::InvalidParams { detail: "maxWidth exceeds u32".into() })?)?;
+        let options = capture_options(params)?;
+        let shot = lunacua_native::win::capture::capture_desktop(
+            options.max_width.unwrap_or(0), options.cursor_style,
+        )?;
         // The JSON-RPC envelope and geometry need less than 1 KiB. Report an
         // oversized image as an RPC error rather than breaking the transport.
         if 4 * shot.jpeg.len().div_ceil(3) > crate::framing::MAX_WRITE_FRAME - 1024 {
@@ -1793,6 +1801,15 @@ mod approval_tests {
 #[cfg(test)]
 mod view_pointer_tests {
     use super::*;
+
+    #[test]
+    fn screenshot_options_accept_omitted_params_and_reject_invalid_dimensions_or_styles() {
+        assert!(capture_options(&Value::Null).unwrap().max_width.is_none());
+        assert_eq!(capture_options(&json!({"maxWidth": 0})).unwrap().max_width, Some(0));
+        for bad in [json!({"maxWidth": 4294967296u64}), json!({"maxWidth": -1}), json!({"cursorStyle": "bad"})] {
+            assert!(matches!(capture_options(&bad), Err(Error::InvalidParams { .. })));
+        }
+    }
     #[test]
     fn malformed_click_options_never_become_a_default_left_click() {
         assert_eq!(click_count(&json!({})).unwrap(), 1);

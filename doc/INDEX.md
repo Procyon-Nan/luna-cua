@@ -52,6 +52,8 @@ LivingFairy 的当前目标见[本机 Computer Use：会话与操作契约](02-d
 | [risks.md](05-operations/risks.md) | 20 条风险，按「别人做了很久才做对」排序 |
 | [implementation-status.md](05-operations/implementation-status.md) | 实现状态：构建产物、端到端验证记录、模块清单、与 Sky 的差异 |
 | [Windows 本机测试与项目审查记录](05-operations/2026-11-22-cua-findings.md) | 画图回合、已复现故障、源码发现及各项验收条件 |
+| [ChatLuna 工具结果转存交接](05-operations/2026-11-24-chatluna-tool-spill-handoff.md) | 图片超限后只剩文本的复现与宿主验收条件 |
+| [Windows helper 与 Sky 对照验收](05-operations/2026-11-25-helper-sky-verification.md) | 原始坐标、截图光标和 Alt 组合键的本机验证 |
 | [error-messages.md](05-operations/error-messages.md) | 从二进制提取的完整错误文案池——这些是给模型读的指令，不要改成人类向措辞 |
 
 ## 关键结论速查

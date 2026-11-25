@@ -20,10 +20,9 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::time::{Duration, Instant};
 
 use lunacua_native::win::cursor_manager::{self, CursorManager};
-use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Gdi::{
     DeleteObject, GetDC, GetDIBits, GetObjectW, ReleaseDC, BITMAP, BITMAPINFO, BITMAPINFOHEADER,
-    BI_RGB, DIB_RGB_COLORS, HBITMAP, HDC,
+    BI_RGB, DIB_RGB_COLORS, HBITMAP, HDC, RGBQUAD,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CopyIcon, DestroyIcon, GetCursorInfo, GetIconInfo, CURSORINFO, HCURSOR, ICONINFO,
@@ -175,8 +174,14 @@ fn mask_rows_uniform(bitmap: HBITMAP) -> Option<bool> {
         // 1bpp 的每行按 32 位对齐。
         let stride = width.div_ceil(32) * 4;
         let mut pixels = vec![0u8; stride * height];
-        let mut info = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
+        // GetDIBits 写入 1bpp 的两个调色板项；绑定中的 BITMAPINFO 只声明一个。
+        #[repr(C)]
+        struct MonoBitmapInfo {
+            header: BITMAPINFOHEADER,
+            colors: [RGBQUAD; 2],
+        }
+        let mut info = MonoBitmapInfo {
+            header: BITMAPINFOHEADER {
                 biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
                 biWidth: bm.bmWidth,
                 biHeight: bm.bmHeight,
@@ -185,7 +190,7 @@ fn mask_rows_uniform(bitmap: HBITMAP) -> Option<bool> {
                 biCompression: BI_RGB.0,
                 ..Default::default()
             },
-            ..Default::default()
+            colors: [RGBQUAD::default(); 2],
         };
         let dc: HDC = GetDC(None);
         let lines = GetDIBits(
@@ -194,7 +199,7 @@ fn mask_rows_uniform(bitmap: HBITMAP) -> Option<bool> {
             0,
             height as u32,
             Some(pixels.as_mut_ptr() as *mut c_void),
-            &mut info,
+            (&raw mut info).cast::<BITMAPINFO>(),
             DIB_RGB_COLORS,
         );
         ReleaseDC(None, dc);
@@ -216,7 +221,3 @@ fn mask_rows_uniform(bitmap: HBITMAP) -> Option<bool> {
         Some(ones * 2 == height && zeros * 2 == height)
     }
 }
-
-/// 让编译器知道 `HWND` 被引用（`GetDC(None)` 的 null 句柄类型由它推断）。
-#[allow(dead_code)]
-fn _hwnd_marker(_: HWND) {}

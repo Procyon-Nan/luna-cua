@@ -59,7 +59,7 @@ pub enum Event {
         width: u32,
         height: u32,
     },
-    /// 渲染资源丢失并已重建。helper 收到后重发最近一帧状态。
+    /// 覆盖层已重建渲染资源并重绘当前状态。
     Recreated { reason: String },
     /// 不可恢复的错误。进程随即退出。
     Failed { reason: String },

@@ -20,6 +20,7 @@ test('desktop mode exposes only the desktop client and clicks in screenshot pixe
   await assert.rejects(run('await desktop.click({x:25,y:10})'), /new desktop screenshot/)
   const shot = await run('var screen=async()=>{const [s]=await desktop.get_screenshot(); await nodeRepl.emitImage(s.data_url)}; await screen()')
   assert.equal(shot.content[0].type, 'file')
+  assert.equal(shot.content[0].imageDetail, 'original')
   assert.equal(shot.content[0].data.data, 'YWJj')
   const silent = await run('var [snapshot]=await desktop.get_screenshot()')
   assert.equal(silent.content.some(b=>b.type==='file'), false)
@@ -30,6 +31,22 @@ test('desktop mode exposes only the desktop client and clicks in screenshot pixe
   const launch = await run('var sent=await desktop.click({x:25,y:10,click_count:2}); if(sent!==undefined)throw Error("expected void"); await screen()')
   assert.equal(launch.content[0].type, 'file')
   assert.match(launch.content.at(-1).text, /desktop click: sent/)
+})
+
+test('host cursor setting reaches both capture modes and cannot be overridden by model options', async () => {
+  for (const mode of ['window', 'desktop']) {
+    for (const cursorStyle of [undefined, 'hidden', 'system', 'highlight']) {
+      const cell = await start({ mode, cursorStyle }, { FIXTURE_CURSOR_STYLE: cursorStyle ?? 'hidden' }).cell
+      try {
+        await cell.run(mode === 'desktop' ? 'await desktop.get_screenshot()'
+          : 'var [w]=await computer.windows();await w.observe()', signal)
+        if (mode === 'window') {
+          await assert.rejects(cell.run('await w.observe({cursorStyle:"highlight"})', signal), /invalid observe option/)
+          await assert.rejects(cell.run('await w.observe({maxWidth:512})', signal), /invalid observe option/)
+        }
+      } finally { await cell.close() }
+    }
+  }
 })
 
 // Read the fixture's input ledger through a second RPC, independently of the JS return value.
@@ -180,7 +197,7 @@ test('two windows and JS bindings persist across tool calls; image, dispatch and
   // Requesting a screenshot of a background window is not evidence of a focus takeover.
   await assert.rejects(() => run('await mail.observe()'), /background window/)
   const view = await run('await mail.activate(); var v = await mail.observe({tree:true})')
-  assert.deepEqual(view.filter(b => b.type === 'file'), [{type:'file', mediaType:'image/png', data:{type:'data', data:'Y3Vh'}}])
+  assert.deepEqual(view.filter(b => b.type === 'file'), [{type:'file', mediaType:'image/png', imageDetail:'original', data:{type:'data', data:'Y3Vh'}}])
   const result = await run('await v.click({x:5,y:2}); var after = await mail.observe({tree:true}); show(after)')
   assert.equal(JSON.parse(result.find(b => b.type === 'text').text).documentText, '1')
   assert.equal(result.filter(b => b.type === 'file').length, 1)
