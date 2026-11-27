@@ -1,6 +1,10 @@
 /target
+/tmp/
 /.codegraph/
 /packages/core/lib/
+/packages/core/LICENSE
+/packages/win32-x64/LICENSE
+/packages/win32-x64/notices/
 /packages/win32-x64/bin/
 __pycache__/
 *.pyc

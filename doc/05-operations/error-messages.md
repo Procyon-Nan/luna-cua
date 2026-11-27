@@ -1,6 +1,6 @@
 # 错误文案池
 
-从两个 helper 二进制与 JS 传输层提取。**这些是给模型读的英文指令，不是给人看的错误提示**，不要改成人类向措辞，也不要翻译。
+本页保存参考产品的两个 helper 二进制与 JS 传输层中的英文诊断原文，供对照触发条件和恢复动作。
 
 ## 中断与回合
 
@@ -40,11 +40,7 @@ user input was detected in this window; call get_window_state before continuing
 user input monitor unavailable; guarded input cannot continue
 ```
 
-第一行触发于「当前窗口出现了上次观察时没有的元素」，不是「检测到键入事件」。反汇编依据见 [../01-reference/sky-helper-internals.md](../01-reference/sky-helper-internals.md) 第 2.2 节。重新观察会把新元素加进已知集合，错误自然消失。
-
-第二行是已知元素集合未建立时的降级（内部哨兵值 `-1`）——此时**拒绝输入**而不是假装没事。
-
-**保留原文案。** 这两句是给模型读的，措辞已经把「该做什么」写在里面了（`call get_window_state before continuing`）。
+第一行表示当前窗口出现上次观察集合以外的元素，处理方式是重新观察。第二行表示已知集合尚未建立（内部哨兵值 `-1`），执行器拒绝输入。见[界面改动检测分析](../01-reference/sky-helper-internals.md)。
 
 ## 窗口状态异常
 
@@ -108,7 +104,7 @@ HTML paste to an inactive Chromium page is not supported without activating its 
 native paste exceeded its time limit; inspect the app before retrying
 ```
 
-`verify clipboard text before paste` 与 `clipboard did not contain requested text after setting it` 说明 Sky 的粘贴是**写后读回校验**的。这个必须抄。
+`verify clipboard text before paste` 与 `clipboard did not contain requested text after setting it` 说明 Sky 的粘贴是**写后读回校验**的。
 
 ## 错误码常量
 
@@ -137,7 +133,7 @@ executable path changed while resolving it
 executable path could not be resolved
 ```
 
-第一条证明 Sky **承认 UIPI 会限制能力**，而不是静默失败。
+第一条说明目标窗口的完整性级别高于 helper 时，无障碍访问受限。
 
 ## 应用与窗口发现
 
@@ -210,7 +206,7 @@ computer use hotkey event exceeded 1 KiB
 
 ## 系统噪声窗口黑名单
 
-这些必须从窗口枚举中过滤，否则树里全是垃圾：
+参考实现过滤的系统辅助窗口包括：
 
 ```
 Backstop Window
@@ -240,13 +236,6 @@ Codex is using your computer
 Esc to cancel
 ```
 
-## 关于 luna-cua 的取舍
+## 用于诊断时
 
-这些文案是 Sky 的**产品措辞**，其中「Computer Use」是 Codex 的产品名。luna-cua 需要替换主语，但**必须保留句式与信息量**：
-
-| Sky | luna-cua |
-|---|---|
-| `Computer Use was stopped by the user with the physical Escape key.` | `Luna was stopped by the user with the physical Escape key.` |
-| `call get_window_state before using this window` | **原样保留**——这是给模型的指令，不是产品文案 |
-
-判断标准：**含产品名的换，纯技术指令的留**。
+引用上面的文案时，同时记录工具名、触发条件和下一步操作。对 luna-cua 的错误应使用当前 SDK 暴露的方法名，让调用方能直接执行恢复动作。

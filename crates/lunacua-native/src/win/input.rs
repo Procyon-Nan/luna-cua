@@ -1,16 +1,7 @@
 //! 输入派发：`SendInput`、焦点管理、剪贴板。
 //!
-//! 三条本机实测出来的硬事实决定了这个模块的形状：
-//!
-//! 1. **`SendInput` 只进焦点窗口**，没有 target 概念。A/B 双窗口测试：A 在前台
-//!    文本落 A，B 切前台文本落 B。所以每个动作前必须先确认/建立前台。
-//! 2. **`INPUT` 结构体在 x64 上是 40 字节**。用 28 字节的旧定义会让 `SendInput`
-//!    返回 0 且 `GetLastError()` 为 0——静默失败，没有任何诊断信息。
-//! 3. **`SetForegroundWindow` 不保证成功**。非前台进程调用会被焦点窃取防护拦下，
-//!    返回 False 且前台不变。调用后必须校验 `GetForegroundWindow`。
-//!
-//! 中文与 emoji 走 `KEYEVENTF_UNICODE`，每个 UTF-16 码元一个 `INPUT`，
-//! 代理对分两次发出。
+//! SendInput 按当前前台和焦点派发。窗口动作调用方负责确认目标；请求包含的 INPUT 结构使用系统绑定定义的大小。
+//! Unicode 输入按字符分批发送，代理对的两个 UTF-16 码元属于同一批次。
 
 use windows::Win32::Foundation::{CloseHandle, HWND};
 use windows::Win32::System::DataExchange::{
@@ -84,9 +75,7 @@ impl MouseButton {
 ///    队列会被绑在一起。
 /// 3. `SetWindowPos` 到 `HWND_TOP` 加 `BringWindowToTop`。
 ///
-/// **不用最小化-还原**。那条路径会破坏用户窗口状态：最大化的窗口还原后
-/// 变成普通尺寸，最小化的窗口可能停在最小化状态。本机实测还把原本可见的
-/// 其他窗口一并带离了桌面。
+/// 激活流程保留窗口的显示状态。
 pub fn activate(hwnd: HWND) -> Result<()> {
     use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -351,9 +340,7 @@ pub fn move_pointer(screen_x: i32, screen_y: i32) -> Result<()> {
 
 /// 把指针移到屏幕坐标处并按下某个键，不抬起。
 ///
-/// 与 `click_at` 分成两个原语的理由：Sky 的 `desktop_mouse_down` /
-/// `desktop_mouse_up` 就是分开的，拖拽句柄靠它们把「按住」这个状态跨多次
-/// 调用保留下来。合并成一个原语就无法表达「中途截图看看」。
+/// 鼠标按下状态可跨调用保持，直到显式释放或结束回合。
 pub fn mouse_down(screen_x: i32, screen_y: i32, button: MouseButton) -> Result<()> {
     move_with_button(screen_x, screen_y, button.down_flag())
 }
@@ -373,8 +360,7 @@ fn move_with_button(screen_x: i32, screen_y: i32, button_flag: windows::Win32::U
 
 /// 在当前指针位置抬起某个键。
 ///
-/// 不带坐标：`SendInput` 的抬起事件作用于光标所在处，而拖拽句柄在
-/// `mouse_down` 之后可能已经移动过多次，使用快照里的起点会把它拽回去。
+/// 抬起事件作用于当前光标位置，保留拖动后的坐标。
 pub fn mouse_up(button: MouseButton) -> Result<()> {
     send(&[mouse_input(button.up_flag(), 0, 0, 0)])
 }
@@ -436,7 +422,7 @@ pub fn type_text(text: &str) -> Result<()> {
 
 /// 字符之间的间隔（毫秒）。
 ///
-/// 本机实测（记事本 WinUI，2026-11-22）——这是唯一能稳定通过的参数组合：
+/// 本机记事本（WinUI，2026-11-22）的输入对照记录：
 ///
 /// | 方式 | 结果 |
 /// |---|---|
@@ -445,9 +431,7 @@ pub fn type_text(text: &str) -> Result<()> {
 /// | **逐字符、间隔 30 ms** | 30/35/40/50/60 ms 各 3 次全部正确 |
 /// | 逐字符、间隔 20 ms | 0/3 |
 ///
-/// 机制：WinUI 的文本输入管线把同一「输入帧」内的重复按键事件合并成按住不放，
-/// 后续 down 被吞、keyup 只投递一次。间隔 30 ms 是它的输入合并窗口与本机
-/// 合成节拍的实测边界。观察绑定的文本动作与原始逐字输入共用该间隔。
+/// 使用这次测试中通过的最短逐字符间隔。
 pub(super) const TYPE_CHAR_GAP_MS: u64 = 30;
 
 /// 每个 Unicode 字符单独投递；两个 UTF-16 代理码元属于同一批次。
@@ -670,8 +654,7 @@ pub fn paste_text(text: &str) -> Result<()> {
 
 /// 检查当前完整性级别是否允许向目标进程发送输入。
 ///
-/// UIPI 会静默丢弃来自较低完整性进程的输入事件：`SendInput` 返回成功但
-/// 事件没有到达。因此必须在派发前检查，而不是从返回值推断。
+/// 派发前比较当前进程与目标进程的完整性级别。
 pub fn ensure_input_allowed(target_pid: u32) -> Result<()> {
     let own = crate::win::process::own_integrity_level()?;
     match crate::win::process::integrity_level_of_pid(target_pid) {
@@ -680,8 +663,7 @@ pub fn ensure_input_allowed(target_pid: u32) -> Result<()> {
             target_il: target.0,
             self_il: own.0,
         }),
-        // 查不到目标进程时放行：OpenProcess 对某些进程直接失败（本机实测），
-        // 拒绝会让这些应用完全不可操作。真正的失败会在 SendInput 事件数校验里暴露。
+        // 无法读取目标进程级别时跳过这项预检，实际派发仍检查 SendInput 返回的事件数。
         Ok(_) | Err(_) => Ok(()),
     }
 }

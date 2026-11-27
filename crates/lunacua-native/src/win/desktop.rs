@@ -1,20 +1,6 @@
 //! 桌面级坐标输入：没有目标窗口的点击、移动、滚动、拖拽。
 //!
-//! 方法集合与 Sky 的 `Desktop.Client`（`@oai/sky` 的 `types/Desktop.d.ts`）
-//! 一一对应：
-//!
-//! | Sky | 这里 |
-//! |---|---|
-//! | `desktop_get_screenshot` | `capture_desktop`（helper 侧） |
-//! | `desktop_click` / `desktop_move` / `desktop_scroll` | `click` / `move_pointer` / `scroll` |
-//! | `desktop_mouse_down` / `desktop_mouse_up` | `mouse_down` / `mouse_up` |
-//! | `desktop_type_text` / `desktop_press_key` / `desktop_paste` | `type_text` / `press_key` / `paste` |
-//! | `desktop_cancel` / `desktop_close` | `cancel` / `close` |
-//! | `drag`（`path: Point[]`） | `drag` |
-//!
-//! `drag_handle()` 在 Sky 里完全由客户端 JS 用 `desktop_mouse_down` →
-//! `desktop_move` → `desktop_mouse_up` 拼出来，helper 没有对应方法；这里同样
-//! 由 TS 侧的 `dragHandle()` 拼，不做成 helper 方法。
+//! 点击、移动、滚动与拖动共享桌面截图记录。拖动句柄由客户端组合鼠标按下、移动和释放操作。
 //!
 //! 指针操作校验点是否落在桌面截图覆盖的屏幕区域；键盘和粘贴直接操作当前焦点。
 //!
@@ -27,13 +13,12 @@ use crate::win::input::{self, MouseButton};
 use crate::win::window::Rect;
 use crate::win::registry::RecordedScreenshot;
 
-/// Sky 在缺少截图时的原文。逐字保留，便于与真实客户端对照。
+/// 缺少桌面截图时返回的诊断。
 pub const NEEDS_SCREENSHOT: &str = "Take a new desktop screenshot before sending input";
 
 /// 桌面截图注册表。
 ///
-/// 与窗口观察注册表分开：窗口观察绑定的是「某个窗口的树」，桌面截图绑定的是
-/// 「整个虚拟桌面的一帧」。放在一起会让「桌面上点一下」意外地要求一个窗口。
+/// 每条桌面截图记录保存捕获区域和像素尺寸，独立于窗口观察。
 #[derive(Default)]
 pub struct Shots {
     serial: u64,
@@ -130,7 +115,7 @@ pub fn move_pointer(x: i32, y: i32) -> Result<Dispatched> {
 }
 
 /// 在屏幕坐标处滚轮。`vertical` / `horizontal` 单位是 `SendInput` 的滚轮单位，
-/// 一格是 120——与 Sky 的 `120 is one wheel notch` 一致。
+/// 一格滚轮对应 120 单位。
 pub fn scroll(
     x: i32,
     y: i32,
@@ -149,15 +134,14 @@ pub fn mouse_down(
     settle(input::mouse_down(x, y, button))
 }
 
-/// 抬起鼠标键。位置就是当前光标位置——`mouse_down` 之后可能已经移动过。
+/// 在当前指针位置释放鼠标键。
 pub fn mouse_up(button: MouseButton) -> Result<Dispatched> {
     settle(input::mouse_up(button))
 }
 
 /// 按顺序拖过一串点。
 ///
-/// Sky 的 `drag` 就是这个形状：`path[0]` 按下，中间的点逐个移动，
-/// `path[last]` 之后抬起。少于两个点时拒绝——一个点的「拖拽」没有意义。
+/// 在路径起点按下鼠标键，依次移动到各点，并在终点释放。
 pub fn drag(
     shots: &Shots,
     shot: Option<&str>,

@@ -1,6 +1,6 @@
 # Rust helper 的行为规格（从二进制提取）
 
-`codex-computer-use.exe` 的闭源部分不是黑盒。除协议外，它的行为契约以**字符串常量**的形式完整存在于 `.rdata` 段里：错误文案、格式化模板、字段标签、方法名、词典表。
+`codex-computer-use.exe` 的 `.rdata` 包含错误文案、格式化模板、字段标签、方法名和词典。下文将字符串证据与反汇编结果分别标记。
 
 这份文档按机制组织这些证据。所有引文都来自 `bin/windows/codex-computer-use.exe`（1,548,592 字节）的 `strings -n 8` 输出与原始 `.rdata` 转储。
 
@@ -20,7 +20,7 @@
 
 - **反汇编确证** —— 从 `.pdata` 函数表 + capstone 反汇编读出的控制流与立即数，见第七节
 - **导入表确证** —— `objdump -p` 直接读出
-- **字符串读到** —— 字符串本身是原文，但语义可能需要推断，推断处已明确标注
+- **字符串读到** —— 引用常量原文；解释另标依据
 - **未决** —— 无法从二进制确定数值、枚举、默认值的地方，统一在第十九节列出
 
 ## 二、导入表：用了哪些 Win32 API
@@ -42,9 +42,9 @@ user32.dll: SendInput, keybd_event, SetCursorPos, SetForegroundWindow,
 > 旧结论：Sky 的输入走「UIA → PostMessage → SendInput」三级阶梯。
 > 事实：**Sky 的 Windows helper 只有 SendInput 一条输入通道。**
 
-连带推论：ZCode 的 `WM_CHAR` 后台输入路线是 ZCode 自己的创新，Sky 没有这一步。我们文档里那句「Sky 的做法是三级阶梯」需要改成「ZCode 的做法是三级阶梯」。
+ZCode 文档另列了 `WM_CHAR` 后台输入路径。
 
-`keybd_event` 也在导入表里，但它是 `SendInput` 的旧版替代品，通常用于覆盖层里的光标抑制相关逻辑，不是输入主通道。证据：字符串里 `SendInput sent \n events; GetLastError=` 是输入失败时的诊断文案，说明 `SendInput` 是主路径。
+导入表还列有 `keybd_event`。错误文案 `SendInput sent \n events; GetLastError=` 记录了 `SendInput` 的投递结果；导入记录未说明 `keybd_event` 的调用场景。
 
 **`SendInput` 的调用点已确认唯一**（`0xaf55a`，func `0xaf523`），且 `sizeof(INPUT)` 是硬编码的：
 
@@ -67,7 +67,7 @@ user32.dll: SendInput, keybd_event, SetCursorPos, SetForegroundWindow,
 0xaf55a  call [SendInput]
 ```
 
-`r8d = 0x28` = 40 字节，与 x64 上 `INPUT` 结构体的实际大小一致，**印证了本机实测的「用 28 字节旧定义会静默失败」那个坑**。Sky 用的是正确的 40 字节定义。
+`r8d = 0x28` 对应 x64 `INPUT` 的 40 字节长度；本机探针使用 28 字节声明时，`SendInput` 返回 0。
 
 返回值检查也很严格：`cmp eax, esi; jne 0xaf5a1` —— `SendInput` 返回的事件数必须等于请求数，否则走错误路径（`0xaf5a1` 调 `GetLastError` 并格式化 `SendInput sent <n> events; GetLastError=<e>`）。
 
@@ -127,20 +127,20 @@ SetWinEventHook, UnhookWinEvent
 
 `0x6248d` 本身是标准哈希集合插入：`shr rbx, 0x39` 取高位做墓碑标记（open addressing），写 `[rcx + rdx]` 与 `[rcx + r8 + 0x10]` 两个位置配合探测。
 
-### 2.2.1 修正：这不是「用户输入检测」，是「用户是否改动了 Agent 已知的元素」
+### 2.2.1 已知元素集合的变更检测
 
 把上面三条串起来，机制是：
 
 ```
 get_window_state
   → 遍历无障碍树，把每个元素的标识写进集合 S
-（用户可能在此之后操作界面）
+（两次采样之间允许用户操作界面）
 动作派发前
   → 比较当前窗口的可访问元素与集合 S
   → 有元素不在 S 里 → "user input was detected in this window"
 ```
 
-**判定依据是「出现了 Agent 上次观察时不存在的元素」，不是「检测到输入事件」。**
+**判定条件：这次采样出现了上次观察没有的元素。**
 
 这解释了文案为什么要求 `call get_window_state before continuing`：重新观察会把新元素加进 S，错误自然消失。
 
@@ -154,7 +154,7 @@ get_window_state
 
 即它对「界面结构变化」敏感，对「同一元素的内容变化」不敏感。键入文字改变的是 Value 属性而非元素集合，所以这条机制抓不到。
 
-这与 Sky 的 SKILL 纪律一致：它要求「动作后重新观察」，而不是「检测用户输入」。SKILL 里的原话是 element indexes 只在产生它们的那次观察里有效。
+Sky 的操作手册要求动作后刷新观察，元素索引仅用于产生该索引的观察。
 
 ### 2.2.2 降级语义
 
@@ -228,7 +228,7 @@ SoftwareBitmap.CreateCopyFromSurfaceAsync
   → InMemoryRandomAccessStream → DataReader → bytes → base64
 ```
 
-输出是 **JPEG**，不是 PNG（`image/jpeg` 出现，`image/png` 不出现）。
+观察到的媒体类型常量为 `image/jpeg`。
 
 ### 2.5 窗口与进程
 
@@ -411,7 +411,7 @@ windows powershell
 windows terminal
 ```
 
-`uninstall` 不是应用名，所以这更像**窗口标题关键词**而非进程名。luna-cua 不做对应实现。
+列表中包含 `uninstall`。当前证据仅确认字面量相邻，未定位匹配目标或分支。
 
 ### 4.6 浏览器
 
@@ -676,7 +676,7 @@ child.y2 - 1 >  parent.y2 ?
 
 Linux 侧 `accessibility_tree.js`（完全可读）实现的是**同一类问题的另一套解法**：它不做深度/子数硬截断，而是按「角色白名单 + 状态重要性 + 文本包含」做语义剪枝。
 
-两套规则可以叠加：Windows 侧的硬截断是防爆保护，Linux 侧的语义剪枝是压缩质量。luna-cua 需要两者都有——先语义剪枝，再硬截断兜底。下一节是 Linux 侧的完整规则。
+Windows 的输出预算限制总量，Linux 的剪枝规则决定优先保留的节点。两者可分别测试，下一节列出 Linux 规则。
 
 ## 八、Linux 侧格式化器：可读的参考实现
 
@@ -805,9 +805,9 @@ element_index 输入
 
 **所以 Sky 的 `element_index` 有运行时校验，会硬失败，不会静默点错。** 这与 full-desktop 的 `element_id` 是同一个模型，只是命名不同。
 
-### 9.1 注册表里缓存的是什么：元素，不是坐标
+### 9.1 注册表缓存的 UIA 元素
 
-`element <id> has no cached bounds` 这条文案容易被误读成「按 id 查坐标再点击」。**不是。** 缓存的是 UIA 元素句柄（元素对象本身），bounds 是从元素上现取的属性；报错的意思是「这个句柄取不到 BoundingRectangle」，不是「没有存下坐标」。
+缓存项持有 UIA 元素句柄。点击时读取该元素的 `BoundingRectangle`；读取失败时返回 `element <id> has no cached bounds`。
 
 这一点由另外两条证据交叉确认：
 
@@ -855,7 +855,7 @@ element_index
 
 这个设计有一个直接后果：**`click_element` 会抢焦点**，因为终点是 `SendInput`。它与 Sky 唯一可用的输入通道一致——整个 helper 只有 `SendInput`，所以任何「点」都是真实鼠标事件。
 
-对我们的影响：如果按 ZCode 的三级阶梯做，`click_element` 可以走 `InvokePattern` 而不抢焦点，这是 ZCode 相对 Sky 的真实优势。但代价是 `InvokePattern` 的覆盖率不确定（本机实测各窗口都有 invoke，但 Chromium 内容区经常只有 `LegacyIAccessible`）。这条进 [parity-matrix](../02-design/parity-matrix.md) 作为「改」而不是「建」。
+本机测试中，部分控件暴露 `InvokePattern`，部分 Chromium 内容区只提供 `LegacyIAccessible`。因此，调用方应读取当前元素支持的模式。见[设计矩阵](../02-design/parity-matrix.md)。
 
 我此前把它和 `element_id` 对立起来是错误的。正确的对比是：
 
@@ -866,9 +866,9 @@ element_index
 | 失效表现 | 硬失败，带明确文案 | 硬失败 |
 | 真正的问题 | **id 的作用域是「最近一次 state」，但校验只保证「元素还是那个元素」，不保证「还是用户看到的那个状态」** | 无此问题（显式绑定） |
 
-真正的差别在于：window2 的校验是「元素身份还在」，不是「你基于的观察还有效」。元素可能仍在同一位置、同一 RuntimeId，但界面语义已经变了（比如列表滚动后同一个按钮对应的行不同了）。这一层 Sky 没有防，靠 SKILL 里的「动作后重新观察」纪律来约束。
+window2 校验元素身份。列表滚动后，控件可保留相同的 RuntimeId 和位置，却对应另一行数据。操作手册要求动作后重新观察。
 
-这正是我们在 `lunacua-protocol` 里设计 `observationId` 的原因：**把「你基于哪次观察」变成可校验的显式参数**。这不是推翻 Sky 的做法，是在它的基础上补上它缺的那一环。
+luna-cua 使用 `observationId` 表示输入所依据的观察，使服务端能检查观察是否过期。
 
 ## 十、输入路径
 
@@ -1109,7 +1109,7 @@ window id out of range: <n>
 
 `x-oai-cua-request-budget-ms` 既是 JS 传输层加的 meta 键，也是 helper 侧读的预算值。每个请求带自己的超时预算，超了报 `computer-use request budget exhausted`。
 
-`window id out of range` 说明 window id 也是注册表分配的序号，不是 HWND 直接转换——有范围检查。
+错误文案 `window id out of range` 说明实现检查标识范围；仅凭文案无法还原窗口 ID 的生成方式。
 
 ## 十五、中断机制
 
@@ -1188,11 +1188,11 @@ cacheDiagnostics: {
 | 字段 | 含义 |
 |---|---|
 | `rootHwnd` vs `inputHwnd` | 窗口的根句柄与实际接收输入的句柄分开记录（UWP / 多进程窗口） |
-| `snapshotRevision` vs `accessibilityRevision` | 截图与无障碍树有各自的版本号，不是一个 |
+| `snapshotRevision` / `accessibilityRevision` | 截图和无障碍树分别保存版本号 |
 | `captureCachedSessionCount` | 有多少个缓存的截图会话 |
 | `lastCaptureInvalidationReason` | 上次截图缓存失效的原因 |
 
-`captureCachedSessionCount` 与 `computer-use cached capture session failed` 证明**截图会话是缓存的**，不是每次都新建 WGC 会话。这与 `FrameArrived timed out` 一起说明：它订阅 `FrameArrived` 事件等新帧，而不是轮询 `TryGetNextFrame`。
+`captureCachedSessionCount`、`computer-use cached capture session failed` 和 `FrameArrived timed out` 分别记录缓存计数、复用失败和等待新帧超时；会话失效路径见第 19.5 节。
 
 ## 十八、对我们实现的影响
 
@@ -1202,7 +1202,7 @@ cacheDiagnostics: {
 |---|---|
 | Sky 输入走 UIA → PostMessage → SendInput 三级阶梯 | **只有 SendInput**。PostMessage 在导入表里不存在 |
 | Sky 的 `element_index` 无校验、静默漂移 | **有三重运行时校验**（runtime ID / 进程 / 父节点），会硬失败 |
-| 用户输入检测靠全局输入钩子 | **不是钩子也不是事件**。是「当前元素集合 vs 上次观察记录的集合」的比对（已反汇编确证） |
+| 用户输入检测依赖全局钩子 | 反汇编显示判定比较当前元素集合与上次观察记录的集合 |
 | `click_element` 走 `InvokePattern` | **不走 pattern**。二进制里 `InvokePattern` 出现 0 次；元素只用来取 bounds |
 | `stdin line exceeded 1 MiB` 是 window2 的限制 | 属于 **Swift helper**（`windows_desktop`），Rust helper 无对应文案 |
 
@@ -1245,10 +1245,9 @@ overlay\                本期不做
 
 若不做 overlay，`src\overlay\system_cursor_manager.rs` 也没有意义——光标抑制的唯一目的是让自绘光标可见。两者在 luna-cua 都已实现。
 
-## 十八点五、实现补完：实现过程中实测出的行为（Sky 二进制里没有的部分）
+## 十八点五、luna-cua 的 Windows 原生测试
 
-Sky 的源码不可得，所以它是怎么处理下面这些情况的无法从二进制读出。本实现
-遇到并解决了，结论与证据一并记在这里，作为对 Sky 行为的**补充**而不是复现。
+以下记录来自 luna-cua 的 Windows 实现与探针，分别列出调用条件和测量结果。
 
 ### A. 代理对必须按「双下双上」顺序发送
 
@@ -1264,7 +1263,7 @@ U+FFFD。
 **判据**：Win+R 运行对话框（原生 `EDIT`）输入 `abc 中文 😀`，两种顺序各三轮。
 改正后每次都是 `abc 中文 😀`。
 
-### B. `IWICStream::InitializeFromMemory` 的 `Stat().cbSize` 是容量不是长度
+### B. `IWICStream::InitializeFromMemory` 返回的 `Stat().cbSize` 表示容量
 
 用 `Stat` 取 JPEG 字节数会拿到预分配缓冲区大小（等于容量），读出来是「JPEG
 头 + 一大段零」。正确的是 `Seek(0, STREAM_SEEK_CUR)` 的返回位置。诊断现象：
@@ -1332,16 +1331,14 @@ UIA 的 `FindAll` 返回的元素**不带缓存**，随后读 `CachedXxx` 全部
 
 三项旧缺口已在下面「十九点五」一节闭合。当前仍未取出的：
 
-| 项 | 为什么 | 能不能再挖 |
+| 项目 | 后续查证入口 | 本次结果 |
 |---|---|---|
-| UIA 超时值 | COM 调用通过虚表，超时是 `IUIAutomation2` 上的 `SetConnectionTimeout` 实参 | 可能 |
-| JPEG 质量值 | `BitmapTypedValue.Create` 的实参 | 可能 |
-| 键名 → VK 映射表 | 表在 `.rdata` 里是数据，可逐项解 | 可能，工作量大 |
-| 应用词典的引用点 | 三份词典只有本体，使用处没有文案 | 难 |
+| UIA 超时值 | 需追踪 `IUIAutomation2::SetConnectionTimeout` 的调用参数 | 未定位参数值 |
+| JPEG 质量值 | 需追踪 `BitmapTypedValue.Create` 的调用参数 | 未定位参数值 |
+| 键名 → VK 映射表 | 需核对 `.rdata` 中的表项和索引 | 未提取全表 |
+| 应用词典的引用点 | 词典字面量的调用方 | 未定位匹配分支 |
 
-**方法论**：`.pdata` + 反汇编这条路对剩下的项都适用。只要是对固定数据的比较，立即数就在代码里。真正不可恢复的只有「需要跑起来才知道」的行为，比如某个应用会不会真的暴露无障碍元素。
-
-这些需要我们自己定，并用实测调整。
+应用是否暴露无障碍元素还需要观察实际运行中的控件。
 
 ## 十九点五、三项旧缺口的结论
 
@@ -1406,13 +1403,9 @@ UIA 的 `FindAll` 返回的元素**不带缓存**，随后读 `CachedXxx` 全部
 的语义是「缓存返回了 Ok 或 Err，两者都走同一段收尾」。缓存未命中时（`0x3ef0f`
 返回 `-1`）直接跳到 `0x3dafa` 的新建路径。
 
-**结论：失效原因是「上一次取帧失败」，不是「会话变旧」。** 没有基于时间的过期，
-也没有版本号比较。`lastCaptureInvalidationReason` 的写入点没有定位到具体函数，
-但从「唯一会丢弃整条会话的路径就是失败日志」这一点看，它记录的只能是失败原因。
+该路径在取帧失败后重建会话；本次分析未在路径上发现按时间或版本过期的条件。未定位 `lastCaptureInvalidationReason` 的写入点。
 
-luna-cua 的 `Capturer::invalidate()` 是显式调用（`observe` 里激活窗口后调
-一次），比 Sky 保守：Sky 只在失败后重建，我们额外在每次观察前主动丢弃，因为
-焦点切换后旧会话的第一帧可能是切换前的画面（18 点五 I 条的实测结论）。
+luna-cua [窗口捕获实现](../../crates/lunacua-native/src/win/capture.rs)按显示器和光标捕获选项复用会话。截取区域超出当前帧时使缓存失效并报告窗口边界变化。
 
 ## 二十、反汇编工具链
 

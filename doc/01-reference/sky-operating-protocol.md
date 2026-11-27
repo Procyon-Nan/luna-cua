@@ -1,6 +1,6 @@
 # 操作协议：模型应该怎样使用执行器
 
-Sky 包里除了 API 文档，还有 5 份 `SKILL.md` —— **这是给模型读的操作手册**，不是给人读的 API 参考。这部分比 API 本身更值钱，因为它编码了「怎么用才不出错」。
+Sky 包中的 5 份 `SKILL.md` 说明如何选择窗口、根据截图或树执行一次动作、刷新观察并确认结果。
 
 ## 位置
 
@@ -54,7 +54,7 @@ try {
 
 1. **动作前把 `state` 置 null** —— 强制自己在失败后不能拿旧状态继续
 2. **动作后立刻重新观察**，不信任动作返回值
-3. **失败时的错误文案是 `outcome is unknown`，不是「失败」** —— 因为输入可能已经生效
+3. 出现 `outcome is unknown` 时，先观察结果。直接重发会在上一次输入已到达时重复执行。
 
 ## 选目标的铁律
 
@@ -91,9 +91,9 @@ await sky.activate_window({ window: targetWindow })
 globalThis.state = await sky.get_window_state({ window: targetWindow })
 ```
 
-**`requireUniqueWindow` 是关键**：候选窗口不是恰好一个就报错，把候选列表打出来让人选。
+`requireUniqueWindow` 在候选窗口数量不等于 1 时返回错误并列出候选窗口。
 
-这条规则直接对应我们的 `Observation` 设计——`elementId` 必须来自一次具体的观察，不能靠猜。
+luna-cua 的 `elementId` 来自产生该元素的一次观察。
 
 ## 状态失效的恢复流程
 
@@ -123,7 +123,7 @@ SKILL 的原则：
 > If state capture or window activation fails, stop using prior coordinates or element indexes.
 > Refresh the app/window selection and retry once; report the exact error if recovery fails.
 
-**最多重试一次。** 不是指数退避，不是循环重试。
+手册在此处限制为一次重试。
 
 对应我们的 `-32009`（超时，结果未知）：**不能重试**，必须先观察。
 
@@ -150,7 +150,7 @@ SKILL 的原则：
 > Screenshots returned by `get_window_state` are displayed automatically.
 > Do not decode, save, print, or emit them again solely for inspection.
 
-因为 Sky 的 `get_window_state` 会自动 emit 图。**我们的设计不复刻这个副作用**，所以这条纪律变成：截图只有在调用方明确要求时才返回，调用方自己决定要不要给模型看。
+Sky 的窗口客户端会展示 `get_window_state` 返回的截图。luna-cua 的 `win.observe()` 也返回截图；全桌面模式由调用方显式调用 `emitImage`。
 
 ## 模态对话框的处理
 
@@ -187,22 +187,13 @@ macOS 有 `get_app_state` 返回 diff 的机制，SKILL 说：
 | 选目标必须恰好一个候选窗口 | **采纳**，在工具层强制 |
 | 动作前把旧 state 置 null | **采纳**，协议层用 `observationId` 强制 |
 | 动作后立刻重新观察 | **采纳** |
-| 失败文案是「结果未知」不是「失败」 | **采纳**（`-32009`） |
+| 结果未知时重新观察 | `-32009` 表示结果未知 |
 | 最多重试一次 | **采纳** |
 | 恢复链 list → get → activate → observe | **采纳** |
 | 不显式 sleep，让 runtime 等 | **改为**显式 `waitForStable` |
-| 截图自动 emit | **不采纳** |
+| 截图自动展示 | 窗口模式自动展示；全桌面模式显式 `emitImage` |
 | 默认 diff 树 | **不采纳** |
 
-## 我们要新增的一条
+## 用户接管
 
-Sky 没有明确要求的：**动作前的用户输入检测**。
-
-Sky 的实现里有这条（错误文案 `user input was detected in this window`），但 SKILL 手册里没有对应的操作纪律。
-
-我们应当在工具描述里写明：
-
-> 如果上一步动作返回「检测到用户输入」，不要重试，先观察。
-> 用户可能正在操作同一窗口，继续输入会与用户争抢。
-
-这条是你之前提到的「用户中途切走打字」场景的正解——**不是靠模型自觉，而是靠执行器检测 + 明确的错误语义**。
+helper 中包含 `user input was detected in this window` 错误文案。收到用户接管回执后，停止继续发送输入。

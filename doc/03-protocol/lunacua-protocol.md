@@ -1,6 +1,6 @@
 # luna-cua 协议
 
-luna-cua 自己的传输协议。设计依据见 [../03-protocol/sky-transport.md](../03-protocol/sky-transport.md)（Sky 的实现）与 [../02-design/architecture.md](../02-design/architecture.md)。
+本文记录 stdio 协议的帧格式、调用示例与设计背景。当前支持的方法由 [helper 分派表](../../crates/lunacua-helper/src/protocol.rs)和[窗口协议实现](../../crates/lunacua-helper/src/window_protocol.rs)定义。
 
 ## 与 Sky 的差异
 
@@ -9,7 +9,7 @@ luna-cua 自己的传输协议。设计依据见 [../03-protocol/sky-transport.m
 | 帧格式 | Windows NDJSON / macOS u32 LE | **统一 u32 LE** |
 | 信封 | 自定义 `{id, method, params, meta}` | **JSON-RPC 2.0** |
 | 回合 | `meta.session_id` + `meta.turn_id` | 显式 `session.start` / `session.end` |
-| 预算 | `meta["x-oai-cua-request-budget-ms"]` | JSON-RPC 默认超时机制 |
+| 预算 | `meta["x-oai-cua-request-budget-ms"]` | TypeScript 传输层为请求设置超时 |
 | 审批 | 响应内嵌 `approvalRequest` + 重发 | 错误回执携带应用信息和单次 `approvalId`，宿主取得同意后恢复原请求 |
 | 展示事件 | 无（覆盖层在独立进程） | **协议一等公民** `event.dispatch` |
 
@@ -31,7 +31,7 @@ luna-cua 自己的传输协议。设计依据见 [../03-protocol/sky-transport.m
 - 半帧留在缓冲等待更多数据
 - 无跨帧状态，任何帧都是独立 JSON
 
-选 u32 LE 而非 NDJSON 的理由：截图经 base64 后整条消息要压成一行，字符串拷贝与 `JSON.parse` 成本随图像线性增长；二进制帧天然可行；解析无需扫描。Sky 自己的 macOS 后端也用 u32 LE（`targets/mac/native-pipe.js` 里同样的 8 MiB 写侧上限，`targets/mac/client.js` 里 `apiVersion` 默认值 `CodexComputerUseIPC-5`），是同一个结论的两个独立实例。
+读取端先读 4 字节长度，再按该长度读取 UTF-8 载荷。帧边界与换行无关，每帧的 JSON 仍需独立解析。
 
 ## 消息类型
 
@@ -204,7 +204,7 @@ JSON-RPC 2.0 三种：
 ```
 
 `selectedElements` 是选区覆盖的元素。多选控件（列表、表格、缩略图视图）里
-「选中了什么」是元素集合而不是字符串，`selectedText` 拿不到这些。
+选区可包含多个元素。`selectedText` 只表示选中的文本。
 
 **`epoch` 是 helper 进程世代**。helper 重启后 epoch 递增，所有旧 `elementId` 和 `observationId` 失效。
 
@@ -284,7 +284,7 @@ JSON-RPC 2.0 三种：
 | `desktop_mouse_down` / `desktop_mouse_up` | 按下 / 抬起，供拖拽句柄使用 |
 | `desktop_drag` | 按 `path` 依次拖过一串点 |
 | `desktop_type_text` / `desktop_press_key` / `desktop_paste` | 文本与按键 |
-| `desktop_cancel` | 取消进行中的操作：松开可能按着的鼠标键 |
+| `desktop_cancel` | 取消进行中的操作，释放会话持有的鼠标键 |
 | `desktop_close` | 释放按住的键和桌面截图；回合租约仍由 session/turn 管理 |
 
 ```jsonc
@@ -304,8 +304,7 @@ JSON-RPC 2.0 三种：
 {"key": "Return"}
 ```
 
-`button` 接受 `"left" | "right" | "middle" | "l" | "r" | "m"`——单字母是 Sky
-的正式取值，不是容错缩写。
+`button` 接受 `"left" | "right" | "middle" | "l" | "r" | "m"`。
 
 四条强制规则：
 
@@ -314,9 +313,7 @@ JSON-RPC 2.0 三种：
 3. **旧 SDK 的嵌套 `point` 仍使用物理桌面坐标**。`point` 和 `desktop_drag.path` 可附 `screenshotId` 引用最近 8 张中的一张，省略时使用最新截图；平铺坐标不能混用 `point` 或 `screenshotId`。
 4. **`clickCount` 限 1..3**，右键不支持多击。
 
-为什么必须截图：窗口级动作能问 `WindowFromPoint`「这个点是不是你的」，
-全桌面动作没有这个问题可问。确认「模型看到的坐标」与「实际点下去的坐标」是
-同一套坐标系，唯一可靠的办法是要求它先产出一张图。
+截图提供输入像素的原点、尺寸和坐标范围。helper 按引用截图的几何信息换算位置。
 
 `drag_handle()` 在 Sky 里不带对应方法——客户端 JS 用 `desktop_mouse_down` →
 `desktop_move` → `desktop_mouse_up` 自己拼一个状态机。这里相同：`ComputerUseService`
@@ -434,9 +431,9 @@ ChatLuna 使用 `tool:computer_run` 作为唯一的用户授权入口。工具�
 {"jsonrpc": "2.0", "method": "event.state", "params": {"phase": "observing" | "acting" | "idle" | "interrupted" | "expired"}}
 ```
 
-**关键约束**：这些通知在动作投递点产生，不是事后补发。这样任何路径（含重试、未来新 API）都不会绕过展示。
+派发通知记录输入投递；状态通知报告会话阶段。
 
-### 生命週期
+### 生命周期
 
 ```jsonc
 // capabilities
@@ -474,18 +471,16 @@ ChatLuna 使用 `tool:computer_run` 作为唯一的用户授权入口。工具�
 | `-32011` | 被访问策略拒绝（策略或 URL 规则） |
 | `-32012` | 需要用户审批；`error.data.approvalRequest` 给出应用与风险 |
 
-**`-32009` 特别重要**：它表达「超时了但动作**可能已经生效**」。调用方不能盲目重试，必须先重新观察。这对应 ZCode 的 `possibly_sent` 与 Sky 的 `WINDOWS_PASTE_OUTCOME_UNKNOWN`。
+`-32009` 表示在截止时间前未取得确定结果。调用方应先重新观察；原输入已生效时，直接重试会重复执行。
 
 ## 错误文案
 
-错误文案是**给模型读的英文指令**，不是给人看的提示。见 [../05-operations/error-messages.md](../05-operations/error-messages.md)。
-
-替换规则：含产品名的换（`Computer Use` → `Luna`），纯技术指令的留（`call get_window_state before using this window`）。
+模型收到英文错误文案，并据此选择重新观察、更新引用或结束操作。见[错误文案说明](../05-operations/error-messages.md)。
 
 ## 进程契约
 
 ```
-luna-cua-helper [--session-dir <path>] --parent-pid <pid>
+lunacua-helper [--parent-pid <pid>]
 ```
 
 - `--parent-pid`：监视父进程，消失即退出
@@ -493,33 +488,17 @@ luna-cua-helper [--session-dir <path>] --parent-pid <pid>
 - 被物理 Escape 打断 → 退出码 **130**
 - 确认清理失败 → 非 0
 
-环境变量：
-
-| 变量 | 作用 |
-|---|---|
-| `LUNA_HELPER_BIN` | 覆盖 helper 路径（便于测试） |
-| `LUNA_LOG_LEVEL` | `error`/`warn`/`info`/`debug`/`trace` |
-| `LUNA_SESSION_DIR` | 会话状态目录（默认临时目录） |
-
-**不设 `SKY_*` 或 `CODEX_*` 兼容变量**。luna-cua 不是 Sky 的 drop-in 替代，也不假装是。
+开发机可设置 `LUNA_HELPER_BIN` 指定 helper 路径。未指定时，SDK 从当前平台包解析二进制。
 
 ## 容量限制
 
-```
-stdin frame  > 8 MiB    → 拒绝（-32600）
-stdout frame > 64 MiB   → 终止连接
-tree 文本    > 128 KiB  → 截断并标记 truncated: true
-截图         > 4 MiB    → 降质重编码
-待处理请求   > 64       → 拒绝（-32603）
-```
-
-树的字符预算比节点数预算更重要——ZCode 实测 Calculator 58 元素就有 9435 字符。
+宿主写入的请求帧上限为 8 MiB，helper 返回的响应帧上限为 64 MiB。长度按载荷字节数计算，超限时传输层拒绝该帧。具体检查见 [Rust 帧读写](../../crates/lunacua-helper/src/framing.rs)和 [TypeScript 传输层](../../packages/core/src/transport.ts)。
 
 ## 【未决】
 
 1. `event.dispatch` 里的 `point` 是屏幕坐标还是窗口相对坐标？倾向屏幕坐标（展示层直接用），但需要确认多显示器场景。
 2. 截图是否一并发送 bytes，还是只给 data URL？考虑 base64 开销（增大 33%）。
-3. 是否需要 `observation.diff` 作为可选能力？目前决定不做，但大树场景可能需要。
+3. 是否需要 `observation.diff`？当前调用方可读取完整观察；评估增量协议前需测量大树的传输与解析成本。
 
 ## Windows 桌面图标与启动器
 

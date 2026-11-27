@@ -1,16 +1,7 @@
 //! 窗口截图：WGC 抓显示器 → D3D11 回读 → WIC 裁剪缩放 → JPEG。
 //!
-//! 路径与 Sky 一致，理由来自同一批硬约束（`doc/01-reference/sky-helper-internals.md`
-//! 2.4 节的反汇编结论）：
-//!
-//! - **只走 `CreateForMonitor`**。`CreateForWindow` 对硬件加速的窗口（Chromium、
-//!   Electron、多数 UWP）返回黑帧，也不支持被 DWM 隐藏的窗口。窗口截图的做法是
-//!   抓整块显示器再裁剪。
-//! - **会话缓存**。WGC 建会话要几十毫秒（设备 + 帧池 + 启动捕获），每次截图都
-//!   新建会让连续观察慢一个数量级。这里按显示器缓存，窗口移动只改裁剪矩形。
-//! - **编码走 WIC**，不是 WinRT `BitmapEncoder`。WIC 同步完成，不需要等
-//!   `IAsyncOperation`；裁剪与缩放由 `IWICBitmapClipper` / `IWICBitmapScaler`
-//!   在编码入口一次做完，CPU 侧只需要一次 `Map` 读回。
+//! 按显示器缓存 WGC 会话，窗口观察时裁剪到目标矩形。
+//! WIC 同步裁剪、缩放并编码 JPEG。
 //!
 //! 像素格式：WGC 桌面帧是 `B8G8R8A8UIntNormalized`，staging 纹理同格式，
 //! `GUID_WICPixelFormat32bppBGR` 直接接受，不需要换序。
@@ -70,13 +61,7 @@ impl CursorStyle {
     }
 }
 
-/// JPEG 质量。Sky 的 `ImageQuality` 实参没能从二进制取出（internals 17 节列为
-/// 未恢复项）。
-///
-/// **WIC 的 `ImageQuality` 是 0.0~1.0 的比例，不是 0~100 的分数**——传 80 会让
-/// `IWICBitmapFrameEncode::Initialize` 返回 `WINCODEC_ERR_VALUEOUTOFRANGE`
-/// (0x88982F05)，且错误信息不含任何关于取值范围的提示。0.8 对应常见的
-/// 「质量 80」，2560 宽的文字截图约 150 KB。
+/// WIC 的 ImageQuality 范围为 0.0 至 1.0。
 const JPEG_QUALITY: f32 = 0.8;
 
 /// 一帧回读后的 CPU 位图。
@@ -386,8 +371,7 @@ impl CaptureSession {
     fn grab(&mut self) -> Result<Frame> {
         // SAFETY: COM 调用；纹理尺寸从 desc 读出后即为有效值。
         unsafe {
-            // WGC 的帧由合成器异步产生。刚 StartCapture 时队列可能为空，
-            // 短暂重试；超过 200 ms 说明捕获管道卡住。
+            // 等待帧池提供下一帧；最多检查 50 次，每次间隔 4 ms。
             let mut frame = None;
             for _ in 0..50 {
                 if let Ok(f) = self.frame_pool.TryGetNextFrame() {

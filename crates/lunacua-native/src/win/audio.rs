@@ -1,21 +1,13 @@
 //! 系统音频录制：WASAPI loopback → PCM → WAV。
 //!
-//! 与 Sky 的 `audio.rs` 同一条路径（它的字符串池里有
-//! `create audio device enumerator` / `get default audio output` /
-//! `initialize computer audio capture` / `read computer audio packet size` /
-//! `RIFFWAVEfmt data`），即：
-//!
+//! 使用默认回放端点的共享回环流读取当前混音。
 //! ```text
 //! IMMDeviceEnumerator::GetDefaultAudioEndpoint(eRender, eConsole)
 //!     → IAudioClient::Initialize(SHARED, LOOPBACK)
 //!     → IAudioCaptureClient::GetBuffer → 拷贝 → ReleaseBuffer
 //! ```
 //!
-//! loopback 抓的是**渲染端点正在播放的混音**，所以录到的内容是机器上所有
-//! 声音，不是某个应用的声音。
-//!
-//! 输出格式按 Sky 的类型定义固定为 **24 kHz、16 位、双声道** WAV：捕获端点
-//! 的混音格式通常是 48 kHz float 双声道，所以要过一次重采样与位深转换。
+//! 输出统一为 24 kHz、16 位、双声道 PCM WAV。
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -38,7 +30,7 @@ use windows::Win32::System::Com::{
 
 use crate::error::{Error, Result};
 
-/// 输出采样率。Sky 的 `Audio` 类型注释是「Raw 24 kHz stereo WAV bytes」。
+/// WAV 输出采样率。
 const OUT_RATE: u32 = 24_000;
 /// 输出位深。
 const OUT_BITS: u16 = 16;
@@ -197,8 +189,7 @@ fn capture_loop(stop: &AtomicBool, out: &Mutex<Vec<i16>>, max_ms: u64) -> Result
                 Err(_) => break,
             };
             if packet == 0 {
-                // 端点没有音频时 loopback 客户端不产生数据包。这是正常状态，
-                // 不是错误——继续等，直到达上限或被停止。
+                // 没有音频包时等待下一轮，直到收到停止请求或达到时长上限。
                 thread::sleep(POLL_INTERVAL);
                 continue;
             }

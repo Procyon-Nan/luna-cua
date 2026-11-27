@@ -29,7 +29,7 @@
 
 ```ts
 type Window = {
-  app: string           // 进程回溯的标识，可能是完整进程路径
+  app: string           // 进程标识，类型允许完整进程路径
   id: number            // 不透明窗口标识
   title?: string        // 用户可见标题，含 PII
 }
@@ -67,7 +67,7 @@ if (!include_screenshot && !include_text)
 
 【读到 `computer_use_client_base.js:1`】
 
-**默认值**：`include_screenshot: true`、`include_text: false`。即默认你只拿到图，拿不到树，也就没有元素索引可用。
+**默认值**：`include_screenshot: true`、`include_text: false`。默认返回截图；读取元素索引需请求文本树。
 
 **`click` 是两个不同的 helper RPC**【读到】：
 
@@ -83,9 +83,9 @@ else                 → helper("click_element", {window, element_index, click_c
 for (const e of o.screenshots) yield N(e.url)   // N = nodeRepl.emitImage / codex.emitImage
 ```
 
-这意味着它不是一个纯 getter。luna-cua 不复刻这个行为，展示交给上层。
+luna-cua 的窗口模式也在观察时返回截图；全桌面模式由调用方展示选取的截图。
 
-**截图兜底**：wire 上缺 `id` 时补 `"screenshot-0"`，缺 `zIndex` 时补 `0`。所以类型上必填的字段在协议层可缺。
+**截图字段默认值**：wire 响应缺 `id` 时客户端补 `"screenshot-0"`，缺 `zIndex` 时补 `0`。
 
 **`element_index` 在 wire 上按字符串处理**：JS 接受 number 或纯数字字符串，转成整数后发给 helper。
 
@@ -107,22 +107,22 @@ for (const e of o.screenshots) yield N(e.url)   // N = nodeRepl.emitImage / code
 | `paste(input)` | `{app, text, format: "text"\|"md"\|"html"}` | `Promise<void>` |
 | `select_text(input)` | `{app, element_index, text, prefix?, suffix?, selection_type?}` | `Promise<void>` |
 
-### 这个模式的设计缺陷
+### 按应用寻址
 
-**输入结构里没有窗口标识位**。所有动作只接受 `app: string`，`AppState` 只有 `{app, screenshot, text}`，`screenshot` 是单张不是数组。
+动作以 `app: string` 指定应用，`AppState` 提供 `{app, screenshot, text}` 和一张截图。
 
 两个同名文档窗口同时打开时：调用方既不能指定目标，也无法从返回值分辨拿到的是哪一个。目标由 macOS 侧「取该 app 的某个窗口」的隐式规则决定。
 
-**这是 luna-cua 必须放弃的模型**，不是要复刻的能力。
+luna-cua 的窗口接口以窗口 ID 区分同一应用的多个窗口。
 
-### 其他陷阱
+### 返回值与参数
 
 - `click.duration` 和 `press_key.duration` 单位是**秒**（window 模式），而 full-desktop 是**毫秒**。同名参数不同量纲。
 - `get_app_state` 默认返回**与上一次树的 diff**，`disableDiff: true` 才给全量。
-- 首次访问某个 app 时 `text` 会前缀一段 app 专属指引，第二次起不再注入。**所以 `get_app_state` 不是幂等的**。
+- `text` 在某个应用的首次访问中包含专属指引；后续调用省略该段。
 - 目标 app 未运行时，`get_app_state` 会隐式启动它。
 
-## 3. full-desktop（Linux，元素寻址最成熟的实现）
+## 3. full-desktop（Linux）
 
 定义：`types/full-desktop/FullDesktopComputerUseClient.d.ts:24-49`
 
@@ -130,7 +130,7 @@ for (const e of o.screenshots) yield N(e.url)   // N = nodeRepl.emitImage / code
 
 缺 `set_value`、`select_text`、`paste`。
 
-### 元素寻址：这是三家唯一显式失败的模型
+### 元素注册表
 
 `targets/linux/element_ids.js:1` 的注册表实现（还原后）：
 
@@ -162,14 +162,14 @@ resolve(input) {
 
 1. 注册表是 **per-client 实例状态**，`next_id` 实例级单调递增 → 同 client 内跨窗口唯一
 2. `windows` 以 `window.id` 为键，每窗口一张 `native_id ↔ 十进制 id` 表
-3. 未知十进制 id **硬失败**，不是静默漂移
+3. 未知的十进制 ID 会触发错误。
 4. 原生 AT-SPI 的十进制 id 也接受（`/^\d+$/` 早退分支直接透传）
 
 luna-cua 要借鉴这个模型。
 
 ### 元素寻址模型对照
 
-**更正**：此前本文写「window2 的 `element_index` 不校验、静默漂移」。这个判断是错的。Windows helper 的二进制里有完整的三重运行时校验（runtime ID / 进程 / 父节点），失效时硬失败。详见 [sky-helper-internals.md](sky-helper-internals.md) 第九节。
+Windows helper 校验元素的 runtime ID、进程和父节点，校验失败时拒绝动作。详见 [Windows 元素索引](sky-helper-internals.md)第九节。
 
 | | `element_index`（window2） | `element_id`（full-desktop） |
 |---|---|---|
@@ -201,7 +201,7 @@ luna-cua 要借鉴这个模型。
 | `type_text` / `press_key` / `paste` | 输入 |
 | `close()` | 关闭桌面会话 |
 
-**必须先截图才能输入**。`desktop_client.js:1` 对 `desktop_click`/`desktop_scroll`/`desktop_move`/`desktop_mouse_down`/`desktop_type_text`/`desktop_press_key`/`desktop_paste` 都有前置检查，未截图时报 `Take a new desktop screenshot before sending input`。
+**刷新截图失败后需重新截图**。`desktop_client.js` 的截图状态标记初始为 `false`。开始截图时置为 `true`，写完截图文件后恢复为 `false`。标记为 `true` 时，客户端会拒绝点击、滚动、移动、按下鼠标、输入文字、按键和粘贴，报 `Take a new desktop screenshot before sending input`。首次调用按键不会触发这项客户端检查。
 
 **截图必须匹配正则**：`^data:image\/jpeg;base64,[A-Za-z0-9+/]+={0,2}$`，PNG 会被判为非法。
 

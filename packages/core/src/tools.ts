@@ -1,12 +1,6 @@
 /**
- * 11 个 ChatLuna 工具。参数定义见 `doc/02-design/api-surface.md`。
- *
- * 这一层只做两件事：把工具参数翻译成协议调用，把协议结果翻译成模型能读的
- * 内容块。它不持有 helper 进程——生命周期由 `ComputerUseService` 管。
- *
- * 工具合并的依据：ChatLuna 的工具是 `native` 模式直接进上下文的，7 个动作
- * 拆成 7 个工具会让每个都重复「必须带 observationId」「动作后再观察」这些
- * 共性说明，总量反而更大。
+ * 独立 SDK 的工具定义：将 JSON Schema 参数映射为 ComputerUseService 调用，
+ * 并将结果转换成文本和文件块。ChatLuna 的 computer_run 在 chatluna/ 中注册。
  */
 
 import type { ComputerUseService } from './service.js'
@@ -53,7 +47,7 @@ const ACTION_VALUES = [
 
 type ActionName = (typeof ACTION_VALUES)[number]
 
-/** 每个动作必须提供的字段。缺哪个就报哪个，不做静默兜底。 */
+/** 各动作的必填字段，用于生成包含字段名的参数错误。 */
 const REQUIRED_FIELDS: Record<ActionName, readonly string[]> = {
   click: [],
   type: ['text'],
@@ -101,8 +95,8 @@ function windowsTool(service: ComputerUseService): ToolDefinition {
       },
       additionalProperties: false,
     },
-    traits: { effect: 'read', parallel: true },
-    permission: { name: 'tool:computer_windows' },
+    traits: { effect: 'write', parallel: false },
+    permission: { name: 'tool:computer_windows', risk: 'dangerous' },
     async handler(args) {
       let launched: string | undefined
       if (typeof args.app === 'string' && args.app.length > 0) {
@@ -119,23 +113,16 @@ function windowsTool(service: ComputerUseService): ToolDefinition {
 // ------------------------------------------------------------------ 1.5 policy
 
 /**
- * 访问策略与审批。
- *
- * 背景：动作不是无条件的。helper 在每次动作前做一次策略判定，可能返回
- * `-32012`（需要审批）或 `-32011`（被策略拒绝）。这个工具是这两条路径的出口：
- * 模型先看策略，被要求审批时请用户决定，再由用户侧（或模型代劳）调用
- * `approve` 记一次批准。
- *
- * `approve` 的 `persistent` 只有在策略允许「一直允许」时才生效，否则票据只
- * 覆盖一次调用。这一点在返回值里如实报告，不做静默降级。
+ * 独立 SDK 的策略管理工具。helper 用 -32012 请求批准，用 -32011 表示策略拒绝。
+ * approve 返回本次批准的实际作用范围；持续批准须由策略显式允许。
  */
 function policyTool(service: ComputerUseService): ToolDefinition {
   return {
     name: 'computer_policy',
     description:
       'Read or change the computer-use access policy, or approve an application. ' +
-      'Actions can be refused with "approval required" (approve then retry) or ' +
-      '"not allowed by policy" (changing the policy is the only way through).',
+      'On "approval required", request authorization from the user. ' +
+      'On "not allowed by policy", report the policy restriction.',
     parameters: {
       type: 'object',
       properties: {
@@ -567,11 +554,11 @@ function formatReceipt(action: string, receipt: Receipt): string {
   if (receipt.dispatched === 'possibly_sent') {
     lines.push(
       '',
-      'The input may or may not have reached the window. Observe before doing anything else; ' +
-        'retrying here can perform the action twice.',
+      'Delivery is unconfirmed. Inspect the window before retrying to avoid duplicate input.',
     )
+  } else {
+    lines.push('', 'Observe the window to verify the result.')
   }
-  lines.push('', 'This is not a success report. Observe the window to see what changed.')
   return lines.join('\n')
 }
 
@@ -627,21 +614,15 @@ function waitTool(service: ComputerUseService): ToolDefinition {
 // ------------------------------------------------------------------ 5. desktop
 
 /**
- * 整桌面截图。
- *
- * 与 `computer_observe` 的区别：那条路径要求先选窗口；全桌面会话不需要——
- * 用于「屏幕上有东西但你说不出在哪个窗口」或者关闭窗口后就消失的情况。
- * 坐标语义与 Sky 的 `windows_desktop` 一致：**屏幕坐标**，不是窗口相对坐标。
+ * 独立 SDK 的整桌面工具。point 和 path 使用虚拟桌面的物理坐标。
  */
 function desktopTool(service: ComputerUseService): ToolDefinition {
   return {
     name: 'computer_desktop',
     description:
-      'Work on the whole desktop rather than one window. Omitting action takes a screenshot. ' +
-      'Use it when the target is not inside one known window, or when a tree cannot describe ' +
-      'what is on screen. Coordinates are screen coordinates. Any action other than taking a ' +
-      'screenshot must pass the screenshotId of a desktop screenshot: without it the helper ' +
-      'cannot confirm your coordinates match the current screen.',
+      'Capture or operate the whole desktop. Omit action to take a screenshot. ' +
+      'For pointer actions, supply physical screen coordinates within a captured desktop. ' +
+      'Omit screenshotId to use the latest capture. Keys, typing and paste target the current focus.',
     parameters: {
       type: 'object',
       properties: {
@@ -710,7 +691,7 @@ function desktopTool(service: ComputerUseService): ToolDefinition {
             type: 'text',
             text:
               `desktop screenshot ${shot.id} (${shot.bytes} bytes, ${shot.mediaType})${geometry}\n` +
-              'Pass this id as screenshotId to click, move, scroll or drag.',
+              'Use this screenshotId to select this capture, or omit it to use the latest capture.',
           },
           { type: 'file', mediaType: shot.mediaType, data: { type: 'data', data: shot.data } },
         ],
@@ -720,8 +701,7 @@ function desktopTool(service: ComputerUseService): ToolDefinition {
 }
 
 /**
- * 桌面级动作。所有路径都要求至少截过一次图——helper 用它确认坐标与当前屏幕
- * 属于同一套坐标系，并检查点是否落在那张截图覆盖的区域内。
+ * 指针坐标由 helper 对照桌面截图校验。按键、文字和粘贴直接发往当前焦点。
  */
 async function runDesktopAction(
   service: ComputerUseService,
@@ -810,10 +790,7 @@ async function runDragHandle(
 // ------------------------------------------------------------------ 6. audio
 
 /**
- * 录制系统音频。
- *
- * 录的是机器上所有正在播放的声音（WASAPI loopback），不是某个应用的。
- * 时长上限硬性限制在 300 秒，避免模型一次性拿到几分钟的 WAV。
+ * 通过 WASAPI loopback 录制输出设备的混音，单次最长 300 秒。
  */
 function audioTool(service: ComputerUseService): ToolDefinition {
   return {
@@ -862,7 +839,7 @@ function audioTool(service: ComputerUseService): ToolDefinition {
       }
       const audio = await service.stopAudioRecording()
       const note = audio.silent
-        ? '\nNothing was playing during the recording, so the WAV has no audio samples.'
+        ? '\nThe capture returned no audio samples.'
         : ''
       return {
         type: 'content',
@@ -929,12 +906,7 @@ function pointerTool(service: ComputerUseService): ToolDefinition {
 // ------------------------------------------------------------------ 7. overlay
 
 /**
- * 自绘覆盖层。
- *
- * 背景：Windows 只有一个系统光标，隐藏它之后屏幕上需要一个替代品。这个工具
- * 控制那个替代品：隐身时系统光标消失，屏幕只剩覆盖层画的那一个。
- *
- * 覆盖层是独立进程。它挂掉不影响动作执行，只影响可见性。
+ * 控制独立覆盖层进程，在屏幕上绘制指针和状态条。
  */
 function overlayTool(service: ComputerUseService): ToolDefinition {
   return {
@@ -1028,8 +1000,7 @@ function doneTool(service: ComputerUseService): ToolDefinition {
     traits: { effect: 'write', parallel: false },
     permission: { name: 'tool:computer_done' },
     async handler() {
-      // 先关覆盖层、复原系统光标，再释放按钮：拖拽中途退出时，
-      // 用户要先看到真光标。
+      // 结束手势前恢复系统光标。
       await service.stopOverlay().catch(() => undefined)
       await service.restoreSystemCursor().catch(() => undefined)
       await service.release()
@@ -1102,7 +1073,7 @@ function readButton(value: unknown): MouseButton {
   throw new Error('"button" must be one of: left, right, middle, l, r, m')
 }
 
-/** `path: [{x, y}, ...]`。少于两个点的拖拽没有意义，在这里就拒绝。 */
+/** `path: [{x, y}, ...]`。少于两个点的拖动路径会被拒绝。 */
 function readPointPath(value: unknown): Array<{ x: number; y: number }> | undefined {
   if (value === undefined || value === null) return undefined
   if (!Array.isArray(value)) throw new Error('"path" must be an array of {x, y}')

@@ -1,25 +1,25 @@
 # 风险清单
 
-按「别人做了很久才做对」排序。每条给证据与缓解。
+本文记录设计阶段识别的平台限制、实测样本和应对方案。方案与当时的产品范围相关；现行用法见[项目首页](../../README.md)，实测覆盖见[验收矩阵](computer-use-acceptance.md)。
 
-## 1. macOS 后台输入基本不成立
+## 1. macOS 目标窗口对前台的要求
 
 **证据**：
 
-- ZCode 真机记录 `foreground_required` 7 次调用失败 6 次——用户一动鼠标就崩
+- ZCode 真机记录 `foreground_required` 7 次调用失败 6 次；报告将鼠标操作列为干预条件
 - `NSOpenPanel` 直接忽略窗口级键盘事件
-- cua-driver 注释承认 `background` 只在 Linux 生效
+- cua-driver 注释说明 `background` 只在 Linux 生效
 
 **缓解**：不承诺「不抢焦点」。显式建模 `foregroundRequired` 并有 `activate` 升级路径。
 
-**当前不影响**：首版只做 Windows。
+**范围**：当前原生包面向 Windows x64；macOS 条目来自外部参考记录。
 
-## 2. Windows 也没有真后台输入
+## 2. Windows 输入通道的焦点要求
 
-**证据**（本项目实测）：
+**证据**（Windows 探针及参考产品记录）：
 
 - `SendInput` 无 target 概念，只进焦点窗口（A/B 双窗口实测）
-- 非前台进程调 `SetForegroundWindow` 返回 `False`
+- 记事本探针调用 `SetForegroundWindow` 返回 `False`，另一个切窗样本成功；须读取前台确认
 - Sky 的 Windows 实现就是激活后 SendInput
 - ZCode 三级阶梯里后台档对 Chromium/WinForms/Qt/GTK 结构上不可用
 - `WM_MOUSEWHEEL` 在 10 个场景**全失败**
@@ -36,8 +36,6 @@
 
 - 两次采样中 **1 次**抢走前台（probe42：run1 stole=False，run2 stole=True）
 - probe18 也 stole=True
-
-与「UIA 不激活窗口」的直觉相反。
 
 **缓解**：
 
@@ -56,7 +54,7 @@
 **缓解**：
 
 - 建立「通道 × 框架」矩阵并**允许显式失败**
-- 学 ZCode：拒绝而不是假装成功
+- 返回具体的拒绝原因与已发送事件数
 - 长文本一律走剪贴板 + 校验回读
 
 ## 5. AX 树性能与可读性
@@ -73,7 +71,7 @@
 - 用**字符预算**而非节点数
 - 按 role 配额
 - `focusedElement`/`selectedText`/`documentText` 单独提字段
-- 树为空时强制走截图 + OCR（本机 Windows OCR 可用）
+- 树为空时使用截图；需要识别文本时单独验证 OCR（本机 Windows OCR 可用）
 
 ## 6. 元素寻址失效（stale index）
 
@@ -83,11 +81,11 @@
 - ZCode 记录「stale native token」现场事故
 - Sky 的 `element_index` 有**三重运行时校验**（runtime ID / 进程 / 父节点），元素被销毁时会硬失败并给出明确文案
 
-**Sky 缺的那一环**：三重校验保证「元素还是那个元素」，**不保证「你基于的观察仍然有效」**。典型场景：列表滚动后，同一个按钮的 RuntimeId 与父节点都没变，但它现在对应的是另一行数据。校验通过，点击也成功，结果却是错的。
+运行时身份复核只覆盖元素身份。列表控件复用同一行按钮时，其 RuntimeId 和父节点可以保持不变，但当前行对应的数据已变化。输入前需核对业务目标与最新观察。
 
 **缓解**：
 
-- 每个观察发不可猜测的 `observationId`，把「基于哪次观察」变成可校验参数
+- 为每次观察分配 `observationId`，把「基于哪次观察」变成可校验参数
 - 动作必须带 `observationId`，服务端校验它是当前窗口的最新观察
 - stale 直接报错要求重新观察
 - **绝不自动重试非幂等动作**
@@ -107,7 +105,7 @@
 - 内部统一物理像素
 - API 层显式标注单位
 
-## 8. Chromium / Electron 无障碍默认关闭
+## 8. Chromium / Electron 的节点数随应用状态变化
 
 **证据**（本项目实测）：
 
@@ -124,14 +122,14 @@
 
 **证据**：
 
-- Sky 文案承认：`Accessibility is limited because the target window has higher Windows integrity`
-- ZCode 明说高完整性 UIPI **未真实测试**
+- 参考诊断：`Accessibility is limited because the target window has higher Windows integrity`
+- ZCode 记录未覆盖高完整性目标
 
 **缓解**：
 
 - 启动时比较完整性级别并**提前拒绝**（`-32007`）
 - 提供可选「提权 helper」但默认关闭
-- 不试图用提权绕过——会破坏 UAC 体验且被 AV 标记
+- 高完整性目标和 UAC 安全桌面分别验证
 
 ## 10. 最小化 / 锁屏 / 虚拟桌面
 
@@ -172,7 +170,7 @@
 - macOS 侧独立 `.app` + 固定 bundle id + notarize
 - 插件更新时 helper 路径保持稳定
 
-**当前影响**：首版 Windows 若不分发签名 exe，会触发 SmartScreen 警告。开发阶段可接受，发布前必须处理。
+**发布验证**：在干净的目标 Windows 环境中检查签名、SmartScreen 提示和实际启动结果。
 
 ## 13. 构建矩阵缺 Mac
 
@@ -181,19 +179,17 @@
 - rustup 只有 `x86_64-pc-windows-msvc`
 - 无 apple target、无 macOS SDK
 
-**缓解**：现在就接 macOS CI runner（GitHub Actions `macos-14`），否则 macOS 永远停留在设计阶段。
+**验证条件**：使用 macOS 构建环境编译并打包后，在交互桌面验证授权和真实输入。
 
-**当前不影响**：首版只做 Windows。
+**范围**：当前原生包面向 Windows x64；macOS 条目来自外部参考记录。
 
 ## 14. 覆盖层设备丢失
 
 **证据**（本项目从二进制读出）：
 
-- Sky 有大量防御性重建逻辑：`_cursor overlay rendering operation failed after likely device loss; recreating overlay window`
+- 参考 helper 的诊断字符串包括：`_cursor overlay rendering operation failed after likely device loss; recreating overlay window`
 - `recreate cursor overlay window after`
 - `timed out waiting for stale cursor overlay process`
-
-**推断**：D3D 设备丢失在实际使用中足够频繁，值得专门处理。
 
 **缓解**（已实现）：
 
@@ -202,27 +198,25 @@
 - `LUNA_CUA_CURSOR_FORCE_WARP=1` 强制软件渲染（对 Sky 的
   `CODEX_CUA_CURSOR_FORCE_WARP`）。
 
-**实现中实测到的一条陷阱**：`IDCompositionSurface::BeginDraw` 返回的
+**绘制失败的复现条件**：`IDCompositionSurface::BeginDraw` 返回的
 D2D 上下文**不能**调 `EndDraw`——这一帧要用 `surface.EndDraw` 收尾。多调一次
 `dc.EndDraw` 会让设备进入 `D2DERR_WRONG_STATE` (0x88990001)，第三帧起
-全部失败。同一 surface 上用 `surface.EndDraw` 收尾可以连续画任意多帧。
+全部失败。同一 surface 上用 `surface.EndDraw` 收尾在同一测试中连续绘制成功。
 
 ## 15. 输入监控失效
 
 **证据**（本项目从二进制读出）：
 
 - Sky 有 `user input monitor unavailable; guarded input cannot continue`
-- 该监控走 UIA 事件订阅（`src\accessibility\monitor.rs`），不是全局输入钩子
+- 参考诊断与已知元素集合未建立时的拒绝分支对应，见[参考记录](../01-reference/sky-helper-internals.md)。
 
-**含义**：UIA 事件订阅建立失败时，Sky **拒绝输入**而不是假装没事。
-
-**缓解**：同样策略。`-32010` 或类似错误码，明确拒绝。
+**验收条件**：监控状态不可用时，停止发送依赖该状态的输入，记录原因。
 
 ## 16. 界面改动检测的覆盖面有限
 
-**依据**（反汇编确证）：Sky 的检测是「当前元素集合 vs 上次观察记录的集合」比对，不是事件监听。
+**依据**（反汇编确证）：Sky 的检测是「当前元素集合 vs 上次观察记录的集合」比对。
 
-**后果**：用户在同一元素内改动内容（在已打开的表单里改输入框的值、在编辑器里输入文字）不产生新元素，**检测不到**。这在「bot 正要在输入框里写东西，用户同时也在写」的场景下正是最危险的。
+**后果**：用户在同一元素内改动内容（在已打开的表单里改输入框的值、在编辑器里输入文字）不产生新元素，**检测不到**。两者同时编辑同一输入框时，集合变化不足以识别冲突。
 
 **再一层**：如果目标应用不暴露完整无障碍树（Chromium 默认关闭、自绘界面），集合本身就不完整，检测退化成「检测不到任何变化」。
 
@@ -236,17 +230,15 @@ D2D 上下文**不能**调 `EndDraw`——这一帧要用 `surface.EndDraw` 收�
 
 **证据**（本项目实测）：
 
-- WGC 只有 `CreateForMonitor` 一条路（Sky 也一样，`CreateForWindow` 在它的二进制里出现 0 次）
+- 本项目的窗口截图使用显示器级捕获后裁剪；独立探针也验证了 `CreateForWindow`，见[平台实测](../04-platform/windows-native.md)
 - 抓整块显示器再按窗口矩形裁剪
 - 三个窗口逐个截图，两个未在前台的 Notepad 截出来的是覆盖在上面的 Minecraft 画面
 
-**后果**：`includeScreenshot: true` 时拿到的可能不是目标窗口，而是「屏幕上那个位置当前显示的东西」。模型据此判断会得出错误结论。
+**后果**：按窗口矩形裁剪显示器帧时，遮挡区域记录的是上层窗口的像素。
 
 **缓解**（已实现）：
 
-- 截图前先 `activate` 目标窗口，并让 WGC 丢弃旧会话重建（焦点切换后新的一帧要等合成器推进）
-- 回执里带 `screenshotWarning`，说明「为了截图激活了目标窗口」
-- 截图失败不中断观察，只标 `degraded`，树仍然可用
+- 当前 helper 在捕获前后校验目标在前台，并检查窗口边界；模型需先激活后台窗口，再请求截图。
 
 **残留**：目标窗口被另一个 always-on-top 窗口部分覆盖时，裁出来的区域里那块仍是别的窗口。
 
@@ -258,7 +250,7 @@ D2D 上下文**不能**调 `EndDraw`——这一帧要用 `surface.EndDraw` 收�
 - Notepad 的 WinUI 文本框：单次 11 字符出现 `hello oorld`（丢 `w`）、`hello ddddd`
 - 同一文本改走剪贴板粘贴：`hello world` 正确，但连续多轮里仍有间歇失败
 
-**原因**：`SendInput` 把事件一次性塞进系统输入队列，接收方按自己的节奏消费。WinUI 的文本管线是异步的（跨进程、跨线程、有合成步骤），事件到达速度超过它的处理速度时会被合并或丢弃。Win32 `EDIT` 是同步的，所以没有这个问题。
+`SendInput` 返回已投递的事件数，实际写入内容需从目标控件读回。下表记录不同发送间隔的读回结果。
 
 **本机复测（2026-11-22，记事本 WinUI，用 `TextPattern` 文档文本校验）**：
 
@@ -269,8 +261,7 @@ D2D 上下文**不能**调 `EndDraw`——这一帧要用 `surface.EndDraw` 收�
 | 逐字符、间隔 20 ms | 0/3 |
 | 逐字符、间隔 30~60 ms | 各 3/3 |
 
-机制：WinUI 把同一输入帧内的重复按键事件合并成「按住不放」，后续 down 被
-吞、keyup 只投递一次。30 ms 是它的输入合并窗口与本机合成节拍的实测边界。
+该样本在 30 ms 和 60 ms 间隔分别通过三次；测试未测量接收端的事件合并过程。
 
 **缓解**：
 
@@ -291,8 +282,7 @@ D2D 上下文**不能**调 `EndDraw`——这一帧要用 `surface.EndDraw` 收�
   录到的是 44 字节的空 WAV
 - 播放一段 440 Hz 正弦波后同一段代码拿到 191084 字节、峰值 11999
 
-**含义**：`start_audio_recording` 不会因为「没声音」而失败，它会安静地录出一段
-静音。调用方必须看 `silent` 字段，不能把「没有报错」当成「录到了东西」。
+**含义**：`start_audio_recording` 不会因为「没声音」而失败，该样本返回仅含文件头的 WAV 和 `silent: true`。调用方应检查采样数据与 `silent`。
 
 **缓解**：回执带 `silent: boolean`；工具描述写明录的是整机混音。
 
@@ -320,7 +310,7 @@ D2D 上下文**不能**调 `EndDraw`——这一帧要用 `surface.EndDraw` 收�
 | 通道分裂 | 是 | 高 |
 | 树性能/可读性 | 是 | 中 |
 | 元素寻址失效 | 是 | 高（已设计缓解） |
-| 高 DPI | 是 | 高（必踩） |
+| 高 DPI | 是 | 高（坐标误差） |
 | Chromium a11y | 是 | 中 |
 | UIPI | 是 | 低（可拒绝） |
 | 最小化/锁屏 | 是 | 低（可拒绝） |
@@ -340,8 +330,7 @@ D2D 上下文**不能**调 `EndDraw`——这一帧要用 `surface.EndDraw` 收�
 
 ## 21. 系统光标抑制会影响整个登录会话
 
-`SetSystemCursor` 改的是**当前登录会话的全部系统光标**，不是某个窗口的光标。
-helper 崩溃而不复原，用户就再也看不到鼠标指针。
+`SetSystemCursor` 在当前登录会话范围内替换系统光标；恢复前，隐藏效果仍对该会话生效。
 
 **缓解**（已实现）：
 
@@ -354,31 +343,23 @@ helper 崩溃而不复原，用户就再也看不到鼠标指针。
 - 单实例互斥体防止两个管理器争抢光标。
 
 **残余风险**：子进程自己被强杀（任务管理器结束进程）时不会执行复原。此时
-用户在「鼠标设置 → 指针」里重新应用一次方案即可恢复。这是 `SetSystemCursor`
-的固有代价，加一层 watchdog 只是把同一个风险推给 watchdog 自己。
+用户在「鼠标设置 → 指针」里重新应用一次方案即可恢复。
 
 ## 22. 桌面级坐标输入没有窗口归属校验
 
 窗口级动作能把点交给 `WindowFromPoint`，确认「这个点属于目标窗口」。全桌面
 动作没有目标窗口，这层校验不存在。
 
-**缓解**（已实现）：把「必须先截图」做成硬约束——`screenshotId` 必填、必须来自
-最近 8 张桌面截图、坐标必须落在该截图覆盖的屏幕区域内。这三条保证模型用的
-坐标系与当前屏幕是同一套，且点没有超出它看到的那张图。
+**坐标来源**：模型的 `x` / `y` 使用最近一次桌面截图的像素坐标。helper 根据该截图的尺寸、原点和屏幕范围换算并检查落点。协议的嵌套 `point` 表示物理屏幕坐标，可另指定 `screenshotId`。
 
-**残余风险**：模型可以截一张图之后，凭想象给出图内的任意坐标。这与「看错了」
-是同一种失败，无法用校验消除——只能靠模型自己重新观察。
+**剩余风险**：坐标在图内并不能验证命中的是预期控件。动作后需读取界面确认结果。
 
-
-## 23. 「当前 URL」读不到时 URL 策略形同不存在
+## 23. 当前 URL 无法读取时跳过 URL 规则
 
 浏览器 URL 从 UIA 树里的 `document`（`automation_id == "RootWebArea"`）的 `Value`
 读，退回地址栏 `edit` 的 `Value`。两者都拿不到时返回 `None`，动作照常放行。
 
-**为什么不拒绝**：拒绝读不到 URL 的浏览器会让它完全不可操作，而读不到的原因
-常常与风险无关——Firefox 的地址栏名称是 `Search with Google or enter address`，
-不含「地址」也不含 `address`；某些 Chromium 版本在页面尚未提交时 `RootWebArea`
-的 `Value` 为空。
+**已知条件**：页面尚未提交或控件未提供 URL 时，该项检查跳过。应用级策略仍然单独执行。
 
 **缓解**：拒绝规则仍然生效于能读到 URL 的窗口，而实测的 Edge / Chrome 都能读到
 （见 `implementation-status.md`）。需要更强保证时，用 `allowBrowserAndComputerUse:
@@ -386,16 +367,15 @@ false` 整体关掉浏览器——那条判据不依赖 URL。
 
 **残余风险**：模型可以在一个读不到 URL 的浏览器窗口里访问被规则禁止的站点。
 
-## 24. 启动校验挡不住「签名有效但不同源」
+## 24. 程序签名与操作授权
 
-`app_identity` 回答的是「这个文件是谁发布的」，不是「这个文件该不该被操作」。
+`app_identity` 提供发布者信息；是否允许操作由策略判定。
 用 `Microsoft Corporation` 签名的 `mshta.exe` 与用同一发布者签名的一个正常应用，
 在校验里没有区别。
 
 **缓解**：发布者字符串进回执（`signer`），由调用方与策略决定；`aumids.deny`
-可以按路径精确排除。策略层是唯一有足够信息做这个判断的地方——helper 不知道
-用户想让模型做什么。
+可以按路径精确排除。
 
-**残余风险**：`signer` 为 `null`（未签名，打包应用常见）时没有任何发布者信息。
+**残余风险**：`signer` 为 `null`（未取得发布者）时没有任何发布者信息。
 这类应用只能靠包仓库里的包身份（AUMID）来描述，而 AUMID 的来源是注册表，
 可被管理员改。

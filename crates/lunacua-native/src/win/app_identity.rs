@@ -1,30 +1,7 @@
-//! 可执行文件身份：版本资源 + Authenticode 签名主体。
+//! 从可执行文件中读取 ProductName、文件版本和 Authenticode 签名主体。
 //!
-//! 对应 Sky 的 `src/shell/app_identity/native.rs`。用途只有一个：**启动前确认
-//! 目标可执行文件没被掉包**。同名不同源的替换攻击（把 `notepad.exe` 换成自己的
-//! 程序）在只按路径启动的模型下无法被发现。
-//!
-//! 两道校验：
-//!
-//! 1. **版本资源**：`ProductName` 与文件版本。缺失即拒绝——正规发行的应用都有。
-//! 2. **签名主体**：验签通过后取叶证书的显示名。验签失败或拿不到主体时记录
-//!    原因，由策略层决定是否放行。
-//!
-//! 签名有**两种**形态，只做一种会漏掉一大半系统程序：
-//!
-//! - **内嵌签名**：签名在 PE 的安全目录里。Edge、绝大多数第三方应用走这条。
-//! - **目录签名（catalog）**：可执行文件本身不带签名，由系统的 `.cat` 文件
-//!   记录它的哈希。`notepad.exe`、`calc.exe` 与**所有** `WindowsApps` 里的
-//!   打包应用都是这条。
-//!
-//! 实测：`notepad.exe` 的 `WinVerifyTrust(WTD_CHOICE_FILE)` 返回
-//! `TRUST_E_NOSIGNATURE`，但目录签名验证为 `Valid`，主体是
-//! `Microsoft Windows`。只做内嵌签名会把整个系统应用集判成「未签名」。
-//!
-//! Sky 的 16 条错误文案里有一半描述的是「签名链不唯一 / 不完整」这类形态
-//! （`executable has no unambiguous signer`、`executable has multiple
-//! signatures`）。这些是**拒绝条件**而不是崩溃路径：它们表达的是「这个文件
-//! 的身份不能唯一确定」，而启动一个身份不确定的程序正是要防的事。
+//! 签名检查支持文件内嵌签名和系统目录签名；后者按文件哈希查找 `.cat`。
+//! 检查结果记录签名主体或未取得主体的原因，供调用方进行身份判定。
 
 use std::path::Path;
 
@@ -62,7 +39,7 @@ pub struct Identity {
     pub signature: Signature,
 }
 
-/// 签名状态。三态，与 Sky 的 `SignerSubject` 对应。
+/// 签名结果：已取得签名主体，或记录未取得主体的原因。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Signature {
     /// 验签通过，叶证书主体是这个字符串。
@@ -78,10 +55,7 @@ impl Signature {
 }
 
 impl Identity {
-    /// 身份是否可用：必须有 `ProductName`，且要么有签名主体，要么明确了未签名。
-    ///
-    /// 版本信息缺失直接拒绝（`executable has no version information` /
-    /// `executable has no ProductName`），这是 Sky 的两条拒绝条件。
+    /// 版本资源包含 ProductName 时返回 true。
     pub fn is_resolvable(&self) -> bool {
         self.product_name.is_some()
     }
@@ -121,8 +95,7 @@ fn version_resource(path: &Path) -> Result<(Option<String>, Option<String>)> {
             &mut handle,
         );
         if size == 0 {
-            // 没有版本资源不是错误路径，是「身份不可得」。调用方按
-            // `is_resolvable() == false` 处理。
+            // 文件没有版本资源时返回空的产品名和版本。
             return Ok((None, None));
         }
         let mut buffer = vec![0u8; size as usize];
@@ -138,13 +111,8 @@ fn version_resource(path: &Path) -> Result<(Option<String>, Option<String>)> {
             code: e.code().0 as u32,
         })?;
 
-        // 字符串表的键不能从 `\VarFileInfo\Translation` 直接拼出来：
-        // `Translation` 里可能有 `lang = 0` 的「中性语言」对（实测 Paint 是
-        // `0000 04b0`），而字符串表实际挂在 `040904B0` 上。查 `Translation`
-        // 会得到「有翻译表、但所有字段都取不到」。
-        //
-        // 做法是把 `Translation` 里的每对都试一遍，再加上 `040904B0`
-        // （英语-美国 / Unicode，几乎所有工具链的默认值）。
+        // 查询字符串表时包括英语（美国）/ Unicode 与 Translation 记录的语言对。
+        // 画图的 Translation 声明 0000 04b0，字符串实际位于 040904B0。
         let mut pairs = vec![(0x0409u16, 0x04b0u16)];
         let mut translations: *mut core::ffi::c_void = std::ptr::null_mut();
         let mut length = 0u32;
@@ -270,8 +238,7 @@ fn verify_embedded(path: &Path) -> Signature {
 /// 目录签名：先按文件内容算出哈希，在系统目录里找到对应的 `.cat`，再用
 /// `WTD_CHOICE_CATALOG` 验签。
 ///
-/// 找不到目录项时返回 `None`（这个文件没被目录签名覆盖），而不是
-/// `Unsigned`——两者的区别是：前者只说明这条路径不适用，后者是确定的结论。
+/// 找不到匹配当前文件哈希的目录项时返回 None。
 fn verify_catalog(path: &Path) -> Option<Signature> {
     let wide: Vec<u16> = path
         .to_string_lossy()
@@ -398,10 +365,7 @@ unsafe fn signature_from(status: i32, data: &WINTRUST_DATA) -> Signature {
     }
 }
 
-/// 把 `WinVerifyTrust` 的返回码翻成 Sky 的同义文案。
-///
-/// 这些码是 `TRUST_E_*` 与 `CERT_E_*` 的固定值，不是可推断的——取值来自
-/// `wintrust.h`。
+/// 将 wintrust.h 的 TRUST_E_* 与 CERT_E_* 结果码转换为签名诊断文字。
 fn signature_reason(status: i32) -> String {
     let text = match status as u32 {
         0x800B_0100 => "the executable is not signed",
@@ -430,8 +394,7 @@ unsafe fn signer_subject(data: &WINTRUST_DATA) -> Option<String> {
     if signer.is_null() {
         return None;
     }
-    // 只接受自签名之外的**唯一**叶证书。多条签名意味着身份不唯一，Sky 对此
-    // 的判据是 `executable has multiple signatures`。
+    // 从验证提供程序的证书链读取签名主体。
     if (*signer).csCertChain == 0 {
         return None;
     }

@@ -1,13 +1,13 @@
 # 能力对标矩阵
 
-标记：**建** = 实现；**改** = 实现但改语义；**舍** = 明确不做；**借** = 用第三方。
+历史设计比较：**建** = 当时计划直接实现；**改** = 调整语义；**舍** = 排除；**借** = 使用第三方。当前平台支持和工具入口见[仓库 README](../../README.md)。
 
 ## Sky window2（Windows 主路径）
 
 | Sky 能力 | luna-cua | 理由 |
 |---|---|---|
 | `list_windows` / `get_window` / `list_apps` / `launch_app` / `activate_window` | **建** | 应用发现与窗口水化是 Sky 最强的部分。`(app,id)` 复合身份 + 重新水化必须保留 |
-| 应用目录（`shell:AppsFolder` + 执行别名 + `App Paths` + `Uninstall` 三视图 + `UserAssist` + 包仓库） | **建** | 六条全做，另加「已运行进程」并排除 15 个外壳宿主进程。`%LOCALAPPDATA%\Microsoft\WindowsApps` 的执行别名是关键一条：`wt`、`mspaint`、`notepad`、`winget` 只在这里出现，别的来源都给不出。包仓库不是 `shell:AppsFolder` 的替代而是互补：shell 给 AUMID 与显示名，包仓库给包目录与可执行文件路径，后者是启动前身份校验的输入。`Uninstall` 三视图补的是「装了但不在 `App Paths`、也不是现成快捷方式」那一段，可执行文件取 `DisplayIcon`，与 `UninstallString` 相同者判为卸载器跳过 |
+| 应用目录（`shell:AppsFolder`、执行别名、`App Paths`、`Uninstall`、`UserAssist` 和包仓库） | **建** | 目录汇合注册信息及运行进程；AppsFolder 给出 AUMID 与显示名，包仓库给出包目录与可执行路径。执行别名和卸载注册表补充应用线索；跳过与 `UninstallString` 一致的卸载程序。 |
 | 应用分类词典（终端 / 密码管理器 / 安全软件 / 浏览器） | **建** | `win/classify.rs`。四份词表从 window2 helper 逐条解码：终端 34 条、密码管理器 20 条、安全软件 104 条、浏览器 6 条。风险等级只有 `low` / `high` 两档，密码管理器与安全软件为 `high` |
 | `launch_app` 前的身份校验（`shell/app_identity/native.rs`） | **建** | 版本资源 `ProductName` + `WinVerifyTrust` 签名主体。另加 **catalog 签名**：`notepad.exe`、`calc.exe` 与全部 `WindowsApps` 应用的可执行文件本身不带签名，签名记在系统 `.cat` 里，只做内嵌签名会把整个系统应用集判成未签名 |
 | 策略（`policy/managed.rs`） | **改** | 键名与判定顺序相同（`enabled` / `defaultAppAccess` / `aumids.allow·deny` / `allowBrowserAndComputerUse` / `allowPersistentApproval`）。来源从 Codex app-server 换成本地 `policy.json` 与 `policy.set` |
@@ -76,11 +76,11 @@
 | `desktop_click` / `desktop_move` / `desktop_scroll` | **建** | 与窗口级动作走同一条 `SendInput` 通道；`120` 是一格 |
 | `desktop_mouse_down` / `desktop_mouse_up` | **建** | 分开的原语，按下与抬起之间允许插入截图 |
 | `desktop_type_text` / `desktop_press_key` / `desktop_paste` | **建** | `paste` 走剪贴板，中文与 emoji 长文本只能靠它 |
-| `desktop_cancel` / `desktop_close` | **建** | 松开可能按着的鼠标键、关闭会话；`close` 回报 `stopped` |
+| `desktop_cancel` / `desktop_close` | **建** | 释放会话持有的鼠标键；关闭后回报 `stopped` |
 | `drag(path: Point[])` | **建** | 首点按下、中间点逐个移动、末点抬起；少于两点拒绝 |
 | `drag_handle()`（`start`/`move_to`/`end`） | **建** | 与 Sky 相同，是**客户端**状态机，helper 只有三个鼠标原语 |
 | `MouseButton` 单字母别名 `l`/`r`/`m` | **建** | Sky 的正式取值 |
-| 「必须先截图才能输入」 | **建，且更严** | 窗口级动作能把点交给 `WindowFromPoint` 校验；全桌面动作没有这个问题可问，所以把前置检查做成硬约束：至少截过一次图，且坐标必须落在引用的那张截图的屏幕区域内。错误文案逐字沿用 Sky 的 `Take a new desktop screenshot before sending input` 与 `(<x>, <y>) is outside screenshot bounds` |
+| 桌面输入的截图前提 | **改** | 坐标动作需要截图几何信息，按键和文本可以直接发给当前焦点。刷新截图失败后，须重新成功截图才能继续。见[桌面输入协议](../03-protocol/lunacua-protocol.md#桌面级输入)。 |
 | `desktop_prepare_input` / `desktop_cleanup_mouse_up` / `desktop_pointer_v1` / `desktop_timing_v1·v2` | **舍** | helper 内部的协议版本协商与「输入前准备」队列。Sky 的 Swift helper 需要它们来串行化并发输入与光标动画；我们的 helper 单线程顺序处理请求，这些状态没有对象。并发保护改为请求超时与 `desktop_cancel` |
 
 ## cua-driver
@@ -102,7 +102,7 @@
 |---|---|
 | 回执三态（sent / possibly_sent / not_sent） | **建**。这是「模型能否自己判断该不该重试」的唯一可靠依据 |
 | 多会话彩色光标 | **建**，做成 `Presenter` 的参考实现 |
-| 输入三级阶梯（UIA → PostMessage → SendInput） | **建**。注意这是 ZCode 的路线，不是 Sky 的：Sky 的 Windows helper 只有 `SendInput`，导入表里没有 `PostMessage`（见 [sky-helper-internals](../01-reference/sky-helper-internals.md) 第二节） |
+| 输入三级阶梯（UIA → PostMessage → SendInput） | **建**。这是 ZCode 的设计；所检查的 Sky helper 导入表含 `SendInput`，未查到 `PostMessage`。见[导入表分析](../01-reference/sky-helper-internals.md)第二节。 |
 | 命名管道 + bearer token + PID 复核 | **暂不**。stdio + 父进程 pid 监视够用，后续按需 |
 | AX 树字符预算（而非节点数） | **建** |
 | `state_id + node_id + index` 三件套 | **建**，映射为我们的 `observationId + elementId` |

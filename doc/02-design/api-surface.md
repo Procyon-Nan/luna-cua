@@ -1,10 +1,10 @@
-# ChatLuna 工具表面
+# ChatLuna 多工具方案（历史草案）
 
-luna-cua 对模型暴露的形态。消费者只有 ChatLuna，因此不定义 SDK，只定义工具。
+本文记录早期按操作划分工具的设计。当前适配器只注册 `computer_run({code})`，使用说明见 [SDK README](../../packages/core/README.md)。下列工具名与示例用于查阅该草案。
 
 ## 形态选择
 
-上一版把这里写成 20 多个 SDK 方法，是按「跨平台 CUA 库」设计的。目标定为「让 ChatLuna 的 bot 用上 computer use」后，这个形态不对：
+当时比较了以下两种宿主集成方式：
 
 | | SDK 形态 | ChatLuna 工具形态 |
 |---|---|---|
@@ -32,11 +32,7 @@ LivingFairy (Cordis 插件)        宿主集成层：开关、配置、桌宠展
 lunacua-helper.exe (Rust)        执行层：UIA / WGC / SendInput / WASAPI
 ```
 
-依赖单向：LivingFairy 依赖 luna-cua，luna-cua 不知道 LivingFairy 或 ChatLuna
-的存在。这是依赖倒置——能力层定义自己的 API，集成层去适配它。LivingFairy 是
-外观（Facade）：对 ChatLuna 只暴露「一个插件注册了 10 个工具」，helper 进程、
-协议、UIA 全部不可见；同时它是适配器（Adapter）：把 luna-cua 的工具原始形状
-翻译成 ChatLuna 的 `defineTool` 契约。
+LivingFairy 负责宿主配置和注册；`@lunacua/core/chatluna` 将执行器结果转换为 ChatLuna 工具内容。原生 helper 通过 stdio 协议提供系统操作。
 
 适配层放在子路径 `@lunacua/core/chatluna`，`@chatluna/tool` 与
 `@chatluna/schema` 是 optional peer 依赖。只用协议层的宿主 `import
@@ -51,14 +47,7 @@ lunacua-helper.exe (Rust)        执行层：UIA / WGC / SendInput / WASAPI
 
 选型依据：Sky window2 有 13 个方法，按语义去重后是「发现 / 观察 / 动作 / 等待 / 结束」五类；再加上与窗口无关的入口——整桌面会话、系统音频、系统光标、覆盖层、访问策略。ChatLuna 现有 `plugins/tool/*` 全部工具合计 14 个，CUA 再加 13 个会让模型的选择负担过重。
 
-访问策略单独成一个工具而不是折进 `computer_windows`：它回答的是「这个应用能不能
-动」而不是「有哪些应用」，而后者的描述已经够长。被策略挡住的动作会返回
-`-32012`（需要审批）或 `-32011`（策略拒绝），`computer_policy` 是这两条路径的
-出口。
-
-桌面级坐标动作并入 `computer_desktop` 而不是各开一个工具：它们共享同一套前置
-条件（`screenshotId`）与同一套坐标语义（屏幕坐标），拆开只会让模型在
-「哪个工具接受屏幕坐标」上多绕一圈。
+草案将策略查询与应用枚举分为两个接口，并合并采用相同坐标语义的桌面动作。`-32012` 表示需要审批，`-32011` 表示策略拒绝。
 
 ### 1. `computer_windows`
 
@@ -102,7 +91,7 @@ permission: { name: 'tool:computer_windows' }
 
 ```ts
 name: 'computer_policy'
-description: '读取或修改 computer-use 的访问策略，或给应用记一次审批。动作可能返回「需要审批」（审批后重发）或「策略不允许」（只能改策略）。'
+description: '读取或修改访问策略并记录应用审批。收到审批请求后取得授权，再恢复原操作；策略拒绝时检查策略配置。'
 args: Schema.object({
   action: Schema.union(['get', 'approve', 'set']).required(),
   app: Schema.string().description('approve 的目标：审批请求里的 app 字段'),
@@ -260,13 +249,13 @@ permission: (args) => ({
 }
 ```
 
-**为什么合成一个工具而不是 7 个**：
+**合并动作的依据**：
 
 ChatLuna 的工具是 `native` 模式直接进上下文的。7 个动作拆成 7 个工具，描述总量反而更大，因为每个都要重复「必须带 observationId」「动作后再观察」这些共性说明。
 
 合成一个后，`Schema.union` 会转成 `{ enum: [...] }`（`packages/core/schema/src/json-schema.ts` 的 `convertUnion`），模型看到的是清晰的枚举。
 
-**代价**：参数组合约束（`action: 'click'` 时不该带 `text`）无法在 schema 层表达。缓解方式是在 SKILL 里说明，以及 helper 侧对多余参数返回明确错误而不是忽略。
+草案的 schema 无法表达全部参数组合。helper 负责拒绝与动作无关的参数，并返回具体错误。
 
 **`setValue` 与 `type` 必须分开**：前者直接替换整个值（实测会间歇抢焦点），后者逐字输入到光标处。合并会让模型分不清该用哪个。
 
@@ -326,14 +315,9 @@ permission: { name: 'tool:computer_desktop', risk: 'dangerous' }
 
 截图返回图像块，文字部分带 `desktop-<n>`、`screen origin: (x, y)` 与 `image: WxH`。
 
-**坐标语义与 `computer_act` 的 `point` 不同**：后者是窗口相对坐标，这里是屏幕坐标。两者相差一个 `origin`，模型需要知道这一点，因此把它写进返回文字而不是只放在类型里。
+`computer_act.point` 使用窗口相对坐标，草案中的桌面动作使用屏幕坐标；观察结果应同时给出原点和坐标单位。
 
-**坐标动作要求先截过图**：一张都没有时拒绝，原文为 Sky 的
-`Take a new desktop screenshot before sending input`；给了 `screenshotId`
-就必须命中最近 8 张之一，坐标必须落在该截图覆盖的屏幕区域内，否则
-`(<x>, <y>) is outside screenshot bounds`。窗口级动作能把点交给
-`WindowFromPoint` 校验「这个点是不是你的」，全桌面动作没有这个问题可问；
-要求截图是确认「模型看到的坐标」与「实际点下去的坐标」属于同一套的唯一可靠办法。
+**坐标动作的截图前提**：使用指定的截图时，ID 须命中缓存且坐标须在该图覆盖范围内。参见[当前协议的桌面级输入](../03-protocol/lunacua-protocol.md#桌面级输入)。
 
 `drag_start` / `drag_move` / `drag_end` 是 Sky 的 `drag_handle()`：按下之后
 可以先截图看位置，再决定往哪拖、什么时候松手。一次成型的拖拽用 `drag` +
@@ -395,7 +379,7 @@ permission: { name: 'tool:computer_audio', risk: 'dangerous' }
 
 返回 24 kHz / 16 位 / 双声道 WAV 文件块。`silent: true` 表示整段录制没有声音（端点没有播放内容）——这是 WASAPI loopback 的正常状态。
 
-**录的是机器的混音输出**，不是某个应用的音频。回执与工具描述都明确写出这一点，避免模型以为能「只录这个程序的声」。
+音频数据来自系统混音输出，同一时段内其他应用播放的声音也会进入录音。
 
 ### 10. `computer_done`
 
@@ -403,7 +387,7 @@ permission: { name: 'tool:computer_audio', risk: 'dangerous' }
 
 ```ts
 name: 'computer_done'
-description: '结束本次电脑操作。释放可能仍按着的鼠标键、取消进行中的拖拽、关闭光标提示。任务完成后调用。'
+description: '结束本次电脑操作，释放执行器按住的鼠标键、取消拖拽并关闭光标提示。'
 args: Schema.object({})
 traits: { effect: 'write', parallel: false }
 permission: { name: 'tool:computer_done' }
@@ -448,8 +432,7 @@ helper 这层是「让不让这个应用被操作」——两者的判据不同�
 
 持久化授权对应 ChatLuna 的 `Answer`（`once` / `turn` / `session` / `day` / `always`）。
 helper 侧只区分两档：`once`（一次调用后作废）与 `persistent`（直到策略变化）。
-更细的有效期由插件层按 `Answer` 换算——helper 拿不到 ChatLuna 的会话概念，替它
-猜一个到期时间只会多一个需要同步的状态。
+更细的有效期由宿主根据 `Answer` 管理。
 
 ## 与 SKILL 的分工
 
@@ -479,12 +462,12 @@ SKILL 的内容见 [skill-draft.md](skill-draft.md)。
 | 默认 180 秒转后台 | `packages/background/core/src/service.ts:334` | 长时间观察会被转后台，需给 `traits.timeout` |
 | 截图走 `ChatFileBlock` | `packages/core/message/src/content.ts:33` | 用 `{ type: 'file', mediaType, data: {type:'data', data} }` |
 
-**树大小的实际约束**：8 KiB 是后台截断阈值，不是硬上限——同步返回的结果不受它限制（受 `call.timeout` 限制）。但超过 8 KiB 的树对模型也不友好。ZCode 实测 Calculator 58 元素就有 9435 字符，说明字符预算必须做。
+当时的后台工具结果截断阈值为 8 KiB，同步调用受 `call.timeout` 约束。ZCode 的 Calculator 样例中，58 个元素产生了 9435 个字符。树输出需要单独的字符预算。
 
 `computer_observe` 的 `truncated: true` 就是为此准备的：树超过预算时截断并标记，模型可以加 `query` 缩小范围。
 
 ## 未定
 
 1. **`computer_act` 的 `action` 枚举是否要拆**。合成一个有参数组合问题，拆开有描述冗余问题。倾向合成，待冒烟验证模型实际使用情况。
-2. **截图是否默认关闭**。Sky 默认开，我们默认关。若模型频繁请求截图，说明树的质量不够，要回头改树格式而不是改默认值。
+2. **默认截图策略**。旧草案默认按需截图。现行窗口模式在 `win.observe()` 时返回截图。
 3. **`computer_windows` 的 `app` 参数语义**。现在是「给了就启动，不给就列出」，一个工具两个行为。是否拆成 `computer_apps` + `computer_launch`。

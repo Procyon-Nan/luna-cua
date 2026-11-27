@@ -1,15 +1,11 @@
 //! 透明覆盖层：DirectComposition 合成 D2D 绘制的内容。
 //!
-//! 结构对位 Sky 的覆盖层（见 [sky-overlay](../../../doc/01-reference/sky-overlay.md)）：
-//!
 //! - **一个不可激活的置顶窗口**占住整个虚拟桌面，`WS_EX_NOREDIRECTIONBITMAP`
 //!   让 DirectComposition 直接接管这块区域，不需要 DWM 重定向位图。
 //! - **D3D11 设备**（失败退回 WARP）→ D2D 设备 → DComp 设备 → `IDCompositionSurface`。
 //!   没有交换链：内容画在 surface 上，DComp 负责合成。
-//! - **截图排除自己**：`SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)`。
-//!   不这样做，模型会在截图里看到自己的光标，以为已经点过了。
-//! - **设备丢失**：`EndDraw` 或 `Commit` 失败时重建整条链。TDR、驱动更新、
-//!   远程桌面切换都会走到这条路径。
+//! - 使用 `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` 将覆盖层排除在捕获之外。
+//! - `EndDraw` 或 `Commit` 失败后重建渲染资源。
 //!
 //! 绘制内容：箭头光标（按压时缩小） + 点击波纹 + 底部居中状态条。
 
@@ -125,7 +121,7 @@ pub struct Renderer {
     _keepalive: KeepAlive,
 }
 
-/// 只持有、不读取。字段名带下划线是为了让「这些不是死代码」在类型层面显式。
+/// 这些设备与工厂引用须在渲染资源存续期间保持有效。
 struct KeepAlive {
     _d3d: ID3D11Device,
     _d2d: ID2D1Device,
@@ -291,13 +287,7 @@ impl Renderer {
             if let Some(text) = state.pill.as_deref() {
                 draw_pill(&dc, &self.text_format, self.width, self.height, text)?;
             }
-            // **不要调 `dc.EndDraw`**。`IDCompositionSurface::BeginDraw` 返回的
-            // D2D 上下文由 DComp 自己收尾：这一帧用 `surface.EndDraw` 结束。
-            // 对返回的上下文再调一次 `EndDraw` 会让设备进入
-            // `D2DERR_WRONG_STATE` (0x88990001)，下一帧起全部失败。
-            //
-            // 实测：用 `surface.EndDraw` 收尾可以连续画任意多帧；调了
-            // `dc.EndDraw` 则第三帧必然失败。
+            // 通过 surface.EndDraw 结束 BeginDraw 返回的绘制上下文。额外调用 dc.EndDraw 会产生 D2DERR_WRONG_STATE。
             drop(dc);
             surface
                 .EndDraw()
@@ -412,7 +402,7 @@ fn create_d3d_device(warp: bool) -> Result<(ID3D11Device, bool), String> {
     if warp {
         return attempt(D3D_DRIVER_TYPE_WARP).map(|device| (device, true));
     }
-    // 硬件失败退回 WARP，与 Sky 的 `CODEX_CUA_CURSOR_FORCE_WARP` 同一条退路。
+    // 硬件设备创建失败时使用 WARP。
     match attempt(D3D_DRIVER_TYPE_HARDWARE) {
         Ok(device) => Ok((device, false)),
         Err(hardware) => attempt(D3D_DRIVER_TYPE_WARP)

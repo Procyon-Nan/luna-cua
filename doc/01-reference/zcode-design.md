@@ -1,6 +1,6 @@
 # ZCode 的设计参考
 
-智谱 ZCode 的 Computer Use 实现。本机 ZCode **已卸载**（只剩 `AppData\Local\@zcodedesktop-updater\pending\ZCode-3.14.3-win-x64.exe` 一个更新包），因此本文件全部来自公开仓库文档。
+本文根据 ZCode 的公开仓库文档，整理其桌面执行器的接口、回执和平台限制。
 
 ## 开源边界
 
@@ -10,7 +10,7 @@
 
 `npm install @zcode/zcode-cua` 这条旧文档虽存在，但公共 registry 对该包返回 **404**。
 
-因此：**可以借鉴它的接口设计与踩坑记录，不能靠编译公开仓库得到能用的驱动。**
+公开材料可用于核查接口与兼容性记录；构建原生驱动还需要其实现代码。
 
 ## 值得借的三件事
 
@@ -26,7 +26,7 @@
 | 可能已发送（possibly sent） | 不确定 | **不能重试**，先观察 |
 | 未发送（not sent） | 确定未执行 | 可以安全重试 |
 
-**为什么「可能已发送」时重试是错的**：重试会导致动作执行两次。例如向编辑器输入一句话，重试就会写两遍。
+`possibly_sent` 表示派发结果未知。调用方应先读回结果：若首轮输入已经生效，直接重发会重复写入。
 
 Sky 在这一点上更粗糙——它用 `WINDOWS_PASTE_OUTCOME_UNKNOWN` 这样的错误码表达不确定性（见 [../05-operations/error-messages.md](../05-operations/error-messages.md)），但没有把三态做成协议的一等公民。
 
@@ -40,7 +40,7 @@ Sky 在这一点上更粗糙——它用 `WINDOWS_PASTE_OUTCOME_UNKNOWN` 这样�
 - 光标旁可显示当前动作
 - 操作结束后隐藏
 
-这和你设想的「展示自己的行为」很接近：即使没有 Live2D，用户也能看见角色正移向哪里、准备做什么。
+独立光标可向用户展示指针移动和动作目标。
 
 **同时它记录了一个真实的失败**：
 
@@ -60,7 +60,7 @@ UIA patterns → PostMessage(WM_*) → 前台 SendInput
 
 并且明确写着：**`S_OK` 只证明调用被接受，不证明业务生效**。对 Chromium 结构性不信任 UIA。
 
-这与我们自己的实测完全吻合（见 [../04-platform/windows-native.md](../04-platform/windows-native.md)）。
+对照数据见 [luna-cua 的 Windows 实测记录](../04-platform/windows-native.md)。
 
 **这条路线是 ZCode 独有的。** Sky 的 Windows helper 导入表里既没有 `PostMessageW` 也没有 `SendMessageW`，输入只有 `SendInput` 一条通道（见 [sky-helper-internals.md](sky-helper-internals.md) 第二节）。三家对比：
 
@@ -69,9 +69,9 @@ UIA patterns → PostMessage(WM_*) → 前台 SendInput
 | Sky | 仅 `SendInput`（导入表实证） |
 | ZCode | UIA pattern → PostMessage → SendInput 三级 |
 
-## 可直接复用的踩坑清单
+## 框架兼容性
 
-ZCode 维护的框架兼容性问题，省了我们大量实验：
+ZCode 文档按控件和宿主记录了以下行为：
 
 | 问题 | 影响 |
 |---|---|
@@ -103,7 +103,7 @@ Broker: 命名管道 + bearer token + PID 复核
 
 **为什么不学 Sky 交付一个独立 `.exe`**：ZCode 复用 Electron 内置的 Node 运行时，省掉一份运行时体积与打包复杂度，代价是必须依赖 Electron 宿主。
 
-对 luna-cua 的启示：我们没有 Electron 宿主，这条不适用。但**命名管道 + bearer token + PID 复核**这个 broker 模式值得考虑——比 stdio 更强的隔离，代价是复杂度。
+luna-cua 使用 stdio 连接本地 helper。上表所述的命名管道和身份校验属于 ZCode 的 broker 设计。
 
 ## macOS 后台输入
 
@@ -114,7 +114,7 @@ Broker: 命名管道 + bearer token + PID 复核
 - **`foreground_required` 在真机上 7 次调用失败 6 次**——用户一动鼠标就崩
 - `NSOpenPanel` 直接忽略窗口级键盘事件
 
-**这是 macOS 后台输入不可行的直接证据。** 我们首版只做 Windows，这条不影响当下，但决定了 macOS 版的产品承诺必须更低。
+这些材料说明 ZCode 对所测 macOS 目标采用前台输入；其他应用和输入路径需分别验证。
 
 ## AX 树预算
 
@@ -125,7 +125,7 @@ Broker: 命名管道 + bearer token + PID 复核
 - Chrome 搜索页：80 元素里 56 个是 `AXGroup`、75 个无 name/value 且被 `truncated=true` 截断
 - 提出 `state_id + node_id + index` 三件套 + **<40% 的 diff 预算**
 
-对我们自己的实测（见 [../04-platform/windows-native.md](../04-platform/windows-native.md)）对照：Edge 191 节点 / 30ms、ChatGPT webview 378 节点 / 41ms，比 macOS 的 AX 好得多。但**字符预算是通用需求**——不能按节点数限制，要按字符数。
+[Windows 测试记录](../04-platform/windows-native.md)中，Edge 的 191 个节点耗时 30 ms，ChatGPT webview 的 378 个节点耗时 41 ms。节点数和输出字符数应分别记录。
 
 ## 与 Sky 的对比
 

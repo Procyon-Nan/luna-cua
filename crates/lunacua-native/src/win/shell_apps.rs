@@ -8,8 +8,7 @@
 //!     → 每项作为 IShellItem2 读 PKEY_AppUserModel_ID / PKEY_ItemNameDisplay
 //! ```
 //!
-//! 用已知文件夹而不是解析字符串 `shell:AppsFolder`：前者不依赖 PIDL
-//! 解析规则，后者在部分系统上会因命名空间注册顺序不同而失败。
+//! 通过 FOLDERID_AppsFolder 获取 shell 文件夹。
 //!
 //! 打包应用由包清单补充可执行路径；传统桌面快捷方式由 AppsFolder ID 启动，
 //! `PKEY_Link_TargetParsingPath` 提供应用策略检查所需的可执行路径。

@@ -1,19 +1,7 @@
-//! 应用分类词典：终端、密码管理器、安全软件、浏览器。
-//!
-//! 词表来自 Sky 二进制的 `.rdata`（见 `doc/01-reference/sky-helper-internals.md`
-//! 第四节），用途有两个：
-//!
-//! 1. **风险分级**。终端与密码管理器被当作高风险：它们能执行任意命令或读出
-//!    全部凭据，模型在上面点错一次的代价与在计算器上点错完全不同。安全软件
-//!    被单列，因为对它的操作通常会被自我保护机制挡住，提前识别能给出准确
-//!    错误而不是让 `SendInput` 静默失败。
-//! 2. **浏览器识别**。浏览器是 URL 策略的判定对象。
-//!
-//! 匹配方式与 Sky 相同：按可执行名与显示名的小写形式做**精确**比较。不做
-//! 子串匹配——`st` 是 Simple Terminal 的进程名，子串匹配会让
+//! 按可执行名和显示名匹配应用分类。密码管理器与安全软件标记为高风险；浏览器分类供 URL 策略使用。
 //! `notepad`/`store` 全部命中。
 
-/// 风险等级。只有两档：Sky 的 `riskLevel` 也只有 `low` / `high`。
+/// 应用风险等级。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum Risk {
     #[default]
@@ -126,9 +114,7 @@ const PASSWORD_MANAGERS: &[&str] = &[
     "roboform",
 ];
 
-/// 安全软件类。§4.3。这里是**从二进制逐条解码的表**，不是拼接串的近似：
-/// 词表以「指针 + 长度」对的形式存放在拼接串之后，解出来的 104 条与拼接串
-/// 逐字节一致。
+/// 安全软件的进程名与产品名。
 const SECURITY_SOFTWARE: &[&str] = &[
     "a2start",
     "ad-aware antivirus",
@@ -246,10 +232,7 @@ const BROWSERS: &[&str] = &["msedge", "chrome", "brave", "opera", "iexplore", "f
 /// 匹配时去后缀后比较。
 const BLOCKED_PROCESSES: &[&str] = &["lockapp", "applicationframehost", "_proxy"];
 
-/// 应用发现阶段就排除的进程。§4.3b，15 条，从指针表逐条解码。
-///
-/// 与 `BLOCKED_PROCESSES` 不是同一张表：那一张判断「能不能操作这个窗口」，
-/// 这一张判断「这个进程要不要进应用目录」。
+/// 应用发现阶段排除的进程；窗口是否允许操作由 BLOCKED_PROCESSES 独立判定。
 const DISCOVERY_EXCLUSIONS: &[&str] = &[
     "applicationframehost",
     "backgroundtaskhost",
@@ -303,9 +286,6 @@ pub fn classify(process: &str, display: &str) -> Classification {
         }
     }
 
-    // 只有密码管理器与安全软件是高风险。终端被 Sky 列入分类表，但从
-    // `riskLevel` 的取值反推，终端本身不构成「需要额外审批」的理由——模型
-    // 在终端里执行命令属于正常用途。
     let risk = if kinds.contains(&Kind::PasswordManager) || kinds.contains(&Kind::SecuritySoftware) {
         Risk::High
     } else {
@@ -412,8 +392,7 @@ mod tests {
             assert!(is_discovery_excluded(name), "{name}");
         }
         assert!(!is_discovery_excluded("notepad.exe"));
-        // 可操作黑名单与发现排除名单不是同一张：`_proxy` 是应用代理，
-        // 不是外壳宿主。
+        // _proxy.exe 只出现在窗口操作限制名单中。
         assert!(is_blocked_process("_proxy.exe"));
         assert!(!is_discovery_excluded("_proxy.exe"));
     }

@@ -1,20 +1,8 @@
-//! 动作阶梯：把「模型意图」变成一次真实的 OS 调用，并给出可信的回执。
+//! 窗口输入与动作回执。
 //!
-//! 三条设计约束直接来自取证（见 `doc/01-reference/sky-helper-internals.md`）：
-//!
-//! 1. **坐标类动作前必须复核窗口几何**。Sky 的文案 `window bounds changed
-//!    before coordinate input` 是这条规则的证据：旧坐标在新几何下会落到别的
-//!    元素上，而 `SendInput` 不会报错。
-//! 2. **点击前用 `WindowFromPoint` 确认那个点属于目标窗口**。否则点击的是用户
-//!    刚弹出的开始菜单或通知。对应文案 `(<x>, <y>) is over <app>, not target
-//!    window`。
-//! 3. **`dispatched` 在调用 OS API 的那一刻确定**。它不是一个事后推断的字段：
-//!    `SendInput` 返回的事件数与请求数不等时，只能是 `PossiblySent`。
-//!
-//! 通道选择（`route`）：能用 UIA pattern 就不用物理输入。`set_value` 与
-//! `perform_secondary_action` 本身只有 pattern 通道；`click` 走物理输入——
-//! Sky 的二进制里 `InvokePattern` 出现 0 次，它是靠元素坐标点击的，我们保持
-//! 同样的行为，因为 `InvokePattern` 在没有 provider 支持的应用上会静默无效。
+//! 坐标操作复核窗口几何；点击前用 `WindowFromPoint` 检查目标归属。
+//! 元素点击读取实时边界并发送指针输入；`set_value` 和辅助动作调用 UI Automation pattern。
+//! 派发时记录通道，回执分别表示已发出、未发出、派发结果未确定。
 
 use std::time::Instant;
 
@@ -82,10 +70,7 @@ pub struct DispatchInfo {
     pub point: Option<(i32, i32)>,
 }
 
-/// 派发观察者。展示层与协议层通过它拿到「刚刚发生了什么」。
-///
-/// 之所以是 trait 而不是回调闭包：调用点在动作函数内部、OS 调用之前，
-/// 必须同步、不能重入、不能失败。trait 让这三点在类型上成立。
+/// 动作层同步通知协议或展示层，参数包括输入类型、通道和目标位置。
 pub trait Observer {
     fn dispatch(&mut self, info: DispatchInfo);
 }
@@ -138,10 +123,7 @@ pub fn prepare(
 }
 
 impl Target {
-    /// 元素在屏幕上的中心点。动作派发前不做坐标缓存，每次都重新读实时边界。
-    ///
-    /// 用实时边界而不是观察时的缓存边界：观察之后键盘焦点、列表滚动等都可能
-    /// 改变元素位置，而 `SendInput` 只认屏幕坐标。
+    /// 派发前读取元素的实时边界中心，以反映观察后发生的滚动和布局变化。
     fn element_point(&self, element: &ElementEntry, uia: &mut Uia) -> Result<(i32, i32)> {
         let bounds = uia.element_rect(self.hwnd, &element.path, &element.runtime_id)?;
         if !bounds.is_valid() {
@@ -473,14 +455,7 @@ mod keyboard_tests {
 /// 物理逐字输入的上限（UTF-16 码元）。
 const PHYSICAL_TYPING_LIMIT: usize = 3;
 
-/// 输入一段文本。
-///
-/// **默认走剪贴板**。逐字 `SendInput` 在 WinUI 目标上必须逐字符间隔 30 ms 才
-/// 不丢字（见 `input::type_text` 的实测表），30 个字符就要 0.9 秒，而且仍
-/// 有间歇失败；剪贴板通道只发一次 `Ctrl+V`，与文本长度无关。
-///
-/// 只有 3 个 UTF-16 码元以内的文本才走物理输入：那是「按几个键」的量级，
-/// 并且避免了为一两个字污染用户剪贴板。
+/// 3 个 UTF-16 码元以内使用 SendInput；更长的文本写入剪贴板并粘贴。
 pub fn type_text(target: &Target, text: &str, observer: &mut dyn Observer) -> Result<Receipt> {
     let started = Instant::now();
     let warning = bring_to_front(target)?;
@@ -528,9 +503,6 @@ pub fn paste(target: &Target, text: &str, observer: &mut dyn Observer) -> Result
 // ------------------------------------------------------------------ pattern
 
 /// 直接替换元素的值（`ValuePattern`）。
-///
-/// 与 `type_text` 的区别：这是替换整个值，不是往光标处插入。Sky 的
-/// `set_value` 走同一条路径。
 pub fn set_value(
     uia: &mut Uia,
     target: &Target,
@@ -616,8 +588,7 @@ pub fn scroll(
 ) -> Result<Receipt> {
     let started = Instant::now();
     if let Some(element) = element {
-        // 只有在 pattern 真的可用时才走它——先探一次能力再派发，
-        // 避免发出「可能已滚」的事件后实际走了滚轮通道。
+        // 先查询控件能力，再记录实际使用的滚动通道。
         if uia.can_scroll(target.hwnd, &element.path) {
             observer.dispatch(DispatchInfo {
                 kind: "scroll",
@@ -653,13 +624,7 @@ pub fn scroll(
     finish(started, Route::SendInput, result, warning)
 }
 
-/// 按任意量滚动。语义与 Sky 的 `scroll` 一致：`scroll_x` / `scroll_y` 是
-/// **百分比位移**，负值表示左/上，正值表示右/下，范围 ±100。
-///
-/// 有可滚动元素时走 `ScrollPattern.SetScrollPercent`：它按内容比例移动，
-/// 与像素和滚动步长无关。没有元素或元素没有该 pattern 时退回滚轮：
-/// 1% 折算成 1.2 格滚轮（120 单位/格），这是「一格滚轮约等于百分之一」的
-/// 常用近似。
+/// 按百分比滚动，参数限制在 ±100。支持 ScrollPattern 的元素使用 SetScrollPercent；否则在窗口中心向滚轮发送换算后的增量。
 pub fn scroll_delta(
     uia: &mut Uia,
     target: &Target,

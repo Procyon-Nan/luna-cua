@@ -39,7 +39,7 @@ fn main() {
     let before = session.snapshot(hwnd, 40, 200).expect("snapshot");
     println!("   {} nodes", tree::flatten(&before).len());
 
-    // 点击窗口中间偏下的位置（大概率是内容区）
+    // 点击窗口中心偏下的位置。
     let cx = w.bounds.x + w.bounds.width / 2;
     let cy = w.bounds.y + w.bounds.height / 2;
     println!("\n[4] click at screen ({cx}, {cy})");

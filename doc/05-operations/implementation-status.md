@@ -1,6 +1,6 @@
-# luna-cua 实现状态
+# Windows 构建与运行验证记录
 
-最后核对：2026-11-23
+验证截止：2026-11-23
 
 当前 ChatLuna 工具为 `computer_run`。Windows 的独占、持久 JS 和点击链路见[改造清单](../02-design/luna-cua-rework.md)；下列记录保留当时版本与探针的验证条件。
 
@@ -22,16 +22,16 @@ cd packages/core && npm run build                # 产出 lib/
 
 本机的 ChatLuna 工作区里，`packages/core/node_modules/@chatluna/*` 与 `cordis`、
 `schemastery`，以及 LivingFairy 的 `node_modules/@lunacua/core`，都是手工建的符号
-链接，**只为类型检查与实际运行提供解析路径**，不是 `package.json` 声明的依赖。
+链接，用于当时的类型检查和运行时模块解析。
 当前 Windows 的安装包和验收记录见上节。
 
-`tsc` 用 `moduleResolution: Bundler` 而不是 `NodeNext`：`@chatluna/tool` 的
+`tsc` 使用 `moduleResolution: Bundler`：`@chatluna/tool` 的
 `lib/index.d.ts` 里 `export * from './types'` 没有扩展名，`NodeNext` 下这些再导出
 会被 `skipLibCheck` 静默吞掉，表现为「`@chatluna/tool` 没有导出 `ToolCallContext`」。
 
-## 端到端验证记录
+## 2026-11-22 端到端验证记录
 
-全部在本机真实桌面运行，不是模拟。
+以下数据取自 Windows 本地交互桌面。
 
 ### 窗口枚举
 
@@ -79,7 +79,7 @@ max_width=  768 ->  41199 bytes in  17ms  valid jpeg = true
 | `SendInput`，逐字符 30 ms | Notepad（WinUI） | 9 类文本全部精确匹配 |
 | 剪贴板 + `Ctrl+V` | Notepad（WinUI） | 8 类文本全部精确匹配，含 123 字符 |
 
-WinUI 上逐字 `SendInput` 必须逐字符间隔 30 ms（20 ms 时 0/3，30~60 ms 时各
+WinUI 上逐字 `SendInput` 在该机的 30 ms 间隔下通过读回验证（20 ms 时 0/3，30~60 ms 时各
 3/3）。因此 action 层的 `type_text` 默认走剪贴板，只有 ≤3 个 UTF-16 码元才
 走物理输入。实测表与机制见 `doc/05-operations/risks.md` 第 18 条。
 
@@ -115,11 +115,11 @@ native  audioprobe   2s 录音 -> 191084 bytes  duration=1.990s  peak=11999
 工具层  computer_audio  2.5s -> 240044 bytes  rate=24000 ch=2 seconds=2.500 peak=11999
 ```
 
-峰值 11999 对应输入幅度 12000，说明重采样与位深转换没有引入衰减或削波。
-采样时长与墙钟相差 110 ms，来自引擎缓冲的启动延迟。
+测得的输出峰值比输入幅度低 1。
+采样时长与墙钟相差 110 ms。
 
 **端点没有播放任何东西时 loopback 不产生数据包**，录到的是 44 字节的空 WAV，
-回执里 `silent: true`。这是 WASAPI 的固有行为，不是录制失败。
+回执里 `silent: true`。
 
 ### 应用目录
 
@@ -133,11 +133,7 @@ total: 463 apps
   running          = 4        当前窗口对应的进程
 ```
 
-`App Paths` 的可执行路径存在键的**默认值**（名为空串）里，不是名为
-`Default` 的值——这一点最初写错，目录里一条 App Paths 都没有。
-
-`installed` 的过滤是「`DisplayIcon` 与 `UninstallString` 指向同一个可执行
-文件时跳过」：这类登记描述的是「卸载这个程序」而不是「启动它」。
+`App Paths` 的可执行路径存于键的默认值（值名为空串）。`installed` 会跳过 `DisplayIcon` 与 `UninstallString` 指向同一可执行文件的条目，以免将卸载器列为启动目标。
 GBT 系列在 `HKLM` 与 `WOW6432Node` 两处各登记一次，且 `UninstallString`
 **不带引号但路径含空格**，所以解析时按「从长到短找第一个绝对路径且以
 `.exe` 结尾的前缀」，不能用空格切分。
@@ -146,10 +142,7 @@ GBT 系列在 `HKLM` 与 `WOW6432Node` 两处各登记一次，且 `UninstallStr
 `TextInputHost`、`SearchHost` 等 15 个）在发现阶段就排除，名单取自
 window2 helper 的 `WindowsDiscoveryExclusionPolicy` 表。
 
-`alias` 补的是 `%LOCALAPPDATA%\Microsoft\WindowsApps`：`wt.exe`、`mspaint.exe`、
-`notepad.exe`、`winget.exe` 这些重执行桩只在那个目录里，`shell:AppsFolder`
-给的是本地化显示名、`App Paths` 里根本没有它们。没有这条来源，模型搜 `wt`
-拿不到任何东西。
+`alias` 从 `%LOCALAPPDATA%\Microsoft\WindowsApps` 枚举执行别名。此样本中 `wt.exe`、`mspaint.exe`、`notepad.exe` 和 `winget.exe` 由该来源提供，补充了 `shell:AppsFolder` 中的本地化显示名。
 
 ### 包仓库
 
@@ -163,7 +156,7 @@ all-user packages (HKLM): 62
 （例如 FilePicker、AppResolverUX）。所以以 `AppxManifest.xml` 为准，用
 `IAppxFactory` 解析；注册表子键只作清单不可读时的退路。
 
-AUMID 的左边是**包族名**而不是包全名。用全名（带版本与架构）调用
+AUMID 的 `!` 左侧使用包族名。用全名（带版本与架构）调用
 `ActivateApplication` 一律返回 `E_INVALIDARG`，这一点用两种语言各验证过：
 C# 里 `Activator.CreateInstance` + `ActivateApplication` 同样失败。
 
@@ -184,8 +177,7 @@ Microsoft.NotARealPackage_8wekyb3d8bbwe!App   -> 0x80073cf1 (APPMODEL_ERROR_PACK
 | 普通文本 | 原样返回 | — |
 
 花括号必须包住「包全名 + 资源 URI」整体。`@{<包全名>?ms-resource://...` 少了
-外层 `}` 返回 `E_FAIL` (0x80004005)，这一点排查了两轮——先是怀疑 COM 公寓、
-再怀疑语言列表，最后把整串按四种写法各测一遍才定位。
+外层 `}` 返回 `E_FAIL` (0x80004005)。
 
 ### 可执行文件身份
 
@@ -199,21 +191,16 @@ CalculatorApp  product="Microsoft Calculator"                   version=11.2607.
 
 `notepad.exe` 的 `WinVerifyTrust(WTD_CHOICE_FILE)` 返回 `TRUST_E_NOSIGNATURE`，
 但 `Get-AuthenticodeSignature` 报 `Valid` / `Catalog`。**签名有两种形态**：内嵌
-与 catalog（签名记在系统 `.cat` 里，按文件哈希查）。只做内嵌会把 `notepad.exe`、
-`calc.exe` 与全部 `WindowsApps` 应用判成未签名。catalog 路径下的主体是
-`Microsoft Windows`（叶证书的显示名），不是 `Microsoft Corporation`——
-两者都是对的，只是叶证书不同。
+与 catalog（签名记在系统 `.cat` 里，按文件哈希查）。只查内嵌签名会漏掉以 catalog 签名的文件。该样本的 catalog 叶证书显示名为 `Microsoft Windows`。
 
-版本资源的翻译表有一个陷阱：`\VarFileInfo\Translation` 里的键**不一定是**字符串
-表实际使用的键。
+版本资源的翻译表与字符串表使用的键在以下样本中并不总相同。
 
 | 文件 | `Translation` | 字符串表的键 |
 |---|---|---|
 | Paint `mspaint.exe` | `0000 04b0` | `040904B0` |
 | Calculator `CalculatorApp.exe` | `0000 04b0` | `000004B0` |
 
-第一版按 `Translation` 拼键，Paint 读得到、Calculator 读不到；第二版跳过
-`lang = 0` 的对再补 `0409`，反而把 Calculator 弄丢。最终做法是两对全试。
+Paint 和 Calculator 分别使用不同的键，解析器尝试声明的翻译与备用语言键。
 
 ### 浏览器 URL
 
@@ -225,7 +212,7 @@ edit     | name=Some("地址和搜索栏")   | value=Some("https://example.com/p
 ```
 
 取 `document`（`RootWebArea`）的 `Value`，退回名称含「地址」/`address` 的 `edit`。
-`document` 优先：地址栏可能反映用户正在输入的片段，而 `document` 是已加载的页面。
+`document` 优先：用户编辑地址栏时，其中的值随输入变化，`document` 对应已加载的页面。
 
 ### 访问策略
 
@@ -300,7 +287,7 @@ scroll scrollY=25 + screenshotId=shot-0   -> dispatched=sent
 click  screenshotId=shot-does-not-exist   -> -32002
 ```
 
-`screenshotId` 必须属于产生坐标的那次观察。校验在服务端做，不是文档约定。
+`screenshotId` 必须属于产生坐标的那次观察。服务端在投递前校验两者的归属。
 
 ### 元素点击（有边界框）
 
@@ -311,13 +298,12 @@ event.dispatch -> {"kind":"click","point":{"x":1478,"y":21},...}
 ```
 
 派发点 (1478, 21) 正是该元素边界框的中心。这条路径走完
-`elementId → 实时元素 → CurrentBoundingRectangle → WindowFromPoint 复核 → SendInput`
-全程，没有一步靠猜。
+`elementId → 实时元素 → CurrentBoundingRectangle → WindowFromPoint 复核 → SendInput`。
 
-`WindowFromPoint` 复核按**进程**判定而不是只比根句柄：Windows Terminal 这类
-打包应用的 `GA_ROOT` 与 UIA 拿到的 hwnd 不是同一个外壳窗口。
+`WindowFromPoint` 按进程复核目标：Windows Terminal 这类
+打包应用的 `GA_ROOT` 与 UIA 拿到的 hwnd 对应不同的外壳窗口。
 
-### ChatLuna 工具层
+### 早期 ChatLuna 十工具适配器
 
 十个工具全部经 `ComputerUseService` → `Session` → `helper` 完整调用链验证通过。
 
@@ -346,7 +332,7 @@ computer_act {observationId:'obs-1',action:'explode'}
                                                  -> Invalid arguments: $.action expected "click" | "type" | ...
 ```
 
-截图经 `render.result` 变成 `ChatFileBlock`，模型直接看到图片：
+截图经 `render.result` 变成 `ChatFileBlock`，本次记录的工具结果包含下列文件块：
 
 ```
 computer_desktop {action:'screenshot',maxWidth:800}
@@ -396,7 +382,7 @@ LivingFairy.apply
        └─ ctx.effect → service.dispose()        ← 卸载时回收 helper 进程
 ```
 
-## 模块清单
+## 2026-11-22 的模块清单
 
 ### `crates/lunacua-native`
 
@@ -443,9 +429,7 @@ LivingFairy.apply
 |---|---|
 | `main.rs` | 消息循环 + 渲染；读线程解帧并唤醒主线程 |
 
-与 helper 分开进程：D3D/D2D/DComp 需要常驻消息循环，放进 helper 会阻塞请求
-处理；覆盖层崩溃不应该影响输入能力。这也是 Sky 的做法（它的覆盖层是独立的
-Swift 二进制）。
+覆盖层在独立进程中运行 D3D/D2D/DComp 消息循环，helper 的请求处理与绘制分开执行。
 
 ### `packages/core`
 
@@ -460,7 +444,7 @@ Swift 二进制）。
 | `chatluna/tools.ts` | JSON Schema → schemastery、返回块 → `ChatFileBlock` 的形状翻译 |
 | `chatluna/index.ts` | Cordis 插件入口：`inject: ['tools']`、注册工具、`lunacua/dispatch` 事件、卸载回收 |
 
-## 与 Sky 的差异
+## 当时的实现对照
 
 | 项 | Sky | luna-cua |
 |---|---|---|
@@ -483,16 +467,15 @@ Swift 二进制）。
 | 系统光标抑制 | 独立子进程 + 命名事件 + 父进程句柄保活 | 同 |
 | 覆盖层 | 独立进程，DirectComposition | 同；自绘光标 + 点击波纹 + 状态条，含设备丢失重建与 WARP 回退 |
 
-## 未实现
+## 本地宿主与策略来源
 
-无。Sky 的三层策略（URL 黑白名单、账号鉴权与远程下发、包仓库直读）都已按本地
-部署的条件重新实现：
+下表列出当时的策略来源与身份接口映射。
 
 | Sky 的组件 | 这里的对应 | 差别只在策略来源 |
 |---|---|---|
 | `policy/url_policy.rs` | `win/url_policy.rs` | 本地规则表代替服务端下发；判定语义（拒绝优先、`*.host` 通配）相同 |
 | `policy/managed.rs` | `win/policy.rs` | 本地 `policy.json` 或 `policy.set` 代替 `config/read`；键名与判定顺序相同 |
-| `policy/auth.rs` | `win/policy.rs` 的 `Approvals` | 审批票据代替 auth token。token 证明「请求来自已登录账号」，本地部署里这个证明没有意义 |
+| `policy/auth.rs` | `win/policy.rs` 的 `Approvals` | 审批票据代替 auth token，由本地策略判定批准范围 |
 | `codex/notify_config.rs` | `turn.start` / `turn.end` + 空闲超时 | 显式回合边界代替 Codex 的 `notify` 钩子 |
 | `shell/app_identity/native.rs` | `win/app_identity.rs` | 相同：版本资源 + `WinVerifyTrust`；另加 catalog 签名 |
 | `AppModel\Repository\Packages` 直读 | `win/packages.rs` | 相同：注册表 + `IAppxFactory` 解析清单 + `SHLoadIndirectString` 解析显示名 |

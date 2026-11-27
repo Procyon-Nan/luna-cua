@@ -1,12 +1,7 @@
 /**
- * 会话客户端：把协议方法收成有类型的方法，并维护世代一致性。
- *
- * 三条不变量，都来自 `doc/02-design/architecture.md`：
- *
- * 1. **动作必须带 observationId**。这里不提供「省略观察直接动作」的重载。
- * 2. **世代不符即拒绝**。helper 重启后 epoch 变化，旧元素 id 全部失效，
- *    客户端主动报错而不是把请求发过去等它对。
- * 3. **回执三态**。`possibly_sent` 的语义是「不能重试」，由调用方处理。
+ * 会话客户端：管理 helper 连接，并为协议请求提供 TypeScript 接口。
+ * 窗口控件操作绑定产生它的观察；会话结束后窗口引用失效。
+ * 收到 possibly_sent 时，调用方须先读回界面状态再决定下一步。
  */
 
 import { RequestNotWritten, Transport, type TransportOptions } from './transport.js'
@@ -109,10 +104,7 @@ export class Session {
   }
 
   /**
-   * 订阅底层错误。
-   *
-   * 正常退出（`shutdown` 后的进程收尾）不会触发——把它当错误上报会让宿主
-   * 在每次正常关闭时都打印一条无意义的告警。
+   * 订阅连接错误和 helper 异常退出事件。
    */
   onError(listener: (error: Error) => void): () => void {
     const onClosed = (error: Error, normal?: boolean) => {
@@ -293,8 +285,7 @@ export class Session {
   /**
    * 结束当前回合。
    *
-   * 物理状态（按住的鼠标键、覆盖层窗口、被抑制的系统光标）的作用域是回合，
-   * 不是会话。不发这一步，下一个回合会接手一个脏桌面。
+   * 每个回合独立管理鼠标按键、覆盖层和系统光标；回合结束时释放这些资源。
    */
   async endTurn(): Promise<{ ok: true; wasActive: boolean }> {
     this.generation++
@@ -371,7 +362,7 @@ export class Session {
   /**
    * 开始录制系统音频（WASAPI loopback，24 kHz 双声道）。
    *
-   * 录的是机器上所有正在播放的声音，不是某个应用的。同一时刻只有一路。
+   * 采集输出设备的混音，同一时刻只允许一个录音任务。
    */
   async startAudioRecording(params: AudioParams = {}): Promise<{ recording: boolean; maxDurationMs: number }> {
     return this.request('start_audio_recording', params)
@@ -445,7 +436,7 @@ export class Session {
     return this.input('desktop_paste', params)
   }
 
-  /** 取消进行中的桌面操作：松开可能还按着的鼠标键。 */
+  /** 取消进行中的桌面操作：释放由执行器按住的鼠标键。 */
   async desktopCancel(): Promise<{ ok: boolean }> {
     return this.input('desktop_cancel', {})
   }
@@ -477,8 +468,7 @@ export class Session {
   /**
    * 拉起覆盖层，按整个虚拟桌面铺满，并显示状态条。
    *
-   * 覆盖层是独立进程，画自绘光标与提示条。它不影响动作能否执行；覆盖层不可用
-   * 时模型仍然能操作，只是用户看不见代理在动。
+   * 覆盖层进程绘制指针与状态条，输入由 helper 独立派发。
    */
   async startOverlay(): Promise<{ overlay: boolean; pid: number; bounds: Bounds }> {
     return this.request('start_overlay')

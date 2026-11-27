@@ -1,6 +1,11 @@
 # CHANGELOG
 
-## 2026-11-27 version:0.1.0
+## 2026-11-28 version:0.1.0
+
+- pending: 两个 npm 包随附项目 MIT 许可证。Windows 平台包另附锁定依赖与 Rust 标准库的许可声明，并映射二进制中的本机源码路径；记录 npm 公开发布、安装验收和完整性核对流程。
+- pending: 独立 SDK 的 `computer_windows` 可启动应用，工具元数据改为写操作、串行执行并声明操作风险。
+
+- pending: 重写项目安装、接入和打包指南，补全仓库结构；按当前接口修订 SDK 工具说明，并区分设计稿、历史实测与已实现的平台能力。研究脚本改由调用方提供二进制路径。
 
 - pending: 窗口和桌面截图改用 ChatLuna 原生的 `providerOptions.openai.imageDetail` 声明原图精度，移除对顶层 `imageDetail` 补丁的依赖。
 - pending: 对齐 Sky 的窗口观察、单步操作和刷新提示；桌面截图函数在回合内复用并输出原图宽高，明确左上原点和像素坐标范围。

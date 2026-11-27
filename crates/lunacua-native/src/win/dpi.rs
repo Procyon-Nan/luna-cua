@@ -29,7 +29,7 @@ static mut AWARE_OK: bool = false;
 
 /// 声明 Per-Monitor-V2 DPI 感知。
 ///
-/// **不是幂等的**：已声明过再调用会返回 `ERROR_ACCESS_DENIED`（5）。本机实测：
+/// Windows API 在设置后再次调用会返回 ERROR_ACCESS_DENIED（5）。同一进程中的调用记录：
 ///
 /// ```text
 /// SetPMv2 call#1  ok=True   err=0

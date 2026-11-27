@@ -1,20 +1,10 @@
 //! 系统光标抑制：独立子进程 + 命名事件 + 光标方案复原。
 //!
-//! 结构对位 Sky 的 `src\overlay\system_cursor_manager.rs`（字符串池见
-//! [sky-helper-internals](../../../../doc/01-reference/sky-helper-internals.md)
-//! 第十二节）：
-//!
-//! - **父进程用自身路径重新启动自己**，参数 `--system-cursor-manager` 与
-//!   `--parent-pid <pid>`，不需要额外的二进制。
+//! 父进程通过自身可执行文件启动子进程，参数为 `--system-cursor-manager --parent-pid <pid>`。
 //! - **命名事件同步**，前缀 `Local\LunaComputerUseSystemCursorManager-<pid>`：
 //!   `-suppress` / `-restore` / `-shutdown` 由父进程发，`-ready` / `-ack`
 //!   由子进程发。
-//! - **父进程句柄保活**：子进程等父进程句柄变 signaled。父进程一死，子进程
-//!   立刻复原光标再退出——这是「helper 崩溃后光标还能回来」的唯一保证。
-//!
-//! 为什么必须是独立进程：`SetSystemCursor` 改的是整个登录会话的系统光标。
-//! helper 崩溃时光标会永久消失。把「持有被替换的光标」这件事放到专职子进程
-//! 里，崩溃边界落在子进程上，而它的每条退出路径都执行复原。
+//! - 子进程监视父进程句柄。父进程退出后重新加载系统光标方案并结束。
 //!
 //! 复原方式：`SystemParametersInfoW(SPI_SETCURSORS)` 从当前活动的光标方案
 //! 重新加载全部系统光标，一次调用完成，不需要逐个保存原句柄。
@@ -53,12 +43,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::error::{Error, Result};
 
-/// 事件名称前缀。与 Sky 的 `Local\CodexComputerUseSystemCursorManager-` 对位。
+/// 父子进程间命名事件的前缀。
 const EVENT_PREFIX: &str = "Local\\LunaComputerUseSystemCursorManager-";
 /// 单实例互斥体名。
 const MUTEX_NAME: &str = "LunaComputerUseCursorOverlaySingletonMutex";
-/// 等 ack 的超时。Sky 的取值未从二进制读出；2 秒覆盖一次
-/// `SetSystemCursor` 循环加进程调度。
+/// 等待命令确认的超时时间。
 const ACK_TIMEOUT_MS: u32 = 2000;
 /// 等子进程 ready 的超时。
 const READY_TIMEOUT_MS: u32 = 5000;
@@ -273,8 +262,7 @@ pub fn run_child(parent_pid: u32) -> Result<()> {
                 // 部分系统光标已被替换时也必须走退出复原。
                 suppressed = true;
                 if suppress_cursors().is_err() {
-                    // 抑制中途失败：不要 ack，直接退出，让父进程看到
-                    // 「exited before acking」而不是假成功。
+                    // 发生部分替换时退出并复原光标；父进程收到子进程退出信号。
                     break;
                 }
                 let _ = unsafe { SetEvent(ack) };

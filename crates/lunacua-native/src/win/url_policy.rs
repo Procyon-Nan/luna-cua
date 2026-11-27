@@ -1,17 +1,7 @@
 //! 浏览器 URL 策略：允许 / 拒绝规则。
 //!
-//! 对应 Sky 的 `src/policy/url_policy.rs`。Sky 把它接到远程下发
-//! （`x-codex-browser-use-security-mode`），这里改成**本地规则表**：
-//!
-//! - 规则来源：默认值 + 配置文件里的追加项。
-//! - 判定：`Deny` 优先于 `Allow`；两者都不匹配时按 `default` 决定。
-//! - 匹配粒度：`scheme://host[:port]/path` 前缀，host 支持 `*.example.com`
-//!   形式的单层通配（同时匹配 `example.com` 本身）。
-//!
-//! 为什么拒绝优先：一条「允许所有」的宽规则不该把更具体的拒绝规则吃掉。这是
-//! 防火墙与 CSP 的共同做法。
-//!
-//! 与 Sky 的差异：Sky 的规则由服务端下发，我们读本地配置；判定语义相同。
+//! 先匹配拒绝规则，再匹配允许规则，未匹配时使用默认动作。
+//! 主机通配符 `*.example.com` 匹配根域名及其子域名。
 
 use std::path::Path;
 
@@ -105,8 +95,7 @@ impl Policy {
 
     /// 判定一个 URL。
     ///
-    /// 解析失败（不是合法 URL）时按默认判定处理，并由调用方决定是否拒绝——
-    /// 这里只回答「规则怎么说」。
+    /// URL 解析失败时使用规则表的默认动作。
     pub fn evaluate(&self, url: &str) -> Verdict {
         let Some(parsed) = Url::parse(url) else {
             return match self.default {
@@ -140,8 +129,7 @@ impl Rule {
                 return false;
             }
         } else if url.scheme != "http" && url.scheme != "https" {
-            // 未指定协议时只覆盖 http/https：其它协议（`file:`、`javascript:`）
-            // 不该被一条宽规则无意放行。
+            // 缺省协议的规则只匹配 HTTP 和 HTTPS。
             return false;
         }
         if let Some(port) = self.port {
@@ -173,18 +161,8 @@ fn host_matches(pattern: &str, host: &str) -> bool {
     }
 }
 
-/// 从观察到的 UIA 树里取当前 URL。
-///
-/// 三条来源，按可靠性排序（实测于 Edge 155）：
-///
-/// 1. `document` 元素且 `automation_id == "RootWebArea"`：它的 `value` 就是
-///    当前文档的 URL。Chromium 系（Edge / Chrome / Brave / Opera）都暴露这个。
-/// 2. 地址栏：`edit` 元素，名称含「地址」或 `address`。值同样可靠，但它显示的
-///    可能是用户正在输入的片段，而不是已加载的页面。
-/// 3. 窗口标题：只在前两条都拿不到时用，且**只**用于没有 `://` 的纯域名形态。
-///    标题可能被页面完全控制，作为 URL 来源不可信。
-///
-/// 返回 `None` 表示这不是一个能确定 URL 的观察。
+/// 从 UIA 树读取 URL：优先使用 RootWebArea 文档的 value，其次使用地址栏 edit 的值。
+/// 地址栏在编辑时显示输入中的文本。两个来源都没有 URL 时返回 None。
 pub fn current_url(root: &crate::win::tree::Node) -> Option<String> {
     let document = find(root, |node| {
         node.role == "document"
@@ -224,10 +202,7 @@ fn find(
     node.children.iter().find_map(|child| find(child, predicate))
 }
 
-/// 足够用的 URL 解析：只取 scheme / host / port / path。
-///
-/// 不引入完整 URL 解析库的理由：策略只需要这四段，而任何解析差异都应该让
-/// 判定失败（走默认），不该让一条畸形 URL 绕过拒绝规则。
+/// 解析规则匹配使用的 scheme、host、port 与 path。
 #[derive(Debug, PartialEq, Eq)]
 struct Url {
     scheme: String,
@@ -458,7 +433,7 @@ mod tests {
         bar.value = Some("https://typing.example/".into());
         root.children.push(document);
         root.children.push(bar);
-        // 地址栏可能反映用户正在输入的内容；document 才是已加载的页面。
+        // 文档 URL 优先于正在编辑的地址栏内容。
         assert_eq!(current_url(&root).as_deref(), Some("https://loaded.example/"));
     }
 

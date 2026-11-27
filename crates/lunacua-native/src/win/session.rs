@@ -1,19 +1,5 @@
-//! 策略、审批与回合状态。
-//!
-//! 三件事放在一起，因为它们的作用域相同：都是一个 helper 进程内的会话状态。
-//!
-//! - **策略**：`win::policy::Policy`，从 `%LOCALAPPDATA%\luna-cua\policy.json` 读。
-//!   文件不存在时用默认策略（审批制）。
-//! - **审批**：`win::policy::Approvals`。票据按应用标识记账，`allowPersistent
-//!   Approval` 决定票据能否跨调用留存。
-//! - **回合**：`Turn`。物理状态（按住未放的键、覆盖层、光标抑制）的作用域是
-//!   回合而不是会话。Sky 用 Codex 的 `notify` 钩子 + `Local\CodexComputerUse
-//!   TurnEnded-` 命名事件做到「回合可能在客户端毫无察觉时结束」；本地部署没有
-//!   Codex，等价物是**显式的回合边界**与**空闲超时**：
-//!
-//!   - `turn.start` / `turn.end` 由调用方发；
-//!   - 超过 `TURN_IDLE` 没有动作时回合自动结束——与 Sky 的传输层「turnKey
-//!     变化时补偿一次 `end_turn`」是同一个兜底。
+//! helper 会话持有应用策略和审批状态；桌面租约绑定到活动回合。
+//! 调用方显式开始或结束回合。空闲时间达到 TURN_IDLE 后释放回合持有的桌面资源。
 
 use std::time::{Duration, Instant};
 

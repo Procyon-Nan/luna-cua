@@ -1,16 +1,8 @@
 //! 包仓库直读：从注册表与包清单里取出可启动的 AUMID。
 //!
-//! 与 `shell:AppsFolder` 的关系不是替代，而是**互补**，两者回答的问题不同：
+//! AppsFolder 枚举可启动标识；包仓库与清单补全包名、安装目录和可执行路径。
 //!
-//! | 来源 | 回答 |
-//! |---|---|
-//! | `shell:AppsFolder` | shell 认为哪些应用可以出现在「所有应用」里 |
-//! | 包仓库 | 系统里实际注册了哪些包，每个包声明了哪些 App ID |
-//!
-//! shell 的枚举是**启动时真正生效**的那份，但它是黑盒：对「这个 AUMID 属于哪个
-//! 包、包在哪个目录、可执行文件是什么」一个字都不说。启动前的身份校验需要这些。
-//!
-//! 读取路径（与 Sky 的字符串证据一致，见 `doc/01-reference/sky-helper-internals.md` §五）：
+//! 读取的注册表位置：
 //!
 //! ```text
 //! HKCU\Software\Classes\Local Settings\Software\Microsoft\Windows
@@ -61,11 +53,7 @@ const REPOSITORY: &str =
 const ALL_USERS: &str =
     "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Appx\\AppxAllUserStore\\Applications";
 
-/// 包目录的缓存时长。
-///
-/// 目录读取要打开几十个清单文件，单次约几十毫秒到一百多毫秒。整个回合里重复读
-/// 没有意义，但也不能永久缓存：模型可能在回合中安装应用。30 秒是一个回合内
-/// 足够稳定的窗口，又不会让新装的应用等太久。
+/// 缓存目录 30 秒。过期后重新读取包注册信息与清单。
 const CACHE_TTL: Duration = Duration::from_secs(30);
 
 struct Cache {
@@ -81,8 +69,7 @@ static CATALOG: Mutex<Option<Cache>> = Mutex::new(None);
 pub struct Entry {
     /// `Microsoft.Paint_8wekyb3d8bbwe!App`。
     ///
-    /// 左边是**包族名**（包名 + 发布者哈希），不是包全名。这是 AUMID 的定义：
-    /// 包全名带版本与架构，装一次新版本就变，不能作为启动标识。
+    /// AUMID 由包族名与包内 App ID 组成，包族名不含版本或架构。
     pub aumid: String,
     /// 包族名：`Microsoft.Paint_8wekyb3d8bbwe`。
     pub family: String,
@@ -150,7 +137,7 @@ pub fn find(id: &str) -> Option<Entry> {
 }
 
 fn read_all() -> (Vec<Entry>, Vec<String>) {
-    // 包目录读不到不该让 `list_apps` 失败：shell 枚举与 App Paths 仍然有效。
+    // 包目录读取失败时，其余应用来源仍参与枚举。
     let entries = com_context(read_repository).unwrap_or_default();
     (entries, read_key_names(HKEY_LOCAL_MACHINE, ALL_USERS))
 }
@@ -422,8 +409,7 @@ fn family_of(package_id: &str) -> String {
 
 /// 运行中的进程属于哪个包应用。
 ///
-/// 这是把窗口映射到 AUMID 的唯一可靠方式：**不能**按进程名猜，同一个包里可以有
-/// 多个 App ID，而未打包的进程根本没有 AUMID。
+/// 直接查询进程的应用标识，以区分同一包内的多个 App ID。
 pub fn aumid_of_pid(pid: u32) -> Option<String> {
     use windows::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
     use windows::Win32::Storage::Packaging::Appx::GetApplicationUserModelId;
@@ -456,15 +442,11 @@ pub fn aumid_of_pid(pid: u32) -> Option<String> {
 
 /// 通过 `IApplicationActivationManager` 启动一个打包应用。
 ///
-/// 与 `ShellExecuteW` 的区别：这条路径只接受已注册的 AUMID，启动失败会给出
-/// HRESULT 而不是一个「> 32 就算成功」的伪返回值。Sky 的
-/// `failed to activate the verified packaged app` 就来自这条调用。
+/// 使用已注册的 AUMID。成功返回进程 ID，失败返回激活调用的 HRESULT。
 pub fn activate(aumid: &str) -> Result<u32> {
     let wide: Vec<u16> = aumid.encode_utf16().chain(std::iter::once(0)).collect();
     let empty: Vec<u16> = vec![0];
-    // SAFETY: 字符串以 NUL 结尾；激活管理器是**本地服务**（在 shell 的代理进程里
-    // 运行），不是进程内组件——用 `CLSCTX_INPROC_SERVER` 只能拿到
-    // `E_INVALIDARG`。`arguments` 不能是空指针，必须给空串。
+    // SAFETY: 使用本地 COM 服务激活应用，arguments 指向以 NUL 结尾的空参数串。
     unsafe {
         let init = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let owns = init.is_ok();

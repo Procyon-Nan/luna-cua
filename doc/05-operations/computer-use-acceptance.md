@@ -2,7 +2,7 @@
 
 **2026-11-24，Windows x64，真实 helper、手写模型侧 JS**：窗口模式在脚本中筛出尚未运行的「字符映射表」，只启动一次，刷新目录后从同一应用的 `windows` 获取窗口并截图，再次刷新仍为同一窗口。全程未调用 `computer.windows()`，工具结果未输出目录。全桌面模式通过 `get_screenshot()` 和 `emitImage()` 返回整屏截图。两种模式均已验证另一客户端未暴露。
 
-对应[目标契约](../02-design/computer-use.md)。从[双窗口夹具](fixtures/README.md)开始，以邮件、报销表和操作流水作为独立判据。下表是 Windows 实机验收用例，也是 macOS 的行为规范。当前没有 Mac；macOS 按[改造清单中的验证口径](../02-design/luna-cua-rework.md)核查设计，不要求执行桌面用例。
+对应[目标契约](../02-design/computer-use.md)。从[双窗口夹具](fixtures/README.md)开始，以邮件、报销表和操作流水作为独立判据。下表是 Windows 实机验收用例，也是 macOS 的行为规范。macOS 的现有记录仅覆盖设计审查，按[改造清单中的验证口径](../02-design/luna-cua-rework.md)核查设计。实机验收须在 macOS 桌面执行对应场景。
 
 | 场景 | 操作或故障注入 | 通过条件 |
 |---|---|---|
@@ -28,7 +28,7 @@
 单窗口前置验收：在专用 Windows 交互桌面将 `LUNA_HELPER_BIN` 指向本次构建，运行 `node scripts/probe-window-click.mjs --actions`。夹具从真实控件读回文本，并分别核对登记次数、End 键、滚轮与拖动事件；仅运行 `--check` 只验证选窗与截图坐标。双窗口业务结果仍按场景 02 单独验收。
 
 - Windows：核查 [SendInput](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-sendinput) 的输入投递数量及完整性级别限制、[SetForegroundWindow](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setforegroundwindow) 的前台约束。测试真实 Windows 应用、UAC/锁屏和不同 DPI；拒绝输入或捕获不可用是有效的阻塞结果。
-- macOS：分别核查 [ScreenCaptureKit](https://developer.apple.com/documentation/screencapturekit) 的捕获权限和图像尺寸、[AXUIElement](https://developer.apple.com/documentation/applicationservices/axuielement) 的窗口和焦点、[CGEvent](https://developer.apple.com/documentation/coregraphics/cgevent) 的输入投递。用实际签名和分发身份验证拒绝、授予及撤销权限，覆盖 Retina 与外接屏。API 存在并不能证明窗口关联正确或输入与前台校验是原子的。
+- macOS：分别核查 [ScreenCaptureKit](https://developer.apple.com/documentation/screencapturekit) 的捕获权限和图像尺寸、[AXUIElement](https://developer.apple.com/documentation/applicationservices/axuielement) 的窗口和焦点、[CGEvent](https://developer.apple.com/documentation/coregraphics/cgevent) 的输入投递。用实际签名和分发身份验证拒绝、授予及撤销权限，覆盖 Retina 与外接屏。记录窗口关联、校验与输入投递的先后关系。
 
 **场景 02 执行记录（2026-11-23）**：Windows 11 x64（26100），Chrome 157.0.8103.79，两个独立进程及临时配置，UIA 树观察，回合标识 `cross-window-invoices`。修复前，空金额框的 ValuePattern 报告空值，TextPattern 在折叠光标后额外报告一个字符；首字符投递后该尾部消失，helper 返回 `possibly_sent` 并停写。修复后，开发 helper 与 Windows 平台包中的 release helper 分别用新窗口通过。观察邮件读出 LF-204 / 86.40、LF-106 / 17.35、LF-317 / 209.08，按票号输入并读回，页面独立核验三笔各一次、草稿合计 312.83 元、模拟发送 0 次。执行者为[脚本](../../scripts/probe-cross-window.mjs)驱动的生产 DesktopCell，无模型参与。
 
@@ -40,6 +40,6 @@
 
 **截图桌面入口复验（2026-11-23，Windows）**：从 ChatGPT 前台请求显示桌面，在返回的 1280×720 截图中选择 Maye Lite 并双击。首次经系统前台查询确认 Maye Lite。后两次双击返回 sent，但 Maye Lite 在后台；通过窗口列表选择、激活并读回了启动器截图。未启动 RustDesk。
 
-**Sky 桌面交互复验（2026-11-23，Windows）**：用真实 helper 手写执行 3 次 ChatLuna DesktopCell 调用：显示桌面并展示截图；按截图双击 Maye Lite、等待启动动画后在同一次调用展示面板截图；在面板双击 RustDesk、同一次调用只读窗口元数据确认其成为前台。前两次各返回一张截图，第三次返回 rustdesk.exe、无截图。
+**桌面模式交互复验（2026-11-23，Windows）**：用真实 helper 手写执行 3 次 ChatLuna DesktopCell 调用：显示桌面并展示截图；按截图双击 Maye Lite、等待启动动画后在同一次调用展示面板截图；在面板双击 RustDesk、同一次调用只读窗口元数据确认其成为前台。前两次各返回一张截图，第三次返回 rustdesk.exe、无截图。
 
 **画图验收（2026-11-23，Windows，真实 helper）**：4 次手写模型侧调用依次执行：截图并按 Win+R；向运行框输入 mspaint 并读回确认；按 Enter 并确认 mspaint.exe 位于前台且画布空白；按观察到的画布位置拖过 101 个点并截图。确认两侧弧线和底部尖角构成完整爱心。只保留[画布裁图](assets/windows-paint-heart.png)，没有保存或覆盖用户文档。

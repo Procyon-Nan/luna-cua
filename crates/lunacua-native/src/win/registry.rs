@@ -1,11 +1,6 @@
 //! 元素注册表与观察世代。
 //!
-//! 这是 luna-cua 相对 Sky 的核心改进点。Sky 的 `element_index` 只做三重
-//! 运行时校验（runtime ID / 进程 / 父节点），回答「这个元素还是那个元素吗」，
-//! 但回答不了「你基于的观察还有效吗」——列表滚动后同一个按钮的 RuntimeId
-//! 与父节点都不变，对应的数据行却变了。
-//!
-//! 本模块把「基于哪次观察」变成服务端可校验的参数：
+//! 每个元素和截图都记录所属观察：
 //!
 //! - 每次观察生成一个新的 `ObservationId`
 //! - 元素 id 绑定到产生它的那次观察
@@ -45,8 +40,7 @@ pub struct Observation {
     /// 观察时的窗口边界。动作前比对，变了就拒绝。
     pub window_bounds: Rect,
     pub elements: HashMap<u64, ElementEntry>,
-    /// 这次观察产出的截图及其坐标转换参数。`click` / `scroll` / `drag` 带上 `screenshotId`
-    /// 时校验它，确保坐标来自那张截图而不是自己估的。
+    /// 本次观察的截图与几何信息，用于校验和转换带 screenshotId 的坐标。
     pub screenshot: Option<RecordedScreenshot>,
     /// 浏览器窗口在这次观察时的当前 URL。非浏览器窗口为 `None`。
     pub url: Option<String>,

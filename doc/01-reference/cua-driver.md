@@ -1,8 +1,6 @@
 # cua-driver 参考
 
-`@trycua/cua-driver@0.51.3`，MIT 许可。开源桌面执行器，是 Sky 之外最直接的竞品。
-
-**本项目不用它做底层**（已定：逆向自研），但它的契约设计值得参考。
+`@trycua/cua-driver@0.51.3` 是采用 MIT 许可的桌面执行器。本文比较其进程模型、输入契约、光标和状态验证。
 
 ## 平台支持
 
@@ -41,7 +39,7 @@ dist/
 
 `create({ embedded: true })` 在 macOS 上强制进程内，否则优先用 `CuaDriver.app` daemon——**理由是 agent cursor 覆盖层与 app 的权限需要那个进程**。
 
-这与我们的发现一致：macOS 的 TCC 必须由签名 bundle 持有。
+该授权归属适用于文档所述的宿主运行方式。
 
 ## 方法清单
 
@@ -115,9 +113,9 @@ GetAgentCursorStateInput { session }
 
 每个 **session 独立主题**，与 ZCode 的「多会话彩色光标」是同一个问题的两种解法。
 
-比 Sky 更好的一点：**它把光标样式做成了 API**，而不是焊死在产品里。Sky 的覆盖层只能通过产品 UI 配置，第三方接不了。
+接口允许调用方设置光标样式。
 
-我们的 `Presenter` 接口应该达到这个程度——让 LivingFairy 能定义「光标长什么样、怎么动」。
+对展示层有用的接口是光标外观与动画参数。
 
 ### 2. `verifyState` 谓词
 
@@ -140,13 +138,13 @@ VerifyStateOutput {
 }
 ```
 
-**思路是对的**：「声明期望 → 驱动采样验证」，而不是「调用方自己轮询」。
+`verifyState` 接受期望状态，由驱动采样并验证。
 
 **但语言过窄**：元素谓词只有 5 个字段、窗口只有 2 个，`MultiMatch` 直接不支持。任何真实场景都会撞到表达力上限。
 
-我们的取舍：保留 `waitForStable`（稳定采样），**不做谓词语言**。语义判断交给模型——它本来就要读树，让它自己判断比让它在谓词 DSL 里表达更自然。
+luna-cua 采用稳定性采样；具体界面含义由调用方根据观察结果判断。
 
-## 三个不该学的
+## 接口差异
 
 ### 1. `bigint` 泄漏到 JS
 
@@ -156,15 +154,15 @@ README 自己警告：
 
 > do not convert them to `number`
 
-而 `JSON.stringify` 对 bigint 直接抛错。ChatLuna 的 function-calling 参数必须能序列化 JSON——这条路走不通。
+`JSON.stringify` 无法直接序列化 `bigint`，ChatLuna 工具参数需要 JSON 表示。
 
-**我们用 string 承载 `windowId`，带平台前缀。**
+luna-cua 以带平台前缀的字符串表示 `windowId`。
 
 ### 2. 87 个工具
 
 `listToolsJson` 返回的工具体量远超一个模型能有效使用的范围。Sky 的 window2 只有 13 个方法，足够完成绝大多数任务。
 
-我们的目标：**不超过 15 个方法**。
+luna-cua 的 ChatLuna 适配器通过一个 `computer_run` 工具提供操作。
 
 ### 3. macOS 的 TCC 归属问题
 
@@ -180,7 +178,7 @@ README 明确：
 
 后果：插件或宿主更新导致路径变化 → 用户要重新授权。这是硬伤。
 
-Sky 的解法是独立签名 `.app` + App Group 容器。我们若做 macOS，要走 Sky 这条路而不是 cua-driver 这条。
+签名、安装方式及 TCC 面板所列授权对象是 luna-cua macOS 后端的验收项目。
 
 ## `background` 投递的真实限制
 
@@ -190,13 +188,13 @@ Sky 的解法是独立签名 `.app` + App Group 容器。我们若做 macOS，�
 
 **关键**：`background` 实际只在 Linux 成立。macOS 与 Windows 接受这个参数，但仍保持既有行为（即会抢焦点）。
 
-这与我们的实测一致（见 [../04-platform/windows-native.md](../04-platform/windows-native.md)）。三家产品在 Windows 上都没有真正的后台输入。
+luna-cua 的 [Windows 实测](../04-platform/windows-native.md)记录了 `SendInput` 向当前焦点派发的行为。
 
 ## `PrivateWorkerOptions`
 
 > The child receives configuration and actions only over inherited stdio. It exposes no socket and cannot be reconnected after the host channel closes.
 
-与 Sky 的 stdio 方案一致。这也是我们选的形态。
+luna-cua 使用 stdio 连接宿主与 helper。
 
 ## 参考价值总结
 

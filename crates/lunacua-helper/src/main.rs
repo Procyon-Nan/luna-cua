@@ -74,7 +74,7 @@ fn main() {
         }
     };
 
-    // stdin 可能无限期阻塞；读半帧或空闲客户端都不能阻止主线程按时释放桌面。
+    // 读线程等待 stdin；主线程在客户端空闲或只写入部分帧时仍可按时释放桌面。
     std::thread::spawn(move || {
         let mut input = std::io::stdin().lock();
         let mut epoch = 0;

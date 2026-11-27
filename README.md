@@ -1,116 +1,122 @@
 # luna-cua
 
-给 ChatLuna 的 bot 提供 computer use 能力：读窗口、点元素、输入、截图。
+luna-cua 让 ChatLuna 的模型直接操作宿主所在的 Windows 电脑。它可以从应用目录打开程序，读取窗口中的文字和控件，按截图点击、输入或拖动。例如，在窗口模式下，模型可以打开计算器、按下数字键，再读取计算结果。也可以在 Node.js 中单独使用 TypeScript SDK。
 
-[当前目标设计](doc/02-design/computer-use.md) · [Windows / macOS 验收矩阵](doc/05-operations/computer-use-acceptance.md) · [离线双窗口测试页面](doc/05-operations/fixtures/README.md)。下文构建和使用说明对应现有 Windows 实现。
+当前提供 **Windows x64** 原生执行器和 npm 平台包。桌面操作发生在运行执行器的交互式 Windows 会话中。两份可执行文件依赖 `VCRUNTIME140.dll`；系统缺少该 DLL 时，安装 [Microsoft Visual C++ x64 Redistributable](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist)。macOS 后端尚未提供。
 
-实现取自对 OpenAI Sky 包（闭源）的逆向：导入表、反汇编、字符串常量池、
-以及在本机真实桌面上的行为实测。Sky 的源码不可得，本仓库是按它的**可观测
-行为**重新实现的一份，并补上它缺的两处（观察世代绑定、更完整的界面改动检测）。
+## 接入 ChatLuna
 
-## 组成
+宿主需要 ChatLuna v2 的工具与权限服务，以及 `@lunacua/core`。Windows 执行器随同版本的可选依赖 `@lunacua/win32-x64` 安装，请保留 npm 可选依赖。使用本地发布包的安装方式见下文。
 
-```
-packages/core (TypeScript)      协议 + 会话 + ChatLuna 工具适配
-        │ stdio JSON-RPC 2.0 (u32 LE 帧)
-        ▼
-crates/lunacua-helper (Rust)    执行器进程
-        │                    ├─ 子进程：系统光标管理器（--system-cursor-manager）
-        ▼                    └─ 子进程：lunacua-overlay（自绘光标与状态条）
-crates/lunacua-native (Rust)    UIA / WGC / SendInput / WASAPI / DComp
-```
-
-## 构建
-
-```bash
-cargo build --release
-npm ci
-# 在已安装 ChatLuna v2 的开发环境中，让 packages/core 可解析下述宿主依赖，再运行：
-npm run build --workspace @lunacua/core
-```
-
-`npm run build` 产出 `packages/core/lib/`，这是其他包依赖本包的入口。Rust
-产物：`target/release/lunacua-helper.exe`、`target/release/lunacua-overlay.exe`
-（覆盖层与 helper 同目录，helper 按相对路径拉起它）。
-
-从源码构建核心包时，需要可解析的 ChatLuna v2 `@chatluna/agent`、`@chatluna/tool`、`@chatluna/schema` 和 `cordis`。本地模板项目使用开发链接提供这些类型；消费已打好的协议 SDK 不需要安装 ChatLuna。
-
-## Windows x64 安装包
-
-在 Windows 的仓库根目录打包：
-
-```bash
-mkdir -p target/npm/packages
-npm pack --workspace @lunacua/win32-x64 --pack-destination target/npm/packages
-npm pack --workspace @lunacua/core --pack-destination target/npm/packages
-```
-
-平台包按固定的 MSVC x64 目标和 Cargo.lock 构建，包含同目录的 helper 和覆盖层。核心包通过精确版本的可选依赖选取平台包；发布顺序是先平台包，后核心包。Windows x64 用户安装核心包时保留 npm 可选依赖即可。开发时可显式设置 `LUNA_HELPER_BIN`；路径无效会报错。macOS 尚无平台包。
-
-在仓库外新建 npm 项目，用 `npm install --ignore-scripts` 安装两个本地 tarball。将[安装验收脚本](scripts/probe-installed.mjs)复制到该项目，清除 `LUNA_HELPER_BIN` 与 `NODE_PATH` 后运行 `node probe-installed.mjs`。脚本核对握手和窗口枚举，短暂取得桌面租约，由 helper 启停覆盖层并检查子进程已退出。请在桌面未被其他回合占用时运行。
-
-## 验证
-
-```bash
-cargo test --workspace
-cd packages/core
-LUNA_HELPER_BIN=../../target/release/lunacua-helper.exe npm run probe        # 协议层
-LUNA_HELPER_BIN=../../target/release/lunacua-helper.exe npm run probe:tools  # 工具层
-```
-
-## 在 ChatLuna 里使用
-
-适配层在 `@lunacua/core/chatluna` 子路径，宿主把它当子插件注册：
+在宿主插件的 `apply(ctx)` 中注册：
 
 ```ts
 import * as computerUse from '@lunacua/core/chatluna'
+import type { Context } from 'cordis'
 
-ctx.plugin(computerUse)
+export function apply(ctx: Context) {
+  ctx.plugin(computerUse)
+}
 ```
 
-`@chatluna/tool` 与 `@chatluna/schema` 是 optional peer 依赖。只用协议层的
-宿主 `import '@lunacua/core'` 即可，不会加载适配层。
+注册后，模型通过 `computer_run({ code })` 执行 JavaScript。同一回合可以复用窗口引用和脚本变量。ChatLuna 通过 `tool:computer_run` 授权；工具访问的是本机桌面，管理员可用 `enableWrites: false` 将操作限制为观察。
 
-## 模型入口
+## 选择操作模式
 
-ChatLuna 注册一个 `computer_run({code})`。宿主在注册时选择模式，回合内复用同一 JS 环境和客户端。
+宿主在注册时选择模式，默认按窗口操作。
 
-窗口和桌面模式都返回原始像素尺寸的截图。每张截图通过 ChatLuna 文件字段 `providerOptions.openai.imageDetail: 'original'` 请求原图精度，由 ChatLuna 的模型适配器将该要求写入请求。此设置只作用于 `computer_run` 返回的图片。
+| 模式 | 适用场景 | 如何确认操作结果 |
+| --- | --- | --- |
+| `window` | 打开指定应用，在窗口中读取控件、填写表单或点击按钮 | 从 `computer.apps()` 匹配应用，选择或打开窗口。`win.observe()` 自动将窗口截图附在工具结果中；传入 `{ tree: true }` 可同时读取控件树。 |
+| `desktop` | 从桌面图标启动程序、操作开始菜单或跨应用拖动 | 用 `desktop.get_screenshot()` 捕获整个桌面，通过 `nodeRepl.emitImage()` 展示。可在一次工具调用中连续执行点击、截图和展示。 |
 
-- **窗口（默认）**：从 `await computer.apps()` 按名称或 ID 匹配目标，直接使用 `app.windows` 中对应的窗口。如果该应用尚无窗口，调用一次 `await app.launch()`，刷新应用目录，再按同一 ID 取回窗口。后台窗口用 `await win.activate()` 激活；`await win.observe()` 自动返回窗口截图。
-- **全桌面**：宿主使用 `ctx.plugin(computerUse, { mode: 'desktop' })` 开启。模型从 `desktop.get_screenshot()` 取整屏图，用 `nodeRepl.emitImage` 展示，按图上的像素发送键鼠操作。适合从桌面图标、任务栏或开始菜单操作多个应用。桌面动作之后可在同次调用中取图并展示。
+例如，宿主可以用 `ctx.plugin(computerUse, { mode: 'desktop', cursorStyle: 'highlight' })` 启用全桌面模式，并在截图上标出指针热点。两种模式都返回原始像素尺寸的截图，并向模型适配器请求 `original` 图像精度。全桌面坐标以最近截图的左上角为原点；键盘输入发往当前焦点。Windows 管理策略设有应用或 URL 拒绝规则时，全桌面模式会拒绝启动。
 
-两种模式各自提供对应的接口和操作说明。管理员的应用与 URL 拒绝规则禁止整桌面操作。用法见 [SDK 使用说明](packages/core/README.md)。
+[SDK 使用说明](packages/core/README.md) 包含两种模式的脚本示例、只读配置、光标选项及独立 SDK 接口。
 
-宿主用 `cursorStyle`（LivingFairy 中为 `computer.cursorStyle`）统一设置两种模式的截图光标：`hidden`（默认）隐藏，`system` 显示系统光标，`highlight` 在静止的指针位置绘制红箭头、实心黑边和蓝色泛光。箭尖对应实际点击点，仅修改截图。
+## 从源码构建与测试
 
-## 文档
+在 Windows x64 上准备 Node.js（本仓库使用 Node.js 24 验证）、npm、Rust 1.87 或更高版本，以及 MSVC C++ 构建工具和 Windows SDK。从仓库根目录安装开发依赖：
 
-从 [doc/INDEX.md](doc/INDEX.md) 开始。要看当前实现状态与验证记录，直接看
-[doc/05-operations/implementation-status.md](doc/05-operations/implementation-status.md)。
+```powershell
+npm ci
+```
 
-## 关键设计
+编译 ChatLuna 适配器还需要 TypeScript 能从 `packages/core` 解析宿主的 `@chatluna/agent`、`@chatluna/schema`、`@chatluna/tool` 和 `cordis`。如果这些模块已在工作区中可解析，直接运行下一组检查。对于独立检出的仓库，可在 `npm ci` 后创建目录链接（将第一行换成实际路径）：
 
-**动作必须带 `observationId`**。元素 id 形如 `obs-3-12`，携带产生它的观察
-序号。旧观察的元素 id 会被服务端硬拒绝，而不是静默点到别的位置。
+```powershell
+$hostModules = 'C:/path/to/chatluna/node_modules'
+New-Item -ItemType Directory -Force packages/core/node_modules/@chatluna | Out-Null
+foreach ($name in '@chatluna/agent', '@chatluna/schema', '@chatluna/tool', 'cordis') {
+  $source = (Resolve-Path (Join-Path $hostModules $name)).Path
+  New-Item -ItemType Junction -Path "packages/core/node_modules/$name" -Target $source | Out-Null
+}
+```
 
-**回执三态**。`sent` / `possibly_sent` / `not_sent`。`possibly_sent` 意味着
-动作可能已经生效，调用方不能重试，必须先重新观察。
+只使用构建好的 `@lunacua/core` SDK 时，宿主无需这些开发链接。运行以下命令检查 TypeScript、测试 SDK 并构建原生执行器：
 
-**派发事件在调用 OS API 的那一刻产生**，作为协议通知发给宿主。桌宠据此渲染
-光标动作，因此「显示位置 = 投递位置」是结构保证而不是文档约定。
+```powershell
+npm run typecheck --workspace @lunacua/core
+npm test --workspace @lunacua/core
+cargo build --locked --release
+cargo test --locked --workspace
+```
 
-**访问策略在每个动作前判定**。`defaultAppAccess` / `aumids.allow·deny` /
-浏览器开关 / URL 规则在派发前生效，拒绝返回 `-32011`。ChatLuna 通过
-`tool:computer_run` 统一授权；独立 SDK 宿主使用原生审批策略时，`-32012` 返回待批准的应用与风险等级。
+核心包测试会先编译到 `packages/core/lib/`。Cargo 构建生成 `target/release/lunacua-helper.exe` 和 `lunacua-overlay.exe`，两者放在同一目录。要让宿主使用本次构建，可将 `LUNA_HELPER_BIN` 设置为 helper 的绝对路径。
 
-**不做真后台输入**。Windows 上 `SendInput` 只进焦点窗口，这是平台限制。
-写操作会短暂激活目标窗口，回执里用 `warning` 明确告知。
+## 本地打包和安装验收
 
-**全桌面坐标动作必须先截图**。窗口级动作能把点交给 `WindowFromPoint` 校验
-归属，全桌面动作没有这个问题可问，所以把「坐标出自哪张图」做成必填参数：
-`screenshotId` 必须来自最近 8 张桌面截图，且坐标必须落在它覆盖的区域内。
+在仓库根目录执行。平台包在打包时会针对 `x86_64-pc-windows-msvc` 编译两个可执行文件，核心包会重新编译 TypeScript：
 
-**覆盖层与光标抑制都是独立进程**。覆盖层（`lunacua-overlay.exe`）崩溃不影响
-输入能力；系统光标抑制放在专职子进程里，父进程消失时子进程立刻复原——helper
-崩溃不会让用户的光标永久消失。
+```powershell
+New-Item -ItemType Directory -Force target/npm/packages | Out-Null
+npm pack --workspace @lunacua/win32-x64 --pack-destination target/npm/packages --json
+npm pack --workspace @lunacua/core --pack-destination target/npm/packages --json
+```
+
+在一个空的 npm 项目中安装这两个 `.tgz`（以下以 0.1.0 为例，将路径替换为实际产物目录）：
+
+```powershell
+npm install --ignore-scripts C:/path/to/packages/lunacua-win32-x64-0.1.0.tgz C:/path/to/packages/lunacua-core-0.1.0.tgz
+```
+
+将[安装验收脚本](scripts/probe-installed.mjs)复制到该项目根目录。在空闲的交互式 Windows 桌面上，清除 `LUNA_HELPER_BIN` 和 `NODE_PATH` 后运行 `node probe-installed.mjs`。脚本使用安装包中的执行器握手、枚举窗口，并启动和关闭覆盖层。
+
+## 发布到 npm
+
+| 发布顺序 | 包 | 发布内容 |
+| --- | --- | --- |
+| 1 | `@lunacua/win32-x64` | Windows x64 的 helper、覆盖层、包清单、项目许可证，以及 Cargo 依赖和 Rust 标准库声明 |
+| 2 | `@lunacua/core` | 独立 SDK 与 ChatLuna 适配器的 JavaScript、TypeScript 声明、包清单、SDK README 和项目许可证 |
+
+构建机的 Rust 工具链需要包含 `rust-docs` 组件，以提供标准库随附的许可声明。发布前确认两个包的版本一致，且 core 的可选依赖精确指向该版平台包。npm 账号需要 `@lunacua` 作用域的公开发布权限。根工作区为私有包；Rust 二进制随平台包交付。
+
+从仓库根目录对**验收过的 tarball** 执行发布。以下为 0.1.0 的 PowerShell 示例，每一步成功后再执行下一步：
+
+```powershell
+$registry = 'https://registry.npmjs.org/'
+$platform = './target/npm/packages/lunacua-win32-x64-0.1.0.tgz'
+$core = './target/npm/packages/lunacua-core-0.1.0.tgz'
+npm whoami --registry=$registry
+npm publish $platform --access public --tag latest --registry=$registry --dry-run
+npm publish $core --access public --tag latest --registry=$registry --dry-run
+```
+
+如果 `npm whoami` 返回 401，先运行 `npm login --registry=$registry`，使用有该作用域发布权限的账号登录。确认清单后发布平台包，用 `npm view` 核对 `dist.integrity` 与 `npm pack --json` 输出的 `integrity`，再发布核心包并做同样的核对：
+
+```powershell
+npm publish $platform --access public --tag latest --registry=$registry
+npm view '@lunacua/win32-x64@0.1.0' dist.integrity --registry=$registry
+npm publish $core --access public --tag latest --registry=$registry
+npm view '@lunacua/core@0.1.0' dist.integrity --registry=$registry
+```
+
+最后在空的 Windows x64 npm 项目中运行 `npm install --include=optional @lunacua/core@0.1.0`，再运行安装验收脚本，验证平台包由 core 的可选依赖自动安装。
+
+## 更多资料
+
+- [窗口操作与双窗口测试夹具](doc/05-operations/fixtures/README.md)
+- [协议说明](doc/03-protocol/lunacua-protocol.md)
+- [平台验收矩阵](doc/05-operations/computer-use-acceptance.md)
+- [版本记录](CHANGELOG.md)
+- [MIT 许可证](LICENSE)

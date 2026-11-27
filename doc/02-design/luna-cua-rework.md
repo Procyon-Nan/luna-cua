@@ -15,6 +15,6 @@
 | 5. macOS 后端 | [native crate 入口](../../crates/lunacua-native/src/lib.rs)、[协议层](../../crates/lunacua-helper/src/protocol.rs) | 将 crate 根的 `cfg(windows)` 下移到平台模块，公共协议不得泄漏 Win32 句柄或全局物理像素。macOS 使用 ScreenCaptureKit 定位与捕获窗口、Accessibility 查询元素与焦点、Core Graphics 投递输入。分别记录最低系统版本、捕获/辅助功能授权、AX 与捕获窗口的关联证据、点与像素换算、拒绝和部分投递的处理。两个同标题窗口无法唯一关联时禁止猜测。 |
 | 6. 安装与分发 | [package.json](../../packages/core/package.json)、[locate.ts](../../packages/core/src/locate.ts) | 现有 npm 清单只列 `lib`。按系统和架构分发 helper；Windows 包同时包含实际启动依赖的组件；macOS 清单明确可执行文件、架构、最低系统版本和签名身份。生产定位只接受已安装且协议兼容的后端，开发目录查找仅作显式调试入口。Windows 做干净安装；macOS 核对构建配置和包清单，有产物时核对架构与签名信息。 |
 
-**第一笔代码改动**：选“枚举窗口 → 观察 → 点击 → 再观察”一条路径，在新协议下跑通现有 Windows helper。把输入前的目标校验、图像坐标和丢失回执与正常路径一起实现；用假后端在投递前后分别断连，用 Windows 夹具读回真实结果。之后让持久 JS 直接调用这条路径，再按相同契约迁移输入、滚动、拖动和整屏动作。这样能提前发现协议是否足够表达 macOS 差异，也不会先投入重写已经能用的捕获和 UIA 代码。
+**实施路径**：先验证“枚举窗口 → 观察 → 点击 → 再观察”的闭环，包括输入前校验、截图坐标和回执丢失。用模拟后端分别在投递前后断连，用 Windows 夹具读回真实结果，再按同一协议接入持久 JS、文字输入、滚动、拖动和整屏动作。
 
-**验证口径**：Windows 承担[真实桌面验收](../05-operations/computer-use-acceptance.md)。macOS 在没有设备的条件下，以 Apple API 和 SDK 可用性核查、平台模块审查、在 Windows 可运行的坐标与协议样例为本轮依据。若取得 macOS 构建环境，可另外记录编译和打包结果；无论是否编译，TCC 授权、签名后首次启动、Retina 落点、Space 与模态窗口行为均标注“未实机验证”，不作为 Windows 工作或本轮设计完成的前置条件。
+**验证范围**：Windows 的实测项目见[验收记录](../05-operations/computer-use-acceptance.md)。macOS 目前仅规划 API、协议、构建和打包检查；TCC 授权、签名后首次启动、Retina 坐标、Space 切换及模态窗口行为需要在 macOS 设备上验收。

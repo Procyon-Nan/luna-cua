@@ -2,11 +2,9 @@ import sys, os
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from disasm import Re
 
-SKY = ("/mnt/c/Users/31899/work/downloadfiles/codex-26-1103-3517-0.msix/app/resources/"
-       "cua_node/bin/node_modules/%40oai/sky/bin/windows/codex-computer-use.exe")
-
-def sky():
-    return Re(SKY)
+def sky(path):
+    """读取调用方指定的 Windows 参考二进制文件。"""
+    return Re(path)
 
 def dump(r, start, end, mark=None, limit=None):
     for i, ins in enumerate(r.disas(start, end)):

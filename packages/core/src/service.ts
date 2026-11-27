@@ -1,12 +1,6 @@
 /**
- * 服务层：持有 helper 进程，把工具调用串行化，管理回合边界。
- *
- * 三条职责，都不适合放进工具定义里：
- *
- * 1. **进程生命周期**。helper 是独立进程，启动、崩溃检测、重启都在这里。
- * 2. **串行化**。UIA 与输入都必须单线程访问；并发调用排队而不是并行。
- * 3. **回合边界**。对话回合结束时释放物理状态（按住的鼠标键、进行中的拖拽），
- *    并让下一次调用重新观察——旧 observationId 跨回合不可复用。
+ * 管理 helper 会话，按调用顺序执行 UI 自动化和输入请求。
+ * 回合结束时释放输入状态；下一回合重新建立会话和观察。
  */
 
 import { Session } from './session.js'
@@ -51,7 +45,7 @@ export interface ComputerUseActions extends Pick<ComputerUseService,
 export interface ComputerUseServiceOptions {
   /** helper 路径。省略时按 `resolveHelperPath` 查找。 */
   binaryPath?: string
-  /** 监听派发事件。桌宠在这里接入。 */
+  /** 订阅原生输入派发事件。 */
   onDispatch?: (event: DispatchEvent) => void
   /** 监听底层错误。 */
   onError?: (error: Error) => void
@@ -134,7 +128,7 @@ export class ComputerUseService {
   /**
    * 串行执行。所有方法都经过这里，避免并发访问 UIA 与输入通道。
    *
-   * 不用互斥锁：队列尾就是锁，失败不会污染后续调用。
+   * 前一个请求失败后，队列仍继续执行后续请求。
    */
   private run<T>(task: (session: Session) => Promise<T>): Promise<T> {
     const next = this.queue.then(async () => task(await this.ensureSession()))
@@ -314,8 +308,7 @@ export class ComputerUseService {
   }
 
   /**
-   * 拖拽句柄。状态机放在这里而不是 `Session` 上：每次调用都要经过 `run()`
-   * 的会话保障与串行化，否则句柄会在 helper 重启后继续往死进程发请求。
+   * 拖拽句柄记录手势阶段，各阶段的输入请求经服务队列按序执行。
    */
   desktopDragHandle(button: MouseButton = 'left'): DragHandle {
     let state: 'idle' | 'starting' | 'dragging' | 'ended' = 'idle'

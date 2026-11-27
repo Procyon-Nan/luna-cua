@@ -1,5 +1,7 @@
 # luna-cua 架构
 
+本文保留初期的架构取舍。当前发布接口与实际支持的平台见[仓库 README](../../README.md)。
+
 ## 定位
 
 luna-cua 是一套契约、一个可插拔展示总线的桌面执行器。首版只实现 Windows。
@@ -50,7 +52,7 @@ luna-cua 是一套契约、一个可插拔展示总线的桌面执行器。首�
 
 `dispatched` 展示事件由 **L2 在真正调用 OS 输入 API 的那一刻**写入同一条 stdio 连接（作为事件通知帧），L3 只做转发。
 
-这样「显示位置 = 投递位置」不是一条文档约定，而是结构保证。
+展示层读取输入派发点记录的坐标。
 
 ## 进程模型
 
@@ -66,11 +68,11 @@ LivingFairy (Node)
    └─ onDispatch / lunacua/dispatch ←── event 通知帧 ───┘
 ```
 
-**为什么是独立进程而不是 `.node` 内嵌**：
+**选择独立进程的依据**：
 
 | 理由 | 说明 |
 |---|---|
-| 崩溃隔离 | UIA 长遍历、WGC 设备丢失、D3D TDR 都可能让进程挂掉。内嵌会拖死 ChatLuna |
+| 故障隔离 | 原生执行器与 ChatLuna 分进程运行；执行器退出后，宿主处理子进程断连 |
 | 中断语义 | 物理 Escape 需要 helper 独立存活并退出码 130 |
 | 权限归属 | Windows UIPI 的完整性级别是进程属性 |
 | 升级不影响宿主 | helper 更新不需要重启 ChatLuna |
@@ -86,13 +88,13 @@ LivingFairy (Node)
 | | NDJSON | u32 LE 帧 |
 |---|---|---|
 | 截图传输 | 整条消息压成一行，字符串拷贝与 `JSON.parse` 成本随图像线性增长 | 先读定长前缀，再按长度取字节 |
-| 二进制帧 | 不可能 | 天然支持 |
+| 原始二进制 | 需要文本编码 | 帧长可描述任意字节载荷；本协议载荷使用 JSON |
 | 解析开销 | 需要 `indexOf("\n")` 扫描并反复切片 | 定长前缀，一次定位 |
 | 平台一致 | Sky 在 Windows 用，macOS 不用 | Sky 在 macOS 用 |
 
-Sky 在 macOS 上用 u32 LE，在 Windows 上用 NDJSON。我们用前者统一两个平台。
+Sky 的 macOS native-pipe 使用 u32 LE。luna-cua 也使用 u32 LE 表示 JSON 帧长。
 
-Sky 的 Swift helper 另有明确的 NDJSON 服务端限制（`stdin line exceeded 1 MiB`、`stdout queue exceeded 16 MiB`、`request queue exceeded 64 requests`），但这些限制只适用于 `windows_desktop` 全桌面会话；window2 走的 Rust helper 没有对应文案，上限未知。所以 NDJSON 的缺点不是「撞上一个已知限制」，而是「长度上限不受自己控制」。
+Swift helper 的字符串包含 `stdin line exceeded 1 MiB`、`stdout queue exceeded 16 MiB`、`request queue exceeded 64 requests`，对应其全桌面传输。window2 使用另一 helper；本次检查未确认该路径的限额。
 
 ## 元素寻址
 
@@ -102,11 +104,11 @@ Sky 的 Swift helper 另有明确的 NDJSON 服务端限制（`stdin line exceed
 |---|---|---|
 | 命名空间 | 隐式「最近一次 state」 | 显式，绑定 `window_id` + client 实例 |
 | 是否校验 | 校验元素身份（runtime ID / 进程 / 父节点） | 未知即抛错 |
-| 跨 state 复用 | 元素仍在但语义可能已变，校验无法发现 | 受控且报错 |
+| 跨 state 复用 | 控件被复用后，相同身份可以对应另一行内容 | 过期观察返回错误 |
 
 **更正**：本文此前写「Sky 的 `element_index` 不校验，树一变就静默点错」。取证后确认 helper 内部有完整的三重校验（见 [../01-reference/sky-helper-internals.md](../01-reference/sky-helper-internals.md) 第九节），失效时会硬失败并给出明确文案。
 
-真正的缺口在另一处：三重校验回答的是「这个元素还是那个元素吗」，不回答「你基于的观察还有效吗」。列表滚动后同一个按钮的 RuntimeId 与父节点都不变，但它现在对应另一行数据——校验通过，点击成功，结果是错的。
+三项校验检查元素身份。列表滚动可让同一按钮对应不同数据行，运行时 ID 和父节点却保持不变；此时需要刷新观察以确认内容。
 
 `observationId` 补的就是这一环：把「基于哪次观察」变成服务端可校验的参数。
 
@@ -171,7 +173,7 @@ captureState()                            // 重新观察
 ApprovalRequest { app, displayName, riskLevel, allowPersistentApproval, kinds }
 ```
 
-- 粒度是**应用标识**（AUMID / `.exe` 全路径 / 可执行名），不是窗口级、不是方法类别级
+- 授权粒度是应用标识（AUMID、`.exe` 全路径或可执行名）。
 - 持久化批准写入 helper 内的票据表，不做远程下发
 - `riskLevel` 保留 `low`/`high` 两档（Sky 也只有两档）；`kinds` 给出分类（终端 / 密码管理器 / 安全软件 / 浏览器）
 
@@ -205,7 +207,7 @@ interface DispatchEvent {
 
 `Session.onState(phase)` 另给出一路状态：`observing` / `acting` / `idle` / `interrupted`。
 
-**关键约束**：`onDispatch` 由 L2 在调用 OS API 那一刻触发，不是 L3 事后补发。
+`onDispatch` 在 L2 调用系统输入 API 时触发，L3 负责转发。
 协议里对应 `event.dispatch` 通知帧，见
 [../03-protocol/lunacua-protocol.md](../03-protocol/lunacua-protocol.md)。
 

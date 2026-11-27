@@ -1,19 +1,4 @@
-//! 界面改动检测：判定「自上次观察以来，目标窗口的内容是否变了」。
-//!
-//! Sky 的机制是**已知元素集合比对**（反汇编位置 `0xa8861`，见
-//! `doc/01-reference/sky-helper-internals.md` 2.2.1 节）：`get_window_state`
-//! 时把每个节点的 (role, name) 键填进一个集合，之后重读当前树，只要有元素
-//! 不在集合里就判定用户改动了界面。它不用 `SetWinEventHook`，也不用
-//! 输入钩子——那两种做法都有「后台进程看不到前台输入」和「钩子被 UIPI 拦」
-//! 的缺陷。
-//!
-//! 本模块沿用这个机制，并补上 Sky 缺的两类比较：
-//!
-//! - **Value 快照**：文本框里的内容改了，role 与 name 都没变，集合比对看不见。
-//! - **结构形状**：元素数量与嵌套深度变了，但名字重合度高时集合比对只给出
-//!   「没有新元素」，会漏掉删除。
-//!
-//! 三者合起来构成三层判据，任一层不一致都判定为「内容已变」。
+//! 通过 UIA 树指纹比较两次观察：节点数和最大深度、(role, name) 集合，以及含 value 的集合。
 
 use std::collections::HashSet;
 
@@ -22,7 +7,7 @@ use crate::win::tree::{flatten, Node};
 /// 一次观察的内容指纹。
 #[derive(Debug, Clone)]
 pub struct Snapshot {
-    /// (role, name) 集合。Sky 的判据。
+    /// 节点的角色与名称。
     pub identities: HashSet<(String, String)>,
     /// (role, name, value) 集合。补上「名字没变但值变了」。
     pub valued: HashSet<(String, String, String)>,
@@ -59,9 +44,7 @@ impl Snapshot {
 
     /// 与另一份指纹比较，返回**新增**元素的身份。
     ///
-    /// 只报新增不报删除：删除是「用户关掉了什么」，新增才是「界面上多出了
-    /// 模型不知道的东西」。返回空集合并不能证明界面没变——还要看
-    /// [`Snapshot::changed`]。
+    /// 删除、值和结构变化使用 [`Snapshot::changed`] 检查。
     pub fn new_identities(&self, later: &Snapshot) -> Vec<(String, String)> {
         later
             .identities
@@ -72,8 +55,7 @@ impl Snapshot {
 
     /// 内容是否发生了变化。
     ///
-    /// 三层的顺序按成本从低到高：形状先用一次比较排除绝大多数「还在加载」的
-    /// 中间态，再比身份集合，最后比带值的集合。
+    /// 先比较节点数与最大深度，再比较身份集合及带值的集合。
     pub fn changed(&self, later: &Snapshot) -> bool {
         if self.shape != later.shape {
             return true;

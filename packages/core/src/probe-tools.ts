@@ -1,8 +1,7 @@
 /**
- * 工具层端到端探针：走 `ComputerUseService` + `createTools`，不绕过任何一层。
+ * 独立 SDK 的集成探针：通过 createTools 和 ComputerUseService 调用 helper。
  *
- * 这是最接近 ChatLuna 实际调用的路径：模型给出 JSON 参数 → 工具 handler →
- * 服务串行化 → helper → 内容块。
+ * 验证工具参数、串行调用和返回的内容块。
  *
  * 运行：`npm run probe:tools`
  */
@@ -137,7 +136,7 @@ try {
   console.log(paramError)
   assert(paramError.includes('text'), 'missing text must be named in the error')
 
-  // 7. 整桌面截图与音频，走工具层而不是直接打协议。
+  // 7. 验证 SDK 工具返回的桌面截图和音频。
   const desktop = await tool(tools, 'computer_desktop').handler({ maxWidth: 900 }, {})
   const desktopText = textOf(desktop)
   console.log('\n--- computer_desktop ---')
@@ -146,8 +145,7 @@ try {
   assert(desktopText.includes('screen origin'), 'desktop result must report its screen origin')
   assert(desktopText.includes('desktop-1'), 'desktop result must report its screenshot id')
 
-  // 桌面级动作走同一个工具。`screenshotId` 省略时用最近一张截图——这是
-  // Sky 客户端的做法；给了就必须命中保留集，否则拒绝。
+  // 省略 screenshotId 时使用最近的截图；显式传入未知 ID 时拒绝操作。
   const desktopToolRef = tool(tools, 'computer_desktop')
   let unknownShot = ''
   try {

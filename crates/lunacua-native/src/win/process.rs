@@ -40,9 +40,7 @@ impl IntegrityLevel {
 
 /// 打开进程并读取完整性级别。
 ///
-/// **可能失败**：本机实测 `OpenProcess` 对某些进程直接返回失败
-/// （`easytier-gui` 为 `OPENPROC_FAIL`）。调用方必须处理这种情况，
-/// 不能假设总能拿到。
+/// 打开进程或读取令牌失败时，返回对应的 Win32 错误。
 pub fn integrity_level_of_pid(pid: u32) -> Result<IntegrityLevel> {
     // SAFETY: 句柄在返回前关闭。
     unsafe {

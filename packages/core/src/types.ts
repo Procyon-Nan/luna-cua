@@ -6,8 +6,7 @@
  * - `observationId` 形如 `obs-3`
  * - `elementId` 形如 `obs-3-12`（观察序号 + 节点序号）
  *
- * 元素 id 里带观察序号是刻意的：拿旧观察的 id 去动作会被服务端明确拒绝，
- * 而不是静默点到别的地方。
+ * 元素 ID 绑定到生成它的观察；服务端拒绝使用旧观察的元素。
  */
 
 export type CursorStyle = 'hidden' | 'system' | 'highlight'
@@ -219,10 +218,7 @@ export interface UrlPolicy {
 }
 
 /**
- * 访问策略。字段名与 Sky 的配置键一致。
- *
- * 与 Sky 的差别只在**来源**：Sky 从 Codex app-server 下发，这里读本地文件或由
- * `policy.set` 写入。判定语义相同。
+ * 应用与浏览器访问策略。helper 从本地文件加载配置，宿主可通过 policy.set 更新会话策略。
  */
 export interface Policy {
   /** 整体开关。false 时所有动作被拒绝（`Computer Use is disabled by policy`）。 */
@@ -391,7 +387,7 @@ export const ErrorCode = {
 
 export type ErrorCode = (typeof ErrorCode)[keyof typeof ErrorCode]
 
-/** 鼠标按键。单字母是 Sky 的正式别名，不是缩写容错。 */
+/** 鼠标按键支持全名和单字母别名。 */
 export type MouseButton = 'left' | 'right' | 'middle' | 'l' | 'r' | 'm'
 
 /** 截图内的像素坐标。 */
@@ -437,11 +433,8 @@ export interface DesktopReceipt {
 }
 
 /**
- * 拖拽句柄：把「按住」拆成可被外部打断的三步。
- *
- * 形状与 Sky 的 `DragHandle` 完全相同（`types/full-desktop/DragHandle.d.ts`）：
- * `start()` → 若干次 `move_to()` → `end()`，中间可以截图观察。
- * Sky 也是纯客户端状态机，helper 没有对应方法。
+ * 分步拖动：start 按住鼠标，move_to 移动指针，end 释放按键。
+ * 两次移动之间可以截图。
  */
 export interface DragHandle {
   start(point: Point): Promise<DesktopReceipt>

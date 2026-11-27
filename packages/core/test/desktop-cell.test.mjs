@@ -65,7 +65,7 @@ test('keyboard, text and paste reach the current focus before the first screensh
   ])
 })
 
-test('Sky desktop inputs reach the helper with screenshot pixels, wheel units and Unicode intact', async t => {
+test('desktop inputs reach the helper with screenshot pixels, wheel units and Unicode intact', async t => {
   const { cell: opening, session } = start({mode:'desktop'})
   const cell = await opening
   t.after(() => cell.close())

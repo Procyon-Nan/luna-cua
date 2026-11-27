@@ -1,6 +1,6 @@
 # ChatLuna 故障交接：工具结果转存后，模型收不到电脑截图
 
-**交接对象：** `@chatluna/tool-spill` 维护者。**状态：** 已在 Windows 本地 ChatLuna 实例复现并定位，尚未修复。
+**交接对象：** `@chatluna/tool-spill` 维护者。**复现时间与范围：** 2026-11-24，启用 `tool-spill` 的 Windows 本地 ChatLuna 实例。
 
 启用默认配置的 `tool-spill` 后，`computer_run` 成功返回的截图会触发结构化结果转存。图片完整写入了工作区 JSON，但交给模型的工具消息只剩一段截断说明。电脑操作依赖截图选择下一步，因此这个行为会让模型在输入仍可派发的情况下失去画面。
 
@@ -29,7 +29,7 @@ ChatLuna 仓库：`plugins/tool/spill/src/index.ts`。已核对本地实例安�
 
 启用 `@chatluna/tool-spill` 默认配置，注册一个模拟截图的工具：`run` 返回 `{ content: [file] }`，`render.result` 返回 `{ kind: 'generic', content: value.content }`。其中 `file` 使用一张大于 64,000 字节的测试 JPEG，数据以 base64 放在 `data: { type: 'data', data: … }`，并标注 `imageDetail: 'original'`。
 
-通过注册后的工具执行一次，检查工具消息，再把下一次模型请求发送给本地测试接收端。当前行为是工具调用成功、工作区出现 JSON、下一步工具结果里没有图片。只调用截图函数或直接测试模型适配器会跳过故障点。
+通过注册后的工具执行一次，检查工具消息，再把下一次模型请求发送给本地测试接收端。复现版本中，工具调用成功、工作区出现 JSON、下一步工具结果里没有图片。只调用截图函数或直接测试模型适配器会跳过故障点。
 
 ## 修复目标与验收
 

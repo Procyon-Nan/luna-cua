@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 pub enum Command {
     /// 按虚拟桌面尺寸重建渲染资源。窗口尺寸、DPI 变化、设备丢失后都发这个。
     Resize {
-        /// 虚拟桌面左上角的屏幕坐标（多显示器时可能为负）。
+        /// 虚拟桌面左上角的屏幕坐标。位于主屏左侧或上方的显示器使用负坐标。
         origin_x: i32,
         origin_y: i32,
         width: u32,

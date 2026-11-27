@@ -1,12 +1,7 @@
 //! JSON-RPC 2.0 方法与业务状态。
 //!
-//! 方法表见 `doc/03-protocol/lunacua-protocol.md`。这里的关键约定：
-//!
-//! - **所有动作必须带 `observationId`**，服务端校验它属于该窗口的最新观察。
-//! - **窗口 id 是 `win32:0x<hex>`**，同时携带有 pid，用于识别句柄复用。
-//! - **元素 id 形如 `obs-7-12`**：观察序号 + 节点序号。前一段让「用了旧观察的
-//!   元素」变成显式错误，而不是静默点到别的地方。
-//! - **回执的 `dispatched` 在调用 OS API 那一刻确定**，不是事后推断。
+//! 窗口标识 `win32:0x<HWND>@<PID>` 用于检查句柄复用。窗口观察生成的元素标识包含观察与节点序号；使用元素时校验所属观察。
+//! 动作回执记录派发状态。完整方法表见 `doc/03-protocol/lunacua-protocol.md`。
 
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -36,10 +31,6 @@ use lunacua_native::win::window::{self, Rect, WindowId};
 const PULSE_MS: u32 = 320;
 
 /// 树文本的字符预算。超过时截断并标记 `truncated`。
-///
-/// 依据：ChatLuna 后台结果截断阈值 8 KiB，而 ZCode 实测 Calculator 的 58 个
-/// 元素就有 9435 字符。预算取 64 KiB 是给同步调用留的余量，模型侧的实际可读
-/// 舒适区还要更小。
 const TREE_BUDGET: usize = 64 * 1024;
 
 /// 独立窗口 RPC 的默认截图宽度；ChatLuna 显式传 0 保留原始像素。
@@ -60,9 +51,7 @@ fn capture_options(params: &Value) -> Result<CaptureOptions> {
 
 /// 把动作层的派发回调转成 JSON-RPC 通知帧。
 ///
-/// 借用 `Server` 的 pending 队列而不是直接写 stdout：动作在请求处理中途，
-/// 响应帧还没构造好。先攒起来，写完响应再按顺序发事件，调用方看到的顺序
-/// 才是「结果 + 它的事后事件」。
+/// 回调先将通知放入队列。主循环写完响应帧后依次发送通知。
 struct DispatchCollector {
     observation: ObservationId,
     window: WindowId,
@@ -145,8 +134,7 @@ impl Server {
     pub fn new() -> Result<Self> {
         // DPI 感知必须在任何窗口查询之前设定，否则返回的坐标是被虚拟化的逻辑
         // 像素，与 `SendInput` 的物理像素单位不一致。
-        // DPI 感知失败不阻止启动：已声明过的进程返回 ERROR_ACCESS_DENIED，
-        // 这是重复调用的正常结果，不是错误。
+        // 已设置 DPI 策略的进程沿用原设置。
         let _ = lunacua_native::win::dpi::init_dpi_awareness();
         let uia = Uia::new()?;
         // 53 个随机位可无损跨 JSON / JS，并使新 helper 的观察命名空间独立。
@@ -288,9 +276,7 @@ impl Server {
             "treeBudget": TREE_BUDGET,
             "maxDepth": lunacua_native::win::tree::DEFAULT_MAX_DEPTH,
             "childLimit": lunacua_native::win::tree::DEFAULT_CHILD_LIMIT,
-            // 音频默认关闭：录的是整机混音，等于录下用户听到的一切。
-            // Sky 用 `SKY_ENABLE_AUDIO=1` 控制；这里同名异名各一份，
-            // 便于按部署环境调整。
+            // 默认关闭系统回放录音；LUNA_ENABLE_AUDIO=1 时声明音频能力。
             "audio": std::env::var("LUNA_ENABLE_AUDIO").as_deref() == Ok("1"),
             // 光标抑制需要 `SetSystemCursor`，即对当前登录会话的系统光标有
             // 写权限。默认开启：不抑制光标的话，模型的操作与用户的鼠标会同时
@@ -329,7 +315,7 @@ impl Server {
     }
 
     fn session_end(&mut self) -> Result<Value> {
-        // 释放跨调用物理状态。过期观察一并作废——新会话不该复用旧元素句柄。
+        // 释放跨调用的物理输入状态，并使先前观察失效。
         self.finish_turn();
         self.guard.clear_approvals();
         self.session_open = false;
@@ -573,10 +559,7 @@ impl Server {
 
     /// 浏览器 URL 规则检查。
     ///
-    /// 从这次观察记录的树里取 URL 再判定。取不到 URL 时放行——不是所有浏览器
-    /// 都暴露 `RootWebArea` 的值（实测 Firefox 的地址栏名称是 `Search with
-    /// Google or enter address`，不含「地址」），把「读不到」当成拒绝会让
-    /// Firefox 完全不可操作。
+    /// 从观察树取得 URL 时应用规则；树未提供 URL 时跳过这项检查。
     fn authorize_url(&self, url: Option<&str>) -> Result<()> {
         let Some(url) = url else {
             return Ok(());
@@ -617,8 +600,7 @@ impl Server {
             Verdict::Allowed => self.guard.consume(&target),
             Verdict::NeedsApproval(_) if self.approved_app.is_some() => {}
             Verdict::NeedsApproval(request) => {
-                // 审批走错误路径而不是「静默放行等调用方处理」：动作没有发生，
-                // 调用方必须显式批准后再重发。
+                // 返回待审批错误；批准后由调用方重新发起请求。
                 return Err(Error::ApprovalRequired { request: *request });
             }
         }
@@ -627,8 +609,7 @@ impl Server {
 
     fn activate_window(&mut self, params: &Value) -> Result<Value> {
         let id = self.window_id(params)?;
-        // 窗口可能已最小化。resolve 会把它报成 WindowMinimized，但
-        // activate_window 恰恰是把它叫回来的入口，所以这里先恢复再解析。
+        // 先恢复最小化窗口，再解析窗口身份。
         let hwnd = HWND(id.hwnd as *mut _);
         match window::resolve(id) {
             Ok(_) | Err(Error::WindowMinimized { .. }) => {}
@@ -778,9 +759,7 @@ impl Server {
             }
             match captured {
                 Ok(shot) => {
-                    // 几何按 Sky 的 `Screenshot` 契约给出：origin 是裁剪区域
-                    // 在屏幕上的物理像素原点，width/height 是编码后的像素尺寸。
-                    // 模型据此把截图坐标映射回屏幕坐标。
+                    // origin 是裁剪区域的屏幕物理坐标，width/height 是编码后图像的像素尺寸。
                     let screenshot_id = format!("shot-{}", observation.0);
                     let data = base64(&shot.jpeg);
                     payload["screenshots"] = json!([{
@@ -861,7 +840,7 @@ impl Server {
                 action::click_point(&target, shot.screen_point(x, y)?, button, count, &mut observer)?
             }
         };
-        // 发出输入后界面可能已经变化；断连后即使迟到的调用再次引用此观察也拒绝。
+        // 输入派发后使本次观察失效，同时拒绝断连后迟到的旧请求。
         self.registry.invalidate(target.observation, "the click consumed this observation; observe again");
         self.absorb(observer);
         Ok(match handoff { Some(watch) => handoff_receipt(&receipt, watch), None => receipt_json(&receipt) })
@@ -976,8 +955,7 @@ impl Server {
             None => None,
         };
 
-        // Sky 的契约是 `scrollX`/`scrollY` 两个百分比数值（负 = 左/上）。
-        // 给了它们就按任意量滚动；只给 `direction` 时退回按页滚动。
+        // scrollX/scrollY 表示百分比；只有 direction 时按页滚动。
         if params.get("scrollX").is_some() || params.get("scrollY").is_some() {
             let x = params.get("scrollX").and_then(Value::as_f64).unwrap_or(0.0);
             let y = params.get("scrollY").and_then(Value::as_f64).unwrap_or(0.0);
@@ -1126,7 +1104,7 @@ impl Server {
         };
         let elapsed_ms = recorder.elapsed().as_millis() as u64;
         let wav = recorder.stop();
-        // WAV 头 44 字节。只有头没有数据说明整段录制都没有声音。
+        // WAV 只有 44 字节头部时，录制期间未收到音频帧。
         let sample_bytes = wav.len().saturating_sub(44);
         Ok(json!({
             "mediaType": "audio/wav",
@@ -1167,9 +1145,7 @@ impl Server {
 
     fn desktop_scroll(&mut self, params: &Value) -> Result<Value> {
         let (x, y) = desktop_point(&self.shots, params)?;
-        // Sky 的桌面滚动参数是 `delta_x` / `delta_y`（线上 camelCase 为
-        // `deltaX` / `deltaY`），120 是一格。`scrollX` / `scrollY` 是早期名字，
-        // 一并接受。
+        // deltaX/deltaY 使用滚轮单位（120 为一格），同时接受旧名称 scrollX/scrollY。
         let (horizontal, vertical) = desktop_wheel_units(params)?;
         let dispatched = desktop::scroll(x, y, vertical, horizontal)?;
         self.move_overlay_cursor(x, y, false);
@@ -1481,11 +1457,6 @@ impl Server {
     }
 }
 
-/// 音频录制是显式启用的能力。
-///
-/// 与 Sky 一致：`SKY_ENABLE_AUDIO=1` 时音频方法才存在，否则客户端拿到的
-/// 对象上根本没有这两个方法（Sky 的 JS 层在末尾删掉属性）。这里门控在服务端，
-/// 报出的文案与 Sky 相同，便于共用一个客户端。
 /// 虚拟桌面的屏幕原点与尺寸（多显示器时包含所有显示器的外接矩形）。
 fn virtual_desktop() -> Result<(i32, i32, u32, u32)> {
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -1619,8 +1590,6 @@ fn click_count(params: &Value) -> Result<u32> {
 }
 
 fn parse_button(params: &Value) -> Result<input::MouseButton> {
-    // Sky 的 `MouseButton` 是 `"left" | "right" | "middle" | "l" | "r" | "m"`，
-    // 单字母是正式别名，不是缩写容错。
     let Some(value) = params.get("button") else { return Ok(input::MouseButton::Left); };
     match value.as_str() {
         Some("left" | "l") => Ok(input::MouseButton::Left),
@@ -1638,7 +1607,7 @@ fn desktop_wheel_units(params: &Value) -> Result<(i32, i32)> {
         Some(v) => v.as_i64().and_then(|n| i32::try_from(n).ok()).and_then(|n| n.checked_mul(sign))
             .ok_or_else(|| Error::InvalidParams { detail: format!("{key} must fit in a native wheel delta") }),
     };
-    // Sky uses screen axes (down is positive); Win32 WHEEL uses up-positive units.
+    // Screen coordinates increase downwards; positive Win32 wheel units scroll up.
     Ok((axis("deltaX", "scrollX", 1)?, axis("deltaY", "scrollY", -1)?))
 }
 
@@ -1670,7 +1639,7 @@ fn drag_pixels(shot: &RecordedScreenshot, params: &Value) -> Result<Vec<(i32, i3
     }).collect()
 }
 
-/// Sky 的平铺坐标来自最新截图。嵌套 point 沿用 SDK 的物理屏幕坐标。
+/// 平铺坐标相对于最新截图；嵌套 point 使用物理屏幕坐标。
 fn desktop_point(shots: &Shots, params: &Value) -> Result<(i32, i32)> {
     if params.get("point").is_some() {
         if params.get("x").is_some() || params.get("y").is_some() {
@@ -1701,7 +1670,6 @@ fn parse_point(params: &Value) -> Result<(i32, i32)> {
 /// 按关键词过滤树。
 ///
 /// 保留匹配行及其祖先链（用缩进深度判断父子关系），不匹配的兄弟子树整段丢弃。
-/// 这比「只留匹配行」有用得多：模型看到的是一个完整路径，而不是一堆断线的行。
 fn filter_tree(tree: &str, needle: &str) -> String {
     let needle = needle.to_lowercase();
     let lines: Vec<&str> = tree.lines().collect();

@@ -1,12 +1,7 @@
 //! UIA 工作线程。
 //!
-//! UIA 的调用可能被挂起的 provider 永久阻塞，不返回也不抛异常。把 UIA 放进
-//! 一个专用 STA 线程，主线程只做 `recv_timeout`，超时即放弃当前 worker：
-//! 旧线程留在原地（Rust 无法强制终止线程），新请求交给新线程。
-//!
-//! 这一层存在的另一个原因是 **COM 单元亲和性**：`IUIAutomationElement` 不能
-//! 随便跨线程使用。所有元素操作都在 worker 线程内完成，只有原始数据
-//! （树、矩形、布尔）返回给主线程。
+//! 在专用 STA 线程运行 UI Automation 调用并持有 COM 元素。
+//! 主线程使用 recv_timeout 等待普通数据；超时后将后续请求交给新的工作线程。
 
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::Duration;
@@ -17,8 +12,7 @@ use crate::error::{Error, Result};
 use crate::win::tree::{self, Node, DEFAULT_CHILD_LIMIT, DEFAULT_MAX_DEPTH};
 use crate::win::window::Rect;
 
-/// 观察默认超时。Sky 的遍历上限是 8 秒（ZCode 记录的同数量级），
-/// 这里取 10 秒留出系统负载余量。
+/// 默认观察超时。
 pub const DEFAULT_OBSERVE_TIMEOUT_MS: u64 = 10_000;
 /// 元素操作的超时。单元素查找与 pattern 调用远快于全树遍历。
 pub const DEFAULT_ELEMENT_TIMEOUT_MS: u64 = 3_000;
@@ -145,7 +139,7 @@ impl Uia {
     /// 完整参数的观察。
     ///
     /// `include_text` 控制是否额外读 `TextPattern`（文档全文与选中文本）。
-    /// 这项读取在大文档上可能耗时数百毫秒，所以默认关闭。
+    /// 未启用时跳过文档全文和选区读取。
     pub fn observe_with(
         &mut self,
         hwnd: HWND,

@@ -43,7 +43,7 @@ while ((i = buf.indexOf("\n")) !== -1) {
 
 - 分隔符 `\n`（0x0A），`\r` 会被 `trim()` 吃掉
 - **没有长度前缀，没有字节序问题**
-- 一次 `data` 事件可能含多帧，半帧留缓冲 → 天然处理粘包/拆包
+- 同一 `data` 事件可含多个完整帧，末尾的半帧留在缓冲区等待下一批字节。
 - 客户端侧**不设最大帧长**
 
 服务端侧限制【读到，**Swift helper** 二进制字符串】：
@@ -59,7 +59,7 @@ computer use hotkey event exceeded 1 KiB
 
 **这组限制属于 Swift helper，不属于 Rust helper。** 已在 `codex-computer-use-swift.exe` 里逐条定位；`codex-computer-use.exe`（Rust，window2 后端）里没有对应文案。
 
-所以它实际约束的是 **`windows_desktop` 全桌面会话**，不是 window2 的默认路径。此前文档把它当作 window2 的传输限制，是错的。
+该限额对应 `windows_desktop` 全桌面会话。window2 的默认传输路径见下节。
 
 window2 走 Rust helper，Rust 侧没有可读的帧长/队列上限文案——限制值未知。已知的只有 JS 客户端侧那两个常量：请求侧 8 MiB（`frame is too large`）、读侧 64 MiB（`u32` 解码前检查）。
 
@@ -104,7 +104,7 @@ while (pending >= 4) {
 
 ## 消息格式
 
-### spawn 传输：自定义信封，**不是**标准 JSON-RPC
+### spawn 传输：自定义消息信封
 
 请求：
 
@@ -221,7 +221,7 @@ while (pending >= 4) {
 
 Swift 二进制里的 `desktop_` 字面量只有 12 种，**没有** `desktop_close`、`desktop_cancel`（ASCII 与 UTF-16 都搜过，0 命中）。但 JS 确实会发这两个方法。
 
-两种可能：服务端用前缀+后缀分派，或版本偏移。**重新实现时两个都必须实现**，因为客户端一定会发。
+已确认 JS 客户端发送这两个方法；当前二进制证据未定位服务端对应的分派入口。
 
 ## 进程启动
 
@@ -300,7 +300,7 @@ helper 持有**跨请求的物理状态**：按住的鼠标键、窗口输入租
 
 【推断】helper 把自己写成 Codex 的 `notify` 钩子（保留旧命令，用 `--previous-notify <旧命令> turn-ended <payload>` 串联）。Codex 回合结束时调用该钩子 → helper 找到 turn key → Signal 命名事件 → 此后同回合请求返回 `Computer Use is no longer available in this turn because the turn has ended`。
 
-**这解释了为什么光靠客户端 `end_turn` 不够**：Codex 可能在客户端毫无察觉时结束回合。
+Codex 的回合结束事件可来自宿主，客户端发出的 `end_turn` 只覆盖显式结束的路径。
 
 luna-cua 没有 Codex，这一层可以不要，但**回合概念本身要保留**，因为物理状态的清理语义依赖它。
 
@@ -342,7 +342,7 @@ luna-cua 没有 Codex，这一层可以不要，但**回合概念本身要保留
 
 ### 粒度
 
-**应用标识**级（可执行名 / AUMID / `.exe` 全路径），不是窗口级，不是方法类别级。一次批准覆盖该 app 在本回合的所有动作，持久化后覆盖全局。
+批准的范围按应用标识（可执行名、AUMID 或 `.exe` 全路径）区分。一次批准覆盖该应用在本回合的操作，持久化批准可跨回合复用。
 
 `riskLevel` 只有 `low`/`high` 两档。
 
@@ -444,4 +444,4 @@ else { cleanup(child); child.kill(); rejectAll(err, child) }            // 整�
 **建议**
 
 - 一个 helper 进程服务多个逻辑 client；桌面会话独立进程
-- 所有超时都是客户端侧的；服务端应有自己的看门狗，宁可返回「可能已生效」的错误也不要无限阻塞
+- 此处列出客户端超时。超时后未确认是否投递时，调用方应先读取结果再决定下一步。

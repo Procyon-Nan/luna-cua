@@ -1,11 +1,4 @@
-//! 键名解析。
-//!
-//! 模型给出的键名是 X11 风格的多别名（`Control`、`CTRL`、`Ctrl_L`、
-//! `Page_Up`、`KP_0` …）。别名清单取自 Sky 二进制里 1810 字节的无分隔符
-//! 别名串，见 `doc/01-reference/sky-helper-internals.md` 的 10.1 节。
-//!
-//! 别名是**同一个键的多种写法**，不是 `keysym → VK` 的两列表——VK 码是
-//! 整数常量，不进字符串池。
+//! 将 X11 风格键名及别名转换为 Windows 虚拟键码，如 `Ctrl_L`、`Page_Up` 和 `KP_0`。
 
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     VIRTUAL_KEY, VK_ADD, VK_APPS, VK_BACK, VK_CANCEL, VK_CAPITAL, VK_CLEAR, VK_CONTROL,
@@ -37,8 +30,7 @@ impl Keystroke {
 
 /// 单个键名 → 虚拟键码。
 ///
-/// 返回 `None` 表示不认识这个名字。调用方应报 `unsupported key: <name>`，
-/// 而不是猜一个键。
+/// 未识别的键名返回 None；调用方据此报告 unsupported key。
 pub fn parse_key(name: &str) -> Option<VIRTUAL_KEY> {
     let normalized = normalize(name);
     if let [ch] = normalized.as_bytes() {
@@ -229,8 +221,7 @@ pub fn parse_key(name: &str) -> Option<VIRTUAL_KEY> {
 
 /// 解析 `"Control+Shift+a"` 形式的组合键。
 ///
-/// 只按 `+` 切分并 trim，与 Sky 的 JS 层一致（`split("+")` 后归一化在 helper
-/// 里完成）。末段是主键，前面都是修饰键。
+/// 按 + 切分、去除首尾空白和空段；末段为主键，前面的段为修饰键。
 pub fn parse_chord(spec: &str) -> Result<Keystroke> {
     let mut parts = spec.split('+').map(str::trim).filter(|s| !s.is_empty());
     let key_name = parts.next_back().ok_or(Error::Unsupported { feature: "key is required" })?;

@@ -47,13 +47,13 @@ if (target) {
 }
 ```
 
-观察选项包括 `tree`、`screenshot`、`documentText`。截图以原始像素返回，默认开启；只取树时传 `{tree:true,screenshot:false}`。窗口截图自动随 `observe()` 所在的工具调用返回。`show(view)` 可另外输出窗口、树和正文等文本信息，不会重复附图。回合结束、失败、取消或插件卸载时回收环境与 helper。另一个使用新版 helper 的进程争用桌面时立即收到 `desktop_busy`。
+观察选项包括 `tree`、`screenshot`、`documentText`。截图以原始像素返回，默认开启；只取树时传 `{tree:true,screenshot:false}`。窗口截图自动随 `observe()` 所在的工具调用返回。`show(view)` 可另外输出窗口、树和正文等文本信息，不会重复附图。回合结束、失败、取消或插件卸载时回收环境与 helper。另一个会话已持有桌面租约时，新会话收到 `desktop_busy`。
 
 窗口仍在打开时，刷新目录并按原 ID 取窗口，无需再次启动。目录保存在脚本变量中；名称不唯一时，只输出匹配项的名称和 ID。需要区分同一应用的多个窗口时，按窗口标题选择。`computer.windows()` 用于查看当前打开的窗口，或重新定位已知窗口。
 
 宿主显式配置 `ctx.plugin(computerUse, {mode:'desktop'})` 后，JS 只提供全桌面客户端 `desktop`。用 `var screen = async () => { const [s] = await desktop.get_screenshot(); await nodeRepl.emitImage(s.data_url) }; await screen()` 查看当前画面。坐标取自最新截图，键盘输入发往当前焦点。显示器布局变化后重新截图；应用仍在更新时，先观察结果再继续。完成后调用 `await desktop.close()`。
 
-Windows 整桌面的操作与原版 Sky 使用相同的方法和参数：
+全桌面客户端提供以下操作：
 
 | 操作 | 调用 |
 |---|---|
@@ -87,7 +87,7 @@ const service = new ComputerUseService({
   onDispatch: (event) => console.log(event.kind, event.point),
 })
 
-// 工具的原始形状：JSON Schema 参数 + handler，与 ChatLuna 无关
+// 独立 SDK 提供各工具的 JSON Schema 和处理函数
 for (const tool of createTools(service)) {
   console.log(tool.name, tool.parameters)
 }

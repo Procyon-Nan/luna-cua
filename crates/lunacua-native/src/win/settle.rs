@@ -1,11 +1,4 @@
-//! 等待窗口内容稳定。
-//!
-//! 「稳定」的定义是可执行的：连续 N 次采样的内容指纹一致。这里不做语义判断
-//! （「这个操作成功了吗」由模型重新观察后自己决定），只保证「读到的是稳定后的
-//! 状态」。
-//!
-//! 采样策略取自 Sky 已验证过的时间窗：动作后先等一会儿，如果还在变化就继续
-//! 采样，直到连续一致或超时。
+//! 按固定间隔比较窗口 UIA 树的指纹。连续相同达到指定次数时返回 stable；超时则报告采样次数和耗时。
 
 use std::time::{Duration, Instant};
 
@@ -15,8 +8,7 @@ use crate::error::Result;
 use crate::win::guard::Snapshot;
 use crate::win::uia::Uia;
 
-/// 采样间隔。低于 300 ms 会读到大量中间态（骨架屏、渐进渲染）；
-/// 高于 500 ms 让等待变得不精确。
+/// 两次 UIA 采样之间的间隔。
 const SAMPLE_INTERVAL: Duration = Duration::from_millis(350);
 
 pub struct Stability {
@@ -46,7 +38,7 @@ pub fn wait_until_stable(
         samples += 1;
         let snapshot = Snapshot::of(&observed.root);
 
-        // 首次采样没有前一次可比，按「一致」计——否则永远差一次。
+        // 首份指纹作为连续相同序列的第一个样本。
         match &previous {
             Some(prev) if prev.changed(&snapshot) => consecutive = 1,
             _ => consecutive += 1,

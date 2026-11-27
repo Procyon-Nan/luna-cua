@@ -1,24 +1,14 @@
-# 对抗性批评与裁决
+# 初期设计审查记录
 
-设计提案经三个独立视角审查：**可行性**（平台能不能做到）、**对标**（是否真追平 Sky/ZCode）、**落地**（这个团队建不建得出来）。
+本次审查覆盖 Windows 原生调用、坐标约定和 ChatLuna 工具接入。下列要求针对初期提案；当前 SDK 和发布范围见[仓库 README](../../README.md)。
 
-三者独立给出同一个判决：**Go with changes**。方向成立，但有多处必须先改。
-
-## 判决汇总
-
-| 视角 | 判决 | 最关键的一条 |
-|---|---|---|
-| 可行性 | Go with changes | `observe` 超时必须「放弃线程」而不是「杀 helper」 |
-| 对标 | Go with changes | 坐标契约改为栅格相对 + `observationId` 强制绑定 |
-| 落地 | Go with changes | 先做 2~3 天的零 Rust 宿主冒烟，再写原生 |
-
-## 必须先改的三条
+## 平台测试与设计建议
 
 ### 一、UIA 超时不能杀 helper（可行性）
 
-**证据**（批评者实测）：`NtSuspendProcess` 冻结 UIA provider 后，一份配置 1000ms 预算的 `FindAll` 实测跑了 **390,449 ms**，且**没有抛异常**、正常返回。
+**测试结果**：冻结 UIA provider 后，预算设为 1000 ms 的 `FindAll` 在 390,449 ms 后正常返回。
 
-含义：任何「预算内截断」的假设在挂死的 provider 上完全不成立。而提案原设计是「单连接串行 + 超时杀 helper + `helperGeneration++` 作废全部 elementId」——这会**把一次读超时放大成整个会话的 elementId 灭绝**。
+遍历预算无法中止被阻塞的 COM 调用。原提案在读取超时后重启 helper，会使整个会话的元素标识失效。
 
 **要求**：
 
@@ -26,32 +16,28 @@
 2. 窗口级 quarantine：同一 `windowId` 连续 N 次超时 → 立即返回，不再支付耗时
 3. `observe` / `waitStable` 超时**只放弃，不杀进程**；`helperGeneration` 只在进程真退出时递增
 
-**这不是理论场景**：本机桌面上的 QQ 已经把单次观察拖到 133 秒。
+同一测试环境中，QQ 窗口的一次观察耗时 133 秒。
 
 ### 二、坐标契约（对标）
 
-**要求**：`PointTarget` 改为**栅格相对**坐标，并由 `observationId` 强制绑定，fail-closed 不 fallback。
+**要求**：`PointTarget` 使用截图内的像素坐标，并携带产生该截图的 `observationId`。拒绝过期引用。
 
-**理由**（这条同时踩了四个面）：
+**涉及的接口与测试**：
 
-1. 绝对点与栅格无关 ⇒ 「显示位置 = 投递位置」这条不变量**绑定无效**
-2. macOS 侧 CG↔NS 的翻转基准与原点约定必须一次性定死；ZCode 因误用 `mainScreen` 吃过 458px 偏移，且**只能在真机上发现**
-3. 它是唯一会污染全部下游类型的改动（wire、`Screenshot`、`PresentationEvent`、M1 的 8 条坐标断言都依赖它），改得越晚越贵
-4. M1 验收里「100% / 125% DPI」那一条，唯一真正考验的就是这里
-
-**这是类型层的地基，不是局部修补。**
+1. 坐标与截图绑定后，展示点与输入点可使用同一几何变换。
+2. macOS 需要明确定义 Core Graphics 和 AppKit 坐标的原点与翻转基准。ZCode 的记录包含一次 `mainScreen` 选择错误造成的 458 px 偏移。
+3. 协议、`Screenshot`、`PresentationEvent` 及坐标测试共同使用这一约定。
+4. 在 100% 和 125% Windows 缩放设置下分别核对截图与输入点。
 
 ### 三、先做宿主冒烟再写原生（落地）
 
-**要求**：在写任何 Rust 之前，先做一个 2~3 天的零 Rust 冒烟——一个约 120 行的 `.mjs`，内部 `spawn` PowerShell 跑已验证的那 5 步，接进 ChatLuna 暴露 3 个工具。
-
-**为什么值得**：ChatLuna 接缝有五条硬约束，写多少 Rust 都绕不开，而现在全部未验证：
+建议先接入宿主，验证工具声明、超时和并发处理，再接入原生执行器。下表记录当时需要验证的条件：
 
 | 约束 | 后果 |
 |---|---|
-| 受限的 JSON Schema 子集 | 我们的 `Action` 13 分支联合体可能不被支持 |
-| 默认并行（`traits.parallel` 未设即并行） | 两次点击可能交错 |
-| 后台截断 8 KiB | 观察结果可能被截 |
+| JSON Schema 子集 | 验证 13 分支的 `Action` 能否注册 |
+| 默认并行（未设 `traits.parallel`） | 同一次桌面任务的点击需要按调用顺序派发 |
+| 后台截断 8 KiB | 超过当时后台阈值的观察结果会被截断 |
 | 工具名 64 字符 + `mcp__id__tool` 规则 | 命名要提前定 |
 | 无 GUI 环境 | `isAvailable()` 要能干净返回不可用 |
 
@@ -63,33 +49,24 @@
 4. 两次并发调用被串行
 5. 无 GUI 环境下返回不可用且不抛
 
-## 已经确认正确的部分（不要改）
-
-三个批评者独立确认这几点是对的：
+## 保留的设计与理由
 
 | 设计 | 依据 |
 |---|---|
-| 回执四轴正交（`dispatch` × `effect` × `route` × `evidence`） | 比三家都完整：ZCode 有 `dispatch` 无 `effect/route`，cua-driver 有 `effect/route` 无 `dispatch`，Sky 全无 |
-| 派发点产生展示事件 | 用 L2 dispatch 点 + 同一 stdio 有序连接从**结构上**满足，比纪律可靠 |
-| 拒绝 `windowId: bigint` | cua-driver README 原文「do not convert them to `number`」，而 `JSON.stringify(bigint)` 直接抛错 |
-| 拒绝 `element_index: number` | 批评者实测了 8 位漂移，是「全提案最有实证价值的一条」 |
-| `elementId` + 硬失败 | 比静默漂移安全一个数量级 |
-
-**更正**：上表后两行依据的是一个已被推翻的前提。Windows helper 的二进制里有完整的三重元素校验（runtime ID / 进程 / 父节点），`element_index` 失效时会硬失败，不是静默漂移。批评者观察到的漂移发生在**跨 state 的语义变化**上（元素仍在，但对应的内容变了），这类失效 helper 的校验本来就抓不到。
-
-因此「拒绝 `element_index`」的理由需要重写：不是「它会静默点错」，而是「它无法表达『你基于哪次观察』」。`observationId` 仍然要做，但它是补 Sky 缺的一环，不是替代一个更差的设计。详见 [../01-reference/sky-helper-internals.md](../01-reference/sky-helper-internals.md) 第九节。
-| `backgroundInput: false` 如实报告 | 与 cua-driver 合同逐字一致 |
-| `helperGeneration` 绑元素注册表 | 修掉 Sky 的缺口 |
-| 不做常驻 daemon（v1） | ZCode 的 Windows peer 校验门敞开，引用属实 |
-| 不做 per-app 每次审批 | 桌宠场景下不可用 |
-| 中文/emoji 走 Unicode 直投 + clipboard | 实测全通 |
-| 不做 overlay 光标 | ZCode 的原生覆盖层不可复用；cua-driver 的 Windows 实现要预乘 alpha + 脏矩形 + 双跳 |
+| 回执四轴（`dispatch` × `effect` × `route` × `evidence`） | 分别记录输入投递、界面效果、执行方式与证据 |
+| 派发点产生展示事件 | L2 在投递时通过同一条 stdio 连接发出事件 |
+| 用字符串编码窗口 ID | `JSON.stringify` 无法直接序列化 `bigint` |
+| `elementId` 绑定观察 | Windows helper 校验 runtime ID、进程和父节点；滚动后，同一控件可对应不同数据行。观察 ID 提供检查引用是否过期的依据。见[元素索引校验](../01-reference/sky-helper-internals.md)第九节。 |
+| `backgroundInput: false` | 调用方可在输入前读取前台要求 |
+| `helperGeneration` 绑定元素注册表 | 进程重启后使历史引用失效 |
+| 按需启动 helper | 由启动者管理进程生命周期 |
+| 按工具授权 | 授权范围与 ChatLuna 暴露给用户的工具一致 |
 
 ## 建议一并修的小项
 
 ### 回执语义
 
-- `SendInput` 的 `n == 总数 && err == 0` 应为 `possibly_sent`，不是 `sent`（实测：报告 10/10 成功但读回为空）
+- 实测 `SendInput` 报告已接收全部 10 个事件，目标控件读回为空。回执应分别记录投递数量和应用层效果。
 - `PostMessage` 的 `err = 5` 应为 `UIPI_BLOCKED`，`retry: "never"`
 - `setValue` 默认标记 `delivery.mode: "foreground"`，还焦失败要如实报告
 
@@ -117,39 +94,17 @@
 - 补 `list_apps` verb + `launchApp` 的解析策略
 - 定义 `ClipboardOp` / `ClipboardResult`，写明 `paste` 与 `clipboard` 的分工
 
-## 落地视角建议删掉的东西
+## 初期提案的范围调整
 
-落地批评者认为以下在当前规模下是负债（每条附理由）：
+当时建议将协议类型放入 SDK，复用 stdio 传输，先交付有安装验收环境的 Windows 平台包。复杂的状态谓词、额外平台包和 macOS 原生代码均需要对应的调用方及测试环境。
 
-| 删掉 | 理由 |
-|---|---|
-| `@lunacua/protocol` 独立包 | 只有一个消费者 |
-| `luna-napi` | 提案自己倾向不做；`npx @napi-rs/cli` 本机实测失败 |
-| `luna-core` + `Backend` trait | 无法用第二个实现验证 |
-| `luna-darwin` | 无 Mac |
-| Presenter 4 相位机 | 消费者是 10 行桩 |
-| `ControllerLease` / `sessionEpoch` | 单进程宿主，场景不存在 |
-| `nativeKey` 结构元组兜底 | 无验收断言 |
-| 8 谓词语言 | 已决定不做 |
-| 4 个 platform 包 | 只产得出 1 个 |
+## macOS 的验收前提
 
-**保留但降级**：`waitFor` → `waitStable` + `waitForElementValue`；`Receipt` 6 字段 → 3 字段；`dispatch` 三态保留（这是真差异，成本低）。
+采用 cua-driver 的 macOS 路径时，还需考虑其文档列出的 macOS 13+ 要求。原提案通过 Node 启动签名二进制；验收时应分别记录 helper、Node 的签名及 TCC 面板上出现的授权对象。
 
-## 一条重要的方向调整
+## 初期提案的范围冲突
 
-落地批评者指出：**macOS 应当明确移出 v1 并删掉相应卖点**，或者先做真机 spike 再决策。
-
-可行性批评者补充了一条提案没提的事实：**走 cua-driver 后端会把 macOS 下限抬到 13+**（`README.md:70`）。
-
-还有一条需要 spike 才能确认的矛盾：
-
-> 提案说「直接 spawn 签名二进制不改变 TCC 责任链」，而 cua-driver README 原话是「授权归**宿主进程**」「权限函数在宿主进程里执行」。
-
-两者倾向相反。**spike 的验收问题应精确化为：TCC 面板上出现的授权对象是 helper 还是 Node。**
-
-## 提案静默推翻的四条既有决定
-
-落地批评者指出设计提案与已定方针有四处冲突：
+评审对照的初期范围：
 
 | 已定 | 提案实际上 |
 |---|---|
@@ -158,13 +113,12 @@
 | 不做谓词语言 | 保留了 8 谓词 |
 | v1 必须做用户输入检测 | 未在里程碑中体现 |
 
-**这四条必须澄清**，否则实现在两套语义间摇摆。
 
-本仓库的立场：**以已定方针为准**——首版只 Windows、`elementId` 绑 observation、不做谓词语言、用户输入检测在 v1。
+本次评审选定 Windows 为首个交付平台，采用与观察绑定的 `elementId`，将用户接管列入验收范围。
 
 ## 验证方法说明
 
-可行性批评者的实测环境：
+本次测试环境：
 
 - WSL2 → `powershell.exe` / `cmd.exe` / `csc.exe`
 - Windows 桌面会话 `SessionId=1`，单显示器 `2560×1440 @120dpi (1.25×)`，DWM 开启
@@ -172,10 +126,4 @@
 - 外部目标：`Notepad`（WinUI3 `RichEditD2DPT`）、`msedge`、`ChatGPT`、`QQ`、`WindowsTerminal`、资源管理器
 - HIGH 完整性目标：`easytier-gui`
 
-**这个 agent 在本机实际编译运行了 27 个 PowerShell 脚本和 6 个 C# 程序**，产物原本在 `%TEMP%\lunacompile\` 与 `%TEMP%\luna_*.ps1`，已清理，关键数据抄入 [../04-platform/windows-native.md](../04-platform/windows-native.md)。
-
-## 流程教训
-
-授予子代理「评估可行性」这类任务时，必须明确禁止在本机执行探测。原文的任务描述只写了「只读」，被理解成「不修改文件」，于是它编译并运行了程序。
-
-**改进**：调研类任务的 prompt 必须含明确禁止项——不得启动进程、不得编译、不得运行探测脚本；需要实测数据时由主代理在获得用户同意后单独执行。
+测试使用 27 个 PowerShell 脚本和 6 个 C# 程序，数据见 [Windows 原生测试记录](../04-platform/windows-native.md)。

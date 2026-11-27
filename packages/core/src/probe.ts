@@ -2,7 +2,7 @@
  * 端到端探针：TypeScript 客户端 ↔ helper。
  *
  * 覆盖：能力查询、窗口枚举、观察、稳定等待、点击、派发事件、错误路径。
- * 运行：`npm run probe`（先 `cargo build` 生成 helper）
+ * 运行：在 core 包中执行 npm run probe。使用本地 Cargo 构建时先设置 LUNA_HELPER_BIN。
  */
 
 import { Session, ErrorCode, resolveHelperPath } from './index.js'
@@ -249,8 +249,7 @@ try {
   }
 
   // --- 音频 ---
-  // 音频默认关闭（`LUNA_ENABLE_AUDIO=1` 才开），与 Sky 的 `SKY_ENABLE_AUDIO`
-  // 同理。端点在没播放时 loopback 不产生数据包，真实采样由
+  // 设置 LUNA_ENABLE_AUDIO=1 启用录音。端点空闲时没有回环音频包，采样由
   // `cargo run --example audioprobe` 在有声源时验证。
   const audioCap = (await session.capabilities()).audio === true
   line('audio capability', audioCap)

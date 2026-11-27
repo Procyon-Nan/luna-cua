@@ -32,7 +32,7 @@ fn main() {
     let dialog = match dialog {
         Ok(h) if !h.is_invalid() => h,
         _ => {
-            // 英文系统可能是 "Run"。
+            // 按英文标题 Run 再查找一次。
             let caption: Vec<u16> = "Run".encode_utf16().chain(std::iter::once(0)).collect();
             unsafe {
                 FindWindowW(
@@ -135,8 +135,7 @@ fn read_edit_value(dialog: HWND) -> Option<String> {
         if bstr.is_empty() {
             return None;
         }
-        // 必须整段解码：逐个码元调用 from_utf16_lossy 会把代理对拆成两个
-        // U+FFFD，看起来像「输入坏了」，实际是读取端拆错了。
+        // 整段解码 UTF-16；逐个转换码元会把一个代理对拆成两个 U+FFFD。
         let units: Vec<u16> = bstr.iter().copied().collect();
         Some(String::from_utf16_lossy(&units))
     }

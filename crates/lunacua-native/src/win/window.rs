@@ -95,7 +95,7 @@ impl From<RECT> for Rect {
     }
 }
 
-/// 系统噪声窗口的类名。Sky 的名单与本机实测名单的并集。
+/// 窗口枚举过滤的系统类名。
 const NOISE_CLASSES: &[&str] = &[
     "Default",
     "IME",
@@ -116,8 +116,7 @@ const NOISE_CLASSES: &[&str] = &[
     "ThumbnailDeviceHelperWnd",
 ];
 
-/// 噪声进程（小写比较）。被排除的是「这个进程的框架窗口作为目标」，
-/// 不是「这个进程的一切」——UWP 应用的真实内容在它的子窗口里。
+/// 按进程名排除系统框架窗口；UWP 子窗口另行解析。
 const NOISE_PROCESSES: &[&str] = &["lockapp.exe", "applicationframehost.exe", "_proxy.exe"];
 
 fn class_name(hwnd: HWND) -> String {
@@ -203,9 +202,7 @@ pub fn is_cloaked(hwnd: HWND) -> bool {
 
 /// 窗口是否为「用户能看见、能操作」的顶层窗口。
 pub fn is_usable_top_level(hwnd: HWND) -> bool {
-    // 最小化的窗口仍然可枚举、可激活，只在动作时报告 WindowMinimized。
-    // 把它排除在列表外会让调用方失去把它恢复的入口——那时它连窗口 id 都
-    // 拿不到。
+    // 保留最小化窗口的标识，以便调用方显式恢复。
     is_visible_top_level(hwnd, true)
 }
 
@@ -334,8 +331,7 @@ pub fn resolve(id: WindowId) -> Result<WindowInfo> {
 
 /// 恢复一个最小化的窗口。
 ///
-/// 只由显式的 `activate_window` 调用。普通动作路径不隐式恢复——那会在用户
-/// 把窗口最小化后仍被脚本抢回前台，属于不应发生的行为。
+/// 由 activate_window 显式恢复。常规输入保留最小化状态。
 ///
 /// 两条路径的原因：`SW_RESTORE` 只对真正处于 `WS_MINIMIZE` 状态的窗口有效。
 /// 本机实测 Windows Terminal 处于「被移到屏幕外+最小化」的混合状态，
@@ -450,9 +446,7 @@ pub fn root_of(hwnd: HWND) -> HWND {
     if root.is_invalid() { hwnd } else { root }
 }
 
-/// 当前输入桌面是否是可交互桌面（未锁屏）。
-///
-/// Sky 的做法：`OpenInputDesktop` 失败即视为锁屏，并把桌面名报给模型。
+/// 检查当前输入桌面。OpenInputDesktop 失败时保留 Win32 错误。
 pub fn input_desktop_state() -> Result<()> {
     use windows::Win32::System::StationsAndDesktops::{
         CloseDesktop, GetUserObjectInformationW, OpenInputDesktop, DESKTOP_CONTROL_FLAGS,

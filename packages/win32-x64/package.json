@@ -6,7 +6,7 @@
   "os": ["win32"],
   "cpu": ["x64"],
   "exports": { "./helper": "./bin/lunacua-helper.exe" },
-  "files": ["bin/lunacua-helper.exe", "bin/lunacua-overlay.exe"],
+  "files": ["bin/lunacua-helper.exe", "bin/lunacua-overlay.exe", "notices/cargo.txt", "notices/rust-std.html"],
   "scripts": {
     "prepack": "node scripts/prepack.mjs"
   }

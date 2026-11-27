@@ -1,28 +1,7 @@
 //! 应用访问策略：哪些应用允许操作、哪些需要审批。
 //!
-//! 对应 Sky 的 `src/policy/managed.rs` + `src/policy/auth.rs` + `src/policy/
-//! url_policy.rs` 三者的**判定部分**。Sky 的策略由 Codex app-server 远程下发，
-//! 需要账号与 auth token；这里换成**本地策略文件**，判定语义保持一致：
-//!
-//! | Sky 的键 | 这里 | 含义 |
-//! |---|---|---|
-//! | `defaultAppAccess` | `defaultAppAccess` | `allow` / `approve` / `deny` |
-//! | `aumids.allow` / `aumids.deny` | 同 | 按 AUMID 精确匹配，拒绝优先 |
-//! | `allowBrowserAndComputerUse` | 同 | 关掉时浏览器一律不允许操作 |
-//! | `allow_persistent_approval` | `allowPersistentApproval` | 是否允许「一直允许」 |
-//! | `x-codex-browser-use-security-mode` | `browserUrlPolicy`（见 `win::url_policy`） | 浏览器 URL 规则 |
-//!
-//! **没有 auth token**：Sky 用它证明「这个请求来自已登录的 Codex 账号」。本地
-//! 部署里这个证明没有意义——能启动 helper 的进程本来就在同一个用户会话里。
-//! 取而代之的是**审批票据**（`Approval`）：一次明确允许的有效期，按应用标识
-//! 记账，`allowPersistentApproval` 关掉时票据只能覆盖单次调用。
-//!
-//! 四条错误文案与 Sky 一致（见 `doc/05-operations/error-messages.md`）：
-//!
-//! - `Computer Use is disabled by policy`
-//! - `Computer Use is not allowed on this app by policy`
-//! - `app policy requires a resolved executable path`
-//! - `app policy requires an absolute executable path`
+//! 从本地策略文件读取默认访问级别、应用许可和拒绝名单、浏览器开关及 URL 规则。
+//! 审批票据按应用标识匹配：单次票据在一次匹配请求获得授权后消费，可持久票据由策略开关控制。
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -57,7 +36,7 @@ impl Access {
     }
 }
 
-/// 策略文件的结构。字段名与 Sky 的配置键一一对应。
+/// 本地策略文件的序列化结构。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Policy {
@@ -189,9 +168,7 @@ pub struct Target<'a> {
 impl Target<'_> {
     /// 用于策略匹配的标识集合。顺序无关，匹配时全部尝试。
     ///
-    /// `executable` 必须是**绝对路径**才参与匹配：相对路径的含义依赖工作目录，
-    /// 而工作目录不是这个进程能保证的（Sky: `app policy requires an absolute
-    /// executable path`）。
+    /// 可执行文件路径按绝对路径匹配。
     pub fn identifiers(&self) -> Vec<String> {
         let mut out = Vec::with_capacity(3);
         if let Some(aumid) = self.aumid {
@@ -242,9 +219,7 @@ impl Decision {
 
 /// 审批票据：一次明确允许的有效期。
 ///
-/// `persistent` 为真时票据一直有效（`allowPersistentApproval = true` 时才可能），
-/// 否则只覆盖紧接着的一次调用。判定用的是「票据对应的应用标识」而不是进程——
-/// 同一个应用下次以新进程出现时，单次票据已经用掉了。
+/// 单次票据在匹配的请求获准后消费。策略允许持久批准时，同一标识可跨请求使用。
 #[derive(Debug, Default)]
 pub struct Approvals {
     persistent: Vec<String>,
@@ -309,7 +284,7 @@ impl Approvals {
     }
 }
 
-/// 一次审批请求的描述。字段与 Sky 的 `approvalRequest` 对应。
+/// 一次应用审批请求。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ApprovalRequest {

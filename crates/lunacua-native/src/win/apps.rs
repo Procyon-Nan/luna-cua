@@ -1,26 +1,7 @@
 //! 应用目录与启动。
 //!
-//! 五条来源，与 Sky 的目录结构对应：
-//!
-//! 1. **`shell:AppsFolder`**。这是 shell 的「所有应用」命名空间，同时覆盖
-//!    传统桌面快捷方式与 UWP 包。通过 `IShellFolder` 枚举拿到 `PKEY_ItemNameDisplay`
-//!    （显示名）与 `PKEY_AppUserModel_ID`（AUMID）；AUMID 就是启动标识。
-//! 2. **`App Paths`**。`HKCU` / `HKLM` 的 `App Paths`——`Win+R` 能直接运行的
-//!    东西，带 `FriendlyAppName` 与完整路径。
-//! 3. **`Uninstall` 三视图**（`HKCU` / `HKLM` / `HKLM-WOW64`）。安装器登记的
-//!    程序，可执行文件取 `DisplayIcon`。这一步补的是「装了但不在
-//!    `App Paths`、也不是现成快捷方式」的那一段。
-//! 4. **已运行进程**。`list_windows` 已经拿到进程名，补一次镜像路径就有
-//!    完整可执行路径。这条用于「这个名字的窗口对应哪个 exe」。外壳宿主进程
-//!    （`ApplicationFrameHost`、`RuntimeBroker` 等）在这里被排除。
-//! 5. **包仓库**（`win::packages`）。`shell:AppsFolder` 是黑盒：它给 AUMID
-//!    与显示名，但对「这个 AUMID 属于哪个包、包在哪个目录、可执行文件是什么」
-//!    一个字都不说。启动前的身份校验需要这些，所以另外读一遍注册表与清单。
-//!
-//! 五处来源按标识去重，后者补充前者的可执行路径。
-//!
-//! 使用统计来自 `UserAssist`（见 `win::user_assist`）：启动次数与最近使用时
-//! 间。它们只用于排序，缺失时应用目录照常返回。
+//! 合并 AppsFolder、打包应用清单、App Paths、执行别名和安装信息，再关联正在运行的窗口。
+//! 按应用标识去重，保留首个显示名并补全可执行路径。UserAssist 提供启动次数与最近使用时间。
 
 use std::path::{Path, PathBuf};
 
@@ -111,8 +92,7 @@ pub fn catalog() -> Result<(Vec<AppEntry>, Vec<WindowInfo>)> {
         entry.use_count = record.0;
         entry.last_used_unix = record.1;
     }
-    // 常用应用排在前面，其余按显示名。这是「给模型一个合理默认候选」的排序，
-    // 不是产品化的推荐列表。
+    // 按使用次数、最近使用时间、显示名与标识排序。
     out.sort_by(|a, b| {
         b.use_count
             .cmp(&a.use_count)
@@ -151,14 +131,7 @@ fn usage_record(usage: &crate::win::user_assist::UsageTable, entry: &AppEntry) -
     (0, None)
 }
 
-/// 枚举 `shell:AppsFolder`。
-///
-/// 这是资源管理器「所有应用」列表的数据源。用 `IShellFolder` 的 `EnumObjects`
-/// 拿到 `IEnumIDList`，逐项读两条属性：`PKEY_ItemNameDisplay`（显示名）与
-/// `PKEY_AppUserModel_ID`（AUMID）。
-///
-/// 失败时返回空列表而不是报错：`shell:AppsFolder` 在某些精简系统上不可用，
-/// 那不该让整个目录为空——`App Paths` 仍然有效。
+/// 从 AppsFolder 读取显示名、应用标识和快捷方式目标。枚举失败时，目录继续使用其他来源。
 pub fn list_shell_apps() -> Vec<AppEntry> {
     crate::win::shell_apps::enumerate().unwrap_or_default()
 }
@@ -182,16 +155,7 @@ pub fn list_packages() -> Vec<AppEntry> {
         .collect()
 }
 
-/// 应用执行别名目录里的可执行文件。
-///
-/// `%LOCALAPPDATA%\Microsoft\WindowsApps` 是 Windows 为打包应用生成的小型
-/// 重执行桩：`wt.exe`、`mspaint.exe`、`notepad.exe`、`winget.exe` 都在这里，
-/// 而不在 `App Paths` 里。它们在 PATH 上，所以 `ShellExecuteW` 直接接受文件名，
-/// 但「目录里有没有这个名字」这一事实别处拿不到——没有这一步，模型就搜不到
-/// `wt`。
-///
-/// 目录项是重执行桩，不是真实镜像；`id` 用可执行名（PATH 可解析），
-/// `executable` 记这个桩本身，好让启动前的身份校验有东西可查。
+/// 枚举用户 WindowsApps 目录中的应用执行别名。可执行文件名作为启动标识，别名路径用于身份检查。
 pub fn list_execution_aliases() -> Vec<AppEntry> {
     let Some(dir) = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
@@ -350,8 +314,7 @@ fn collect_app_paths(root: HKEY, path: &str, out: &mut Vec<AppEntry>) {
             {
                 continue;
             }
-            // `App Paths\<id>` 的可执行路径是键的**默认值**，名字是空串，
-            // 不是字面上的 "Default"——后者是一个叫 `Default` 的普通值。
+            // App Paths 的未命名默认值存储可执行路径。
             let executable = read_string_value(subkey, "");
             let _ = RegCloseKey(subkey);
             let Some(executable) = executable else {
@@ -438,9 +401,7 @@ fn collect_installed_programs(root: HKEY, path: &str, out: &mut Vec<AppEntry>) {
             let Some(executable) = icon.as_deref().and_then(executable_from_display_icon) else {
                 continue;
             };
-            // `DisplayIcon` 指向卸载器本身时，这条登记描述的是「卸载这个程序」，
-            // 不是「启动这个程序」。判定不靠文件名：直接把 `UninstallString`
-            // 里的可执行文件和它比，相同就是卸载器。
+            // DisplayIcon 与 UninstallString 指向同一可执行文件时跳过卸载器。
             if uninstall
                 .as_deref()
                 .and_then(executable_from_command)
@@ -477,8 +438,7 @@ fn collect_installed_programs(root: HKEY, path: &str, out: &mut Vec<AppEntry>) {
 /// 图标资源（`.ico`）与安装器缓存的图标不是可启动的东西。
 fn executable_from_display_icon(raw: &str) -> Option<PathBuf> {
     let without_index = match raw.rfind(',') {
-        // `",0"` 这种只有数字的尾部是图标序号；路径里也可能有逗号，所以只在
-        // 尾段全是数字时才切。
+        // 仅将最后一个逗号后的纯数字部分作为图标索引移除。
         Some(comma) if raw[comma + 1..].trim().parse::<u32>().is_ok() => &raw[..comma],
         _ => raw,
     };
@@ -523,8 +483,7 @@ fn executable_from_command(raw: &str) -> Option<PathBuf> {
     None
 }
 
-/// 读 `App Paths\<id>` 的 `Default` 值。Sky 的目录结构里显示名单独存，
-/// `App Paths` 没有这个字段，退回用 id。
+/// 读取 App Paths 子键的 FriendlyAppName。
 unsafe fn read_string_value_display(key: HKEY, id: &str) -> Option<String> {
     let sub: Vec<u16> = id.encode_utf16().chain(std::iter::once(0)).collect();
     let mut subkey = HKEY::default();
@@ -576,7 +535,7 @@ unsafe fn read_string_value(key: HKEY, name: &str) -> Option<String> {
         return None;
     }
     let text = String::from_utf16_lossy(&units);
-    // REG_EXPAND_SZ 可能含 %ProgramFiles% 一类占位符。
+    // 展开 REG_EXPAND_SZ 中的环境变量。
     Some(expand_env(&text))
 }
 

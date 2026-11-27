@@ -2,9 +2,7 @@ use serde::{Serialize, Serializer};
 
 /// 原生层错误。
 ///
-/// 每个变体都对应一种**可区分**的失败原因。上层据此决定能否重试、
-/// 是否需要让调用方重新观察。合并变体会让调用方只能一律重试，这是
-/// 非幂等动作最危险的降级方式。
+/// 错误保留失败的操作及原因；调用方据此决定是否重新观察或重试。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
     /// 目标窗口当前不存在。可以重新枚举。
@@ -58,15 +56,9 @@ pub enum Error {
     InvalidParams { detail: String },
     /// 方法名不存在。对应 -32601。
     UnknownMethod { method: String },
-    /// 被访问策略拒绝。对应 -32011。
-    ///
-    /// 与 `InvalidParams` 分开是因为两者的处置不同：参数错误要改请求，策略拒绝
-    /// 要么改策略要么请用户审批，重发同一个请求永远不会成功。
+    /// 应用策略拒绝该目标。修改相应规则后才能再次申请操作（-32011）。
     PolicyDenied { reason: String },
-    /// 需要用户审批。对应 -32012。
-    ///
-    /// 与 `PolicyDenied` 分开：这条是**可解的**——调用方用 `policy.approve`
-    /// 记一次批准后重发就会成功，而 `PolicyDenied` 重发永远不会成功。
+    /// 目标需要审批。批准后，调用方可重新提交请求并再次接受输入前检查（-32012）。
     ApprovalRequired {
         request: crate::win::policy::ApprovalRequest,
     },
@@ -94,8 +86,7 @@ impl Error {
 
     /// 这条错误是否允许重试同一个动作。
     ///
-    /// 只有「确定没有派发」的失败才允许重试。`InputOutcomeUnknown` 与
-    /// `Timeout` 一律不允许——重试等于可能执行两次。
+    /// 确定未派发的错误可重试。InputOutcomeUnknown 和 Timeout 均须先核对操作结果。
     pub fn is_retryable(&self) -> bool {
         matches!(
             self,
@@ -106,7 +97,7 @@ impl Error {
     /// 对应的 JSON-RPC 错误码。
     ///
     /// 业务码的分配见 `doc/03-protocol/lunacua-protocol.md` 的错误码表。
-    /// `-32009` 表达「超时了但动作可能已经生效」，调用方不能盲目重试。
+    /// -32009 表示输入派发结果未知；调用方先重新观察。
     pub fn json_rpc_code(&self) -> i32 {
         match self {
             Error::Protocol { .. } => -32700,

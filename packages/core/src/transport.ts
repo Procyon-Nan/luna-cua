@@ -13,9 +13,9 @@ import type { ChildProcess } from 'node:child_process'
 import { spawn } from 'node:child_process'
 import { EventEmitter } from 'node:events'
 
-/** 写侧上限。超过说明构造出了不该发的消息。 */
+/** 单个出站请求的最大字节数。 */
 const MAX_WRITE_FRAME = 8 * 1024 * 1024
-/** 读侧上限。比写侧宽，因为可能收到大图。 */
+/** 入站帧包含截图和音频，允许比请求更大的载荷。 */
 const MAX_READ_FRAME = 64 * 1024 * 1024
 
 export interface TransportOptions {
@@ -90,8 +90,8 @@ export class Transport extends EventEmitter {
     this.exited = new Promise(resolve => this.child.once('close', resolve))
     this.child.once('close', (code, signal) => {
       const detail = this.stderrTail.trim()
-      // 退出码 130 是中断的标准值：helper 收到 interrupt 后物理按了 Escape。
-      // 退出码 0 是正常收尾（shutdown 或 stdin EOF），不是错误。
+      // 退出码 130 表示 helper 被中断。
+      // 退出码 0 表示正常关闭（shutdown 或 stdin EOF）。
       const error =
         code === 130
           ? new Error('luna-cua helper was interrupted')
@@ -149,8 +149,7 @@ export class Transport extends EventEmitter {
       )
       if (effective > 0) {
         entry.timer = setTimeout(() => {
-          // 超时不代表动作没发生。helper 侧的回执可能还在路上，
-          // 调用方必须重新观察后才能决定是否重试。
+          // 超时只结束本地等待；调用方须读回界面状态后再决定是否重试。
           this.pending.delete(id)
           const error = new Error(
             `luna-cua request ${method} timed out after ${effective} ms; ` +
@@ -197,7 +196,7 @@ export class Transport extends EventEmitter {
     try {
       await this.request('shutdown', {}, 5_000)
     } catch {
-      // helper 可能已经死了；继续走关闭流程。
+      // shutdown 请求失败时仍关闭输入流。
     }
     this.child.stdin?.end()
     const timer = setTimeout(() => this.child.kill(), 3_000)

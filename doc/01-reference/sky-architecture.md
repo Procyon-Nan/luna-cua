@@ -1,12 +1,11 @@
 # Sky 架构：三层边界与两个 helper
 
-## 结论先行
+## 交付物与运行依赖
 
-`@oai/sky` 的 npm 包**只有原生 helper 是闭源的**。其余全部可读：161 个 `.d.ts`、65 个压缩但可读的 `.js`、3 份官方 API 文档，以及 5 份 `SKILL.md` 操作手册。
+安装包包含原生可执行文件、161 个 `.d.ts`、65 个编译后的 `.js`、3 份 API 文档以及 5 份 `SKILL.md`。
 
-原生 helper 内部混了两样东西：能力层（UIA / 截图 / 输入 / 覆盖层）与策略层（鉴权、远程配置下发）。策略层的**判定语义**可以照搬，只有「配置从 Codex app-server 来」这一点需要换成本地来源。见下文「策略层的处理」。
+原生 helper 同时调用桌面 API 与 Codex 策略服务。下文分别记录两者的输入和依赖。
 
-**`@oai/sky` 不能作为依赖直接使用，已实测证实。** 见下节。
 
 ## 实测：不能直接 import 作为插件依赖
 
@@ -44,19 +43,11 @@ constructed, target = windows
 call FAILED: Error | failed to launch codex app-server: program not found
 ```
 
-**`@oai/sky` 是 Codex 的组件，不是独立执行器。** helper 启动后第一件事是拉起 `codex app-server` 获取 auth token 与远程策略配置，拉不到即失败。
+在上述测试环境中，导入 JS 客户端成功；启动 window2 会话时因缺少 `codex app-server` 失败。
 
-即使把整个 `cua_node/` 拷进插件，用户机器上没有 Codex 时这条调用必然失败。
+### 集成边界
 
-### 结论
-
-| 可以拿 | 不可以拿 |
-|---|---|
-| 协议设计（帧格式、方法名、参数、错误文案） | 原生 helper `.exe` |
-| API 表面（161 个 `.d.ts`） | 任何依赖 app-server 的运行时路径 |
-| `SKILL.md` 的操作纪律 | `@oai/sky` 这个 npm 包本体 |
-
-这与项目既定路线一致：逆向实现，不复用 Sky 的任何运行时。
+JS 类型、客户端和操作手册可用于分析接口。实验中的 `window2` 会话依赖 Codex 策略服务；luna-cua 使用本仓库构建的独立 helper。
 
 ### 打包参考
 
@@ -93,7 +84,7 @@ call FAILED: Error | failed to launch codex app-server: program not found
 | Rust helper | PE32+ x86-64，1.5 MB（磁盘 1,548,592 B） | `file` + `ls -l` |
 | Swift helper | PE32+ x86-64，56.6 MB，段名 `.sw5acfn`/`.sw5asty`/`.sw5bltn` | `file` + `objdump -h` |
 
-两份 helper 的用途不同，不是新旧版本：
+两个 helper 分别用于以下调用路径：
 
 - Rust 那份（`bin/windows/codex-computer-use.exe`）服务 **window2** 客户端，`target: "windows"`
 - Swift 那份（`bin/windows/swift/x64/codex-computer-use-swift.exe`）服务 **full desktop** 客户端，`target: "windows_desktop"`
@@ -102,7 +93,7 @@ call FAILED: Error | failed to launch codex app-server: program not found
 
 ## 第四种 client：`windows_desktop`
 
-Sky 实际有**四种** client，不是三种【读到 `types/Desktop.d.ts:12-24`】：
+`types/Desktop.d.ts:12-24` 列出四种客户端：
 
 | client | target | 入口 | 定位模型 |
 |---|---|---|---|
@@ -143,7 +134,7 @@ helper 启动后会拉起 Codex app-server，通过它拿 auth token 与远程�
 
 **要分开看「判定语义」与「配置来源」两件事。**
 
-判定语义是可以照搬的，而且必须照搬——下面这些行为不是实现细节，是安全边界：
+策略层按以下条件决定是否允许输入：
 
 | Sky 的行为 | 照搬 | 位置 |
 |---|---|---|
@@ -163,7 +154,7 @@ helper 启动后会拉起 Codex app-server，通过它拿 auth token 与远程�
 | auth token | 审批票据 | token 证明「请求来自已登录账号」。能启动 helper 的进程本来就在同一用户会话，这个证明没有对象 |
 | `notify` 钩子触发回合结束 | `turn.start` / `turn.end` + 空闲超时 | 没有 Codex 这个触发源 |
 
-## 我们保留的部分
+## luna-cua 的对应设计
 
 从同一份二进制字符串读出的能力清单：
 
@@ -183,4 +174,4 @@ helper 启动后会拉起 Codex app-server，通过它拿 auth token 与远程�
 
 - 各 client 的完整方法清单：[sky-api-surface.md](sky-api-surface.md)
 - 传输协议：[../03-protocol/sky-transport.md](../03-protocol/sky-transport.md)
-- 业务协议 spec：[sky-business-protocol.md](sky-business-protocol.md)
+- 操作流程与回执处理：[操作手册分析](sky-operating-protocol.md)

@@ -17,8 +17,7 @@
 //!
 //! Vista 之前的格式只有 16 字节，前 4 字节是计数，没有时间戳。两种都读。
 //!
-//! 用途是排序：把「用户常用的」排在前面，给模型一个合理的默认候选。Sky 的
-//! `list_apps` 返回 `lastUsedDate` 与 `useCount`，数据源就是这里。
+//! 应用目录按启动次数和最近使用时间对目录项排序。
 
 use std::collections::HashMap;
 
@@ -47,7 +46,7 @@ pub type UsageTable = HashMap<String, Usage>;
 
 /// 读当前用户的 `UserAssist` 统计。
 ///
-/// 读不到时返回空表：统计只用来排序，缺失不该让应用目录失败。
+/// 读取失败时返回空表，应用目录仍可枚举。
 pub fn read() -> UsageTable {
     let mut table = UsageTable::new();
     for guid in assist_guids() {
@@ -57,7 +56,7 @@ pub fn read() -> UsageTable {
 }
 
 /// `UserAssist` 下的每个 GUID 子键代表一类来源（开始菜单、桌面、UWP 等）。
-/// 全部读，不做分类——同一应用可能出现在多个类别里，取较大值。
+/// 合并各类别的同一应用记录，取较大值。
 fn assist_guids() -> Vec<String> {
     const ROOT: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\UserAssist";
     let mut out = Vec::new();
@@ -233,8 +232,7 @@ fn decode_name(raw: &[u16]) -> Option<String> {
     Some(label.to_lowercase())
 }
 
-/// ROT13：只动 ASCII 字母。`UserAssist` 用这个把路径伪装成不可直接搜索的形式，
-/// 不是加密。
+/// 对注册表值名中的 ASCII 字母执行 ROT13。
 fn rot13(c: char) -> char {
     match c {
         'a'..='z' => char::from_u32((c as u32 - b'a' as u32 + 13) % 26 + b'a' as u32)

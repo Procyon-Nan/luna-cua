@@ -1,23 +1,7 @@
 //! UI Automation 树：遍历、压缩、格式化。
 //!
-//! 这是整个执行器里最贵的操作，也是风险最高的一处。本机实测的两条硬约束：
-//!
-//! 1. **`CacheRequest` 会把懒加载的树实体化**。某 `Chrome_WidgetWin_1` 窗口用
-//!    逐节点 Walker 得到 11 个节点、2.4 秒；开启 CacheRequest 后遍历出 1980 个
-//!    节点、耗时 182 秒。因此必须先限深度与节点数，再开缓存。
-//! 2. **UIA 可能被挂住的 provider 拖死**，不返回也不抛异常。所有 UIA 调用必须
-//!    由上层用线程与超时隔离。
-//!
-//! 压缩规则取自对 Sky 二进制 `0x1bcd5` 的反汇编：
-//!
-//! - `max_depth = 199`（顶层传 0，所以是根 + 199 层）
-//! - 子节点三级处理（`0x1d575` / `0x1d7be`）：
-//!   - `<= 100` 直接产出
-//!   - `101..=498` 且父节点有边界框时，先丢弃四边都被父矩形包住的子节点
-//!   - `>= 499` 整层折叠成 `(truncated: child_limit, omitted <n> children)`
-//! - 祖先链环检测（`0x1d55e`）
-//!
-//! node 行格式取自 `0x1e98c`，见 [`format_node`]。
+//! UIA 工作线程按深度与节点数限制遍历，缓存读取的属性。默认深度、每层子节点上限和裁剪规则见下方常量。
+//! 遇到祖先环时停止该分支，截断范围记入树文本。节点格式见 [`format_node`]。
 
 use std::collections::HashSet;
 
@@ -43,10 +27,10 @@ use windows::Win32::System::Com::{
 use crate::error::{Error, Result};
 use crate::win::window::Rect;
 
-/// 遍历上限。默认值取自 Sky 二进制的实参。
+/// 默认遍历深度与每层子节点上限。
 pub const DEFAULT_MAX_DEPTH: usize = 199;
 pub const DEFAULT_CHILD_LIMIT: usize = 499;
-/// 子节点超过这个数就先做边界框去重（`0x1d575 cmp r12d, 0x65`）。
+/// 超过此数量的子节点进入边界框筛选。
 const DEDUPE_THRESHOLD: usize = 100;
 
 /// 文档全文的字符上限。`TextPattern::GetText` 的实参是「最大字符数」，
@@ -78,10 +62,7 @@ pub struct TextSnapshot {
     pub selected_text: Option<String>,
     /// 选区里的元素身份（role, name）。
     ///
-    /// Sky 的 `AccessibilityState` 里有 `selected_elements: Array<string>`；
-    /// 对多选控件（列表、表格、缩略图视图）来说，「选中了什么」是元素集合
-    /// 而不是字符串，`selected_text` 拿不到这些。这里取每个选中范围所属的
-    /// 那个元素。
+    /// 多选控件的选中项记录为角色和名称，可与文本选区同时返回。
     pub selected_elements: Vec<(String, String)>,
 }
 
@@ -131,7 +112,7 @@ pub struct NodeStates {
 }
 
 impl NodeStates {
-    /// 状态串，顺序与 Sky 的格式化器一致。
+    /// 按固定顺序输出元素状态。
     pub fn describe(&self) -> Vec<&'static str> {
         let mut out = Vec::new();
         if !self.enabled {
@@ -339,9 +320,7 @@ impl Session {
 
     /// 找树的第一个支持 `TextPattern` 的后代元素。
     ///
-    /// 用 `FindFirst` 加 `CreatePropertyCondition` 而不是自己遍历：UIA 的
-    /// 搜索是 provider 侧实现的，比把所有子节点拉到本地再逐个试 pattern
-    /// 快一个数量级。
+    /// 使用 FindFirst 在 provider 侧按属性查找。
     unsafe fn find_text_owner(&self, root: &IUIAutomationElement) -> Option<IUIAutomationElement> {
         let condition = self
             .automation
@@ -353,9 +332,7 @@ impl Session {
         root.FindFirst(TreeScope_Descendants, &condition).ok()
     }
 
-    /// 焦点元素的 (role, name)。树上没法标出「哪个节点有焦点」——UIA 的
-    /// `HasKeyboardFocus` 不在我们缓存的属性集里，且名称字符串跨进程读取
-    /// 比在这里多读一次焦点元素便宜不了多少。
+    /// 单独读取焦点元素的角色与名称。
     fn focused_element_identity(&self) -> Option<(String, String)> {
         // SAFETY: COM 调用；失败时只是没有焦点信息。
         unsafe {
@@ -435,10 +412,7 @@ impl Session {
 
     /// 从 `SelectionItemPattern.IsSelected` 收集被选中的元素。
     ///
-    /// `TextPattern` 只覆盖文本控件；列表、缩略图视图这类多选控件暴露的是
-    /// `SelectionItemPattern`，`GetSelection` 在它们身上根本不存在。实测：
-    /// WinForms `ListBox` 的根元素与整个子树都没有 `TextPattern`，每个
-    /// `list item` 只有 `SelectionItemPattern`。
+    /// 例如，WinForms ListBox 的列表项通过 SelectionItemPattern 暴露选中状态。
     fn selection_by_item(&self, root: &IUIAutomationElement) -> Vec<(String, String)> {
         use windows::Win32::UI::Accessibility::{
             IUIAutomationSelectionItemPattern, UIA_IsSelectionItemPatternAvailablePropertyId,
@@ -820,9 +794,7 @@ impl Session {
 
     /// 滚动元素的百分比位置（`ScrollPattern` 的 `SetScrollPercent`）。
     ///
-    /// 这是「任意滚动量」的落点：Sky 的 `scroll` 接的是 `scrollX`/`scrollY`
-    /// 两个百分比数值，而不是「方向 + 次数」。百分比语义与 provider 的可滚动
-    /// 范围绑定，与像素无关，因此不用猜滚动步长。
+    /// 调用方以百分比指定水平与垂直位置。
     ///
     /// `-1.0`（`ScrollAmount_NoAmount`）表示该轴不动。
     pub fn set_scroll_percent(
@@ -1084,8 +1056,7 @@ pub fn format_tree(root: &Node, prefix: &str) -> String {
         if let Some(omitted) = node.omitted_children {
             if omitted > 0 {
                 out.push_str(&"\t".repeat(node.depth + 1));
-                // `omitted` 之外的那一段在 Sky 里是「保留了几个」，整层折叠时
-                // 是 0。这里按同一格式输出。
+                // 输出保留和省略的子节点数。
                 out.push_str(&format!(
                     "(truncated: {}, omitted {omitted} children)\n",
                     node.children.len()
@@ -1103,13 +1074,13 @@ pub fn format_tree(root: &Node, prefix: &str) -> String {
 
 /// 单个节点的一行。
 ///
-/// 格式取自 Sky 二进制 `0x1e98c` 的反汇编：
+/// 节点行格式：
 ///
 /// ```text
 /// <id> <role> (<state>, <state>) <name>, Description: <d>, Value: <v>, ID: <id>
 /// ```
 ///
-/// `ID:` 的值若含下划线则跳过（Sky 用 `0x5f` 做过滤，原因未明，按对等实现保留）。
+/// 包含下划线的自动化标识从格式化文本中省略。
 pub fn format_node(node: &Node, prefix: &str) -> String {
     let mut parts: Vec<String> = Vec::new();
     let mut head = format!("{prefix}{} {}", node.id, node.role);

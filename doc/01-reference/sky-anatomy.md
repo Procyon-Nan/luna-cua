@@ -1,14 +1,12 @@
 # Sky 完整拆解
 
-`@oai/sky@0.7.17` 的全貌：结构、能力、协议、以及重写它需要做什么。
-
-这份文件是把散在各篇的逆向结论汇总成一张图。细节各自见对应文档。
+本文汇总 `@oai/sky@0.7.17` 的交付物、传输协议和 Windows 行为记录。各节区分已读取的接口、二进制证据与本机测试。
 
 ## 一、它是什么
 
 一个 Windows/macOS/Linux 桌面自动化执行器，以 npm 包形式分发，作为 Codex App 的组件运行。
 
-**不是一个独立可用的库。** helper 启动后必须先连上 Codex app-server 拿 auth token，连不上就失败（实测 `failed to launch codex app-server: program not found`）。
+本机单独启动 helper 时返回 `failed to launch codex app-server: program not found`。该路径依赖 Codex app-server。
 
 ## 二、物理组成
 
@@ -21,7 +19,7 @@ cua_node/                                     MSIX 安装包里的运行时根
 │   └── node_modules/%40oai/sky/
 │       ├── package.json                     main/exports 用反斜杠，目录名百分号编码
 │       ├── dist/            368 KB          65 个 .js + 161 个 .d.ts，全部可读
-│       │   ├── project/cua/sky_js/src/     我们的接口层 + 三平台传输层
+│       │   ├── project/cua/sky_js/src/     JS 客户端与各平台传输层
 │       │   └── lib/js/oai_js*/             tslib、mirror_map 等内部工具
 │       ├── docs/             76 KB          3 份 API 文档
 │       │   └── skills/oai_sky_lib/         5 份 SKILL 手册（给模型读的操作纪律）
@@ -83,7 +81,7 @@ src/
 └── codex/notify_config.rs                    回合结束钩子          ← 砍掉
 ```
 
-**`policy/` 和 `codex/` 三个模块是 Codex 专有的，我们不做。** 剩余部分就是 luna-cua 要重写的东西。
+`policy/` 与 `codex/` 记录 Codex 的授权和宿主集成。luna-cua 使用自己的宿主入口和本地执行器。
 
 ## 五、协议（要重写的核心）
 
@@ -95,9 +93,9 @@ src/
 | 信封 | `{id, method, params, meta?}` | JSON-RPC 2.0 |
 | 响应 | `{id, ok, result\|error\|approvalRequest}` | `{id, jsonrpc, result\|error}` |
 
-Windows 那套不是 JSON-RPC，是自定义信封。
+Windows spawn 传输采用自定义消息信封。
 
-选 u32 LE 而非 NDJSON 的理由：NDJSON 必须把整条消息压成一行并做 `JSON.parse`，字符串拷贝与解析成本随截图大小线性增长；u32 LE 前缀可以先读长度、再按长度取字节，带二进制帧也天然可行。Sky 自己在 macOS 上就用 u32 LE。
+u32 LE 前缀给出载荷的字节长度，读取端可直接按长度读取。本文涉及的 JSON 载荷仍需 UTF-8 解码和 JSON 解析。
 
 需要澄清一处：`computer use stdin line exceeded 1 MiB` 等限制属于 **Swift helper**（`windows_desktop` 全桌面会话），Rust helper（window2）里没有对应文案，其上限未知。见 [../03-protocol/sky-transport.md](../03-protocol/sky-transport.md)。
 
@@ -138,7 +136,7 @@ verify current window before using captured target
 | UIA 树 | COM `IUIAutomation` + `CacheRequest` + 专用 STA 线程 + 结构压缩成文本 | **高** |
 | 截图 | WGC 显示器级 + 裁剪，D3D11 free-threaded frame pool | 中 |
 | 输入 | `SendInput` + `SetForegroundWindow` + `AttachThreadInput` | 高（通道选择） |
-| 中文输入 | `KEYEVENTF_UNICODE` | 中（`INPUT` 结构体 40 字节坑） |
+| 中文输入 | `KEYEVENTF_UNICODE` | 核对 x64 `INPUT` 结构大小 |
 | 剪贴板 | 写 → 读回校验 → `Ctrl+V` | 中 |
 | 界面改动检测 | 「已知元素集合」比对（非钩子、非事件） | 中 |
 | 中断 | 物理 Escape → 退出码 130 + 标记文件 | 低 |
@@ -149,55 +147,24 @@ verify current window before using captured target
 
 ### 已经实测确认的难点
 
-| 坑 | 数据 |
+| 测试条件 | 结果 |
 |---|---|
 | UIA 缓存会爆炸 | 某 Chrome 窗口 Walker 11 节点 / 2.4s，CacheRequest 1980 节点 / **182s** |
 | `SetProcessDpiAwarenessContext` 非幂等 | 第二次调用返回 `ERROR_ACCESS_DENIED` |
 | `INPUT` 结构体是 40 字节 | 用 28 字节旧定义会静默失败（`SendInput` 返回 0 且 `GetLastError()==0`） |
-| `GetWindowRect` 不是真实边界 | 未声明 DPI 时差 1.25×，声明后差 16px |
+| `GetWindowRect` 与可见边界 | 未声明 DPI 时测得 1.25× 差异，声明后仍相差 16 px |
 | `SendInput` 不能后台 | 只进焦点窗口 |
 | Chromium 无障碍默认关闭 | VS Code 只有 13 节点、QQ 只有 2 节点 |
-| UIA 可能被挂住的 provider 拖死 | 实测 390 秒不返回、不抛异常 |
+| UIA 调用阻塞 | 冻结 provider 后，调用历时约 390 秒才返回 |
 
-### 工作量
-
-| 阶段 | 内容 | 天 |
-|---|---|---|
-| M1 | 窗口枚举 + DPI + 边界 | 3~4 |
-| M2 | UIA 树 + 格式化 + 压缩 | 7~10 |
-| M3 | 输入通道阶梯 | 10~15 |
-| M4 | 截图 | 5 |
-| M5 | 协议层 + ChatLuna 集成 | 5 |
-| M6 | 界面改动检测 | 3~5 |
-| M7 | 覆盖层（本期不做） | — |
-
-约 35~45 工作日到可用。
-
-## 八、哪些是真正难的部分
-
-按「别人做了很久才做对」排序：
+## 八、需要分别验证的机制
 
 1. **UIA 树的压缩与呈现**。原始树有几百到几千节点，要压到模型能读的几 KB，同时保留定位能力。Sky 的 `accessibility_tree.js`（Linux 侧，可读）展示了压缩规则：剪枝、单子容器提升、同 role 链扁平化、相邻 text 合并。Windows 侧的规则在二进制里，要自己设计。
-2. **输入通道选择**。哪个应用吃 `WM_CHAR`、哪个只吃 `SendInput`、哪个需要 UIA pattern，是无穷尽的框架矩阵。ZCode 为此维护了一张 class-name 表并靠 fixture 证据才敢加条目。
-3. **界面改动检测与抢占协调**。这是「敢让它在桌面上动手」的分界线。Sky 的做法是集合比对，抓不到「同一元素内容被改」，我们要补上。
+2. **输入通道选择**。ZCode 为不同窗口类记录了 `WM_CHAR`、`SendInput` 和 UIA pattern 的适用条件。新增规则需要控件级测试。
+3. **界面改动检测**。元素集合比对可发现新增节点；同一元素的内容变化需要另外观察。
 4. **DPI 与坐标一致性**。所有坐标必须同源，否则「显示位置 = 投递位置」失效且自检不出。
-5. **窗口身份**。HWND 会被复用，一个应用可能横跨多个进程（UWP 双进程实测）。
+5. **窗口身份**。HWND 可被复用；测试中一个 UWP 应用关联了两个进程。
 
-## 九、不需要做的
+## 参考范围
 
-| 不做 | 理由 |
-|---|---|
-| `policy/auth.rs` | 没有账号体系 |
-| `policy/managed.rs` | 不需要远程策略 |
-| `policy/url_policy.rs` | 不需要浏览器黑白名单 |
-| `codex/notify_config.rs` | 回合由 ChatLuna 驱动 |
-| 音频录制 | 桌宠不需要 |
-| 覆盖层 | 桌宠独立功能，本期不做 |
-| `windows_desktop` 全桌面会话 | 窗口级够用 |
-| macOS 后端 | 首版只做 Windows |
-
-## 十、一句话总结
-
-Sk y 的 JS 层是一份**完整可读的协议规格**，二进制里是一份**以错误文案形式存在的行为规格**。重写它是「按已知规格实现」，不是「猜黑盒」。
-
-最大的不确定性不在协议，在 UIA 树的压缩策略与输入通道矩阵——这两块 Sky 的实现细节在二进制里，需要我们自己设计并实测。
+以上证据用于比较客户端接口与平台机制。luna-cua 当前可用的功能见[项目 README](../../README.md)。
