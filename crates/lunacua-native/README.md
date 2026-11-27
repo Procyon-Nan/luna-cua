@@ -1,6 +1,6 @@
 # lunacua-native
 
-`lunacua-native` 为 Windows 执行器提供应用与窗口枚举、UI Automation 观察、截图和键鼠输入。helper 将这些接口暴露给 TypeScript SDK；在 ChatLuna 中使用时，参见[项目使用说明](../../README.md)。
+`lunacua-native` 为 Windows 执行器提供应用与窗口枚举、UI Automation 观察、截图和键鼠输入。helper 将这些接口暴露给 TypeScript SDK。安装与接入示例见[项目使用说明](../../README.md)。
 
 ## 接口与坐标
 

@@ -33,7 +33,7 @@ const PULSE_MS: u32 = 320;
 /// 树文本的字符预算。超过时截断并标记 `truncated`。
 const TREE_BUDGET: usize = 64 * 1024;
 
-/// 独立窗口 RPC 的默认截图宽度；ChatLuna 显式传 0 保留原始像素。
+/// 窗口 RPC 的默认截图宽度；传入 0 保留原始像素。
 const DEFAULT_CAPTURE_WIDTH: u32 = 1280;
 
 #[derive(Default, Deserialize)]

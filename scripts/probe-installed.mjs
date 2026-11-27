@@ -5,6 +5,7 @@ import { dirname, join, isAbsolute, relative, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { parseArgs } from 'node:util'
 import { Session, findHelperPath, resolveHelperPath } from '@lunacua/core'
+import { DesktopCell } from '@lunacua/core/runtime'
 
 assert.equal(process.platform + '-' + process.arch, 'win32-x64')
 assert.ok(!process.env.LUNA_HELPER_BIN && !process.env.NODE_PATH, 'unset development overrides for this probe')
@@ -15,21 +16,26 @@ for (const path of [fileURLToPath(import.meta.resolve('@lunacua/core')), helper,
   assert.ok(!isAbsolute(rel) && !rel.startsWith('..' + sep), 'package resolved outside consumer: ' + path)
 }
 const session = new Session({ binaryPath: helper, parentPid: process.pid, requestTimeoutMs: 15_000 })
+let cell
 try {
   const caps = await session.capabilities()
   assert.equal(caps.protocolVersion, 2)
   assert.equal(caps.platform, 'windows')
   assert.ok(caps.observedActions && caps.desktopLease)
-  console.log('PASS: installed helper handshake; windows enumerated:', (await session.listWindows()).length)
-  if (!parseArgs({ options: { 'handshake-only': { type: 'boolean' } } }).values['handshake-only']) {
+  const signal = AbortSignal.timeout(30_000)
+  cell = await DesktopCell.start(session, { enableWrites: false }, 'installed-package-probe', signal)
+  const { content } = await cell.run('nodeRepl.write((await computer.windows()).length)', signal)
+  assert.match(content[0]?.text ?? '', /^\d+$/)
+  console.log('PASS: installed runtime enumerated windows:', content[0].text)
+  if (!parseArgs({ options: { 'no-overlay': { type: 'boolean' } } }).values['no-overlay']) {
     await checkOverlay(session)
   }
 } finally {
-  await session.dispose()
+  if (cell) await cell.close()
+  else await session.dispose()
 }
 
 async function checkOverlay(session) {
-  await session.start('installed-package-probe')
   const started = await session.startOverlay()
   assert.equal(started.overlay, true)
   assert.ok(Number.isSafeInteger(started.pid) && started.pid > 0)

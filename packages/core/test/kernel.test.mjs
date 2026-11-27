@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { ComputerKernel } from '../lib/chatluna/kernel.js'
+import { ComputerKernel } from '../lib/runtime/kernel.js'
 
 async function make(t, invoke) {
   const kernel = await ComputerKernel.create()

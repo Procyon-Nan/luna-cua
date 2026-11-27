@@ -1,12 +1,13 @@
 # @lunacua/core
 
-luna-cua 的 TypeScript 侧：协议、会话、服务与 ChatLuna 工具。
+Node.js 桌面操作 SDK，包含两个入口：
 
-协议层（`@lunacua/core`）不依赖 ChatLuna 或 Cordis。ChatLuna 的工具定义在
-`@lunacua/core/chatluna` 子路径里，`@chatluna/tool` 与 `@chatluna/schema`
-是 optional peer 依赖：只用协议层的宿主不会加载它们。
+| 导入路径 | 用途 |
+| --- | --- |
+| `@lunacua/core` | 直接使用原生执行器的类型化会话、窗口观察和输入 API |
+| `@lunacua/core/runtime` | 在持久的 QuickJS 环境中执行受限脚本，返回文本和图像 |
 
-Windows x64 的 helper 和覆盖层由同版本的 `@lunacua/win32-x64` 随 npm 可选依赖安装。保持可选依赖启用即可；开发机指定其他构建时设置 `LUNA_HELPER_BIN` 或适配器的 `binaryPath`。核心包不从仓库 `target` 目录自动选取可执行文件。macOS 尚无平台包。
+Windows x64 的 helper 和覆盖层由同版本的 `@lunacua/win32-x64` 随 npm 可选依赖安装。保持可选依赖启用即可；开发机指定其他构建时设置 `LUNA_HELPER_BIN` 或运行时的 `binaryPath`。核心包不从仓库 `target` 目录自动选取可执行文件。macOS 尚无平台包。
 
 窗口 SDK 使用协议 2。调用 `session.start()` 后从 `await session.windows()` 的实际结果选出窗口；用 `await window.observe({tree: true, screenshot: true})` 返回的 view 读取 `view.observation`。元素点击传 `view.click({element: id})`，其中 id 是这次观察返回的控件 ID；图像点击传 `view.click({x, y})`，单位是输出截图像素。切换窗口须显式激活；每次投递后重新观察。收到 `possibly_sent` 时先读回业务状态，禁止自动重发。
 
@@ -21,15 +22,38 @@ Windows x64 的 helper 和覆盖层由同版本的 `@lunacua/win32-x64` 随 npm 
 
 在专用 Windows 测试桌面运行 `node scripts/probe-window-click.mjs --actions`，可用夹具的文本值、按键、滚轮和拖动事件独立核对写入结果。
 
-## 作为 ChatLuna 插件
+## 脚本运行时
 
-```ts
-import * as computerUse from '@lunacua/core/chatluna'
+宿主通过 `DesktopCell.open(options, taskId, signal)` 建立任务。同一个 cell 中，多次调用 `run(code, signal)` 可以复用脚本变量和窗口引用。宿主应串行执行调用，并在任务结束、取消或失败时关闭 cell。
 
-ctx.plugin(computerUse)
+以下是由用户主动运行的一次性截图脚本：用户授权读取整个桌面，宿主通过 `acceptDefaultApproval` 传递此次授权，并用 `enableWrites: false` 禁用输入。脚本将截图写入当前目录的 `desktop.jpg`。
+
+```js
+import { randomUUID } from 'node:crypto'
+import { writeFile } from 'node:fs/promises'
+import { DesktopCell } from '@lunacua/core/runtime'
+
+const signal = AbortSignal.timeout(30_000)
+const cell = await DesktopCell.open({ mode: 'desktop', enableWrites: false, acceptDefaultApproval: true }, randomUUID(), signal)
+try {
+  const result = await cell.run(
+    'var [screen] = await desktop.get_screenshot(); await nodeRepl.emitImage(screen.data_url)',
+    signal,
+  )
+  for (const block of result.content) {
+    if (block.type === 'image') await writeFile('desktop.jpg', Buffer.from(block.data, 'base64'))
+    else console.log(block.text)
+  }
+} finally {
+  await cell.close()
+}
 ```
 
-通过 `ctx.plugin` 加载后，工具服务注册一个 `computer_run({code})`。首次调用取得桌面所有权；同回合的后续调用复用该 QuickJS 环境。默认窗口模式从应用目录匹配目标。以 Windows 画图为例：
+`run` 返回 `{ content }`：文本块为 `{ type: 'text', text }`，图像块为 `{ type: 'image', mediaType, data }`，其中 `data` 是不带前缀的 base64 数据。宿主可将图像发送到界面或编码为模型 API 所需的消息格式。
+
+### 窗口模式
+
+默认的 `window` 模式通过 `computer.apps()` 获取应用目录，再选择窗口。以下代码在 cell 内执行，以 Windows 画图为例：
 
 ```js
 var app = (await computer.apps()).find(a => /^Microsoft\.Paint_.*!App$/i.test(a.id))
@@ -47,11 +71,13 @@ if (target) {
 }
 ```
 
-观察选项包括 `tree`、`screenshot`、`documentText`。截图以原始像素返回，默认开启；只取树时传 `{tree:true,screenshot:false}`。窗口截图自动随 `observe()` 所在的工具调用返回。`show(view)` 可另外输出窗口、树和正文等文本信息，不会重复附图。回合结束、失败、取消或插件卸载时回收环境与 helper。另一个会话已持有桌面租约时，新会话收到 `desktop_busy`。
+观察选项包括 `tree`、`screenshot`、`documentText`。截图以原始像素返回，默认开启；只取树时传 `{tree:true,screenshot:false}`。窗口截图自动随 `observe()` 所在的脚本结果返回。`show(view)` 可另外输出窗口、树和正文等文本信息，不会重复附图。另一个会话已持有桌面租约时，新会话收到 `desktop_busy`。
 
 窗口仍在打开时，刷新目录并按原 ID 取窗口，无需再次启动。目录保存在脚本变量中；名称不唯一时，只输出匹配项的名称和 ID。需要区分同一应用的多个窗口时，按窗口标题选择。`computer.windows()` 用于查看当前打开的窗口，或重新定位已知窗口。
 
-宿主显式配置 `ctx.plugin(computerUse, {mode:'desktop'})` 后，JS 只提供全桌面客户端 `desktop`。用 `var screen = async () => { const [s] = await desktop.get_screenshot(); await nodeRepl.emitImage(s.data_url) }; await screen()` 查看当前画面。坐标取自最新截图，键盘输入发往当前焦点。显示器布局变化后重新截图；应用仍在更新时，先观察结果再继续。完成后调用 `await desktop.close()`。
+### 桌面模式
+
+宿主在 `DesktopCell.open` 中指定 `mode: 'desktop'` 后，脚本使用全桌面客户端 `desktop`。用 `var screen = async () => { const [s] = await desktop.get_screenshot(); await nodeRepl.emitImage(s.data_url) }; await screen()` 查看当前画面。坐标取自最新截图，键盘输入发往当前焦点。显示器布局变化后重新截图；应用仍在更新时，先观察结果再继续。完成后调用 `await desktop.close()`。
 
 全桌面客户端提供以下操作：
 
@@ -62,9 +88,9 @@ if (target) {
 | 输入当前焦点 | `await desktop.type_text({text})` 逐字输入；`await desktop.paste({text})` 替换剪贴板并粘贴。 |
 | 点击、移动、滚动 | `desktop.click({x,y,click_count,mouse_button})`、`desktop.move({x,y})`、`desktop.scroll({x,y,delta_x,delta_y})`，滚轮一格为 120，正 X 向右、正 Y 向下。 |
 | 连续或分步拖动 | `await desktop.drag({path:[{x,y}, ...]})`；也可用 `desktop.drag_handle()`，依次 `start(point)`、`move_to(point)`、`end()`。 |
-| 结束 | `await desktop.close()` 关闭该客户端，清理临时截图和输入；回合结束自动清理。 |
+| 结束 | `await desktop.close()` 关闭该客户端，清理临时截图和输入；关闭 cell 时也会清理。 |
 
-建议先截图确认界面。新客户端可直接向当前焦点发送按键、文本或粘贴；按坐标操作时需要截图。截图按虚拟桌面拼接各显示器，默认使用实际像素；坐标以返回图像的左上角为原点。窗口模式的焦点控件约束仅适用于窗口方法。管理员启用了应用或 URL 拒绝规则时，使用窗口接口而不开放整屏。
+建议先截图确认界面。新客户端可直接向当前焦点发送按键、文本或粘贴；按坐标操作时需要截图。截图按虚拟桌面拼接各显示器，默认使用实际像素；坐标以返回图像的左上角为原点。窗口模式的焦点控件约束仅适用于窗口方法。桌面模式要求应用和 URL 访问均获准；即便只截图，显式拒绝规则也会阻止创建整桌面 cell。
 
 | 配置 | 默认 | 含义 |
 |---|---|---|
@@ -74,9 +100,9 @@ if (target) {
 | `enableWrites` | `true` | 关闭时保留当前模式的观察能力，拒绝启动应用、切窗及键盘、指针输入。 |
 | `requestTimeoutMs` | 按方法 | 单个 helper RPC 的超时，单位毫秒。桌面截图、逐字输入、粘贴及启动应用默认 15 秒，其余 `desktop_*` 请求 10 秒，其他请求 60 秒。 |
 
-ChatLuna 的 `tool:computer_run` 是唯一的用户授权入口。工具获准后，打开应用、读取窗口、输入、按键和点击均不再询问。每次工具调用是否需要确认，由 ChatLuna 的用户等级、权限规则与审批模式决定。
+`acceptDefaultApproval` 默认为 `false`。默认策略为逐应用审批时，宿主可用窗口模式保留审批边界；使用整桌面模式前须取得覆盖整个桌面的授权。
 
-Windows helper 启动时读取 `%LOCALAPPDATA%/luna-cua/policy.json`。显式拒绝的应用、浏览器 URL 规则和插件的只读配置仍然生效；JS 无权修改策略。派发事件经 Cordis 的 `lunacua/dispatch` 发出。
+Windows helper 启动时读取 `%LOCALAPPDATA%/luna-cua/policy.json`。默认保留应用审批策略。宿主已经取得用户授权后，可在创建 cell 时设置 `acceptDefaultApproval: true`，使当前会话接受默认的应用审批要求。显式拒绝的应用、URL 规则和只读配置仍然生效。`onDispatch` 可接收原生输入派发事件。
 
 ## 只使用协议层
 
@@ -103,5 +129,4 @@ npm run build     # tsc -p tsconfig.build.json → lib/
 npm run typecheck # tsc --noEmit
 ```
 
-产物 `lib/` 是其他包依赖本包的入口。开发时若要让 ChatLuna 工作区引用它，
-把本包链接进 `node_modules/@lunacua/core` 即可。
+发布产物位于 `lib/`。

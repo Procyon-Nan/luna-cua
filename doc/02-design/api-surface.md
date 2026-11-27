@@ -1,6 +1,6 @@
 # ChatLuna 多工具方案（历史草案）
 
-本文记录早期按操作划分工具的设计。当前适配器只注册 `computer_run({code})`，使用说明见 [SDK README](../../packages/core/README.md)。下列工具名与示例用于查阅该草案。
+本文记录 0.1.0 时期的适配层设计。自 0.2.0 起，LivingFairy 注册 `computer_run({code})`，通过 [SDK 的脚本运行时](../../packages/core/README.md#脚本运行时) 执行桌面操作。下文的依赖图、工具名和示例均属于早期草案。
 
 ## 形态选择
 

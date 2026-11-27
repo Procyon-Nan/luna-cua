@@ -5,9 +5,7 @@
     "declaration": true,
     "sourceMap": false,
     "rootDir": "src",
-    "outDir": "lib",
-    "module": "ESNext",
-    "moduleResolution": "Bundler"
+    "outDir": "lib"
   },
   "include": ["src"],
   "exclude": ["src/probe.ts", "src/probe-tools.ts"]

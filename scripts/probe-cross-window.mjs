@@ -1,4 +1,4 @@
-// Native Windows acceptance. All writes pass through the computer_run cell; the fixture
+// Native Windows acceptance. All writes pass through the script runtime; the fixture
 // driver has no browser debugging connection and reads the invoice values from the UI.
 import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { Session, resolveHelperPath } from '../packages/core/lib/index.js'
-import { DesktopCell } from '../packages/core/lib/chatluna/desktop-cell.js'
+import { DesktopCell } from '../packages/core/lib/runtime/index.js'
 
 if (process.argv[2] !== '--interactive') {
   console.log('Windows: node scripts/probe-cross-window.mjs --interactive [path-to-chrome.exe]')

@@ -1,10 +1,10 @@
 # luna-cua 技术文档
 
-使用和安装从[项目首页](../README.md)开始。[SDK 指南](../packages/core/README.md)介绍 Node.js API 和 ChatLuna 接入。仓库提供 Windows x64 原生后端，macOS 的接口目标与验收条件记录在设计文档中。
+使用和安装从[项目首页](../README.md)开始。[SDK 指南](../packages/core/README.md)介绍 Node.js 会话 API 和通用脚本运行时。仓库提供 Windows x64 原生后端，macOS 的接口目标与验收条件记录在设计文档中。
 
 | 需要了解 | 对应资料 |
 | --- | --- |
-| ChatLuna 如何管理窗口、桌面和回合 | [会话与操作契约](02-design/computer-use.md) |
+| 0.1.x 宿主集成的窗口、桌面和回合设计 | [会话与操作契约](02-design/computer-use.md) |
 | Windows 输入、截图与坐标的测量结果 | [Windows 原生探针](04-platform/windows-native.md) |
 | 构建和安装使用了哪些工具 | [环境与工具链](05-operations/environment.md) |
 | 如何验证跨窗口操作 | [验收矩阵](05-operations/computer-use-acceptance.md) · [离线双窗口夹具](05-operations/fixtures/README.md) |

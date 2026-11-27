@@ -6,23 +6,19 @@ import type { DesktopWindow, ViewOptions, WindowView } from '../window.js'
 import { ComputerKernel, type ComputerMode } from './kernel.js'
 import { DesktopClient } from './desktop-client.js'
 
-type Block =
+export type CellBlock =
   | { type: 'text'; text: string }
-  | {
-      type: 'file'
-      mediaType: string
-      providerOptions: { openai: { imageDetail: 'original' } }
-      data: { type: 'data'; data: string }
-    }
-type Result = { content: Block[] }
-export interface ChatlunaConfig {
+  | { type: 'image'; mediaType: string; data: string }
+export interface CellResult { content: CellBlock[] }
+
+export interface DesktopCellOptions {
   mode?: ComputerMode
   binaryPath?: string
   requestTimeoutMs?: number
   enableWrites?: boolean
   cursorStyle?: CursorStyle
-}
-interface Config extends ChatlunaConfig {
+  /** The host has authorized this session. Explicit application and URL denials still apply. */
+  acceptDefaultApproval?: boolean
   onDispatch?: (event: DispatchEvent) => void
   onStop?: (phase: 'expired' | 'interrupted') => void
 }
@@ -65,13 +61,13 @@ export class DesktopCell {
   private constructor(private session: Session, private kernel: ComputerKernel,
     private writes: boolean, private cursorStyle: CursorStyle, private desktop?: DesktopClient) {}
 
-  static open(config: Config, turn: string, signal: AbortSignal) {
+  static open(config: DesktopCellOptions, turn: string, signal: AbortSignal) {
     signal.throwIfAborted()
     return this.start(new Session({ binaryPath: config.binaryPath ?? resolveHelperPath(),
       parentPid: process.pid, requestTimeoutMs: config.requestTimeoutMs }), config, turn, signal)
   }
 
-  static async start(session: Session, config: Config, turn: string, signal: AbortSignal) {
+  static async start(session: Session, config: DesktopCellOptions, turn: string, signal: AbortSignal) {
     const cancel = () => { void session.dispose() }
     signal.addEventListener('abort', cancel, { once: true })
     let kernel: ComputerKernel | undefined
@@ -82,22 +78,21 @@ export class DesktopCell {
       const mode = config.mode ?? 'window'
       if (mode !== 'window' && mode !== 'desktop') throw new Error('invalid computer mode: ' + mode)
       const caps = await session.capabilities()
-      if (!caps.desktopLease) throw new Error('computer_run requires desktopLease support')
+      if (!caps.desktopLease) throw new Error('script runtime requires desktopLease support')
       const required = mode === 'desktop' ? 'desktopScreenshotPixels' : 'observedActions'
       if (!caps[required]) throw new Error(mode + ' mode requires ' + required + ' support')
       signal.throwIfAborted()
       await session.start(turn)
-      // Tool authorization satisfies the default app prompt for this private helper only.
       const { policy } = await session.getPolicy()
-      if (policy.defaultAppAccess === 'approve') {
-        await session.setPolicy({ ...policy, defaultAppAccess: 'allow' })
-      }
+      const defaultAccess = policy.defaultAppAccess ?? 'approve'
+      const acceptApproval = defaultAccess === 'approve' && config.acceptDefaultApproval === true
       // A full-screen image cannot honor a window- or URL-specific restriction.
-      if (mode === 'desktop' && (policy.enabled === false || policy.defaultAppAccess === 'deny' ||
+      if (mode === 'desktop' && (policy.enabled === false || (defaultAccess !== 'allow' && !acceptApproval) ||
           policy.aumids?.deny?.length || policy.allowBrowserAndComputerUse === false ||
           policy.browserUrlPolicy?.default === 'deny' || policy.browserUrlPolicy?.rules?.some(rule => rule.action === 'deny'))) {
         throw new Error('desktop mode requires unrestricted application and URL access')
       }
+      if (acceptApproval) await session.setPolicy({ ...policy, defaultAppAccess: 'allow' })
       kernel = await ComputerKernel.create(signal, mode)
       signal.throwIfAborted()
       return new DesktopCell(session, kernel, config.enableWrites !== false, config.cursorStyle ?? 'hidden',
@@ -149,8 +144,8 @@ export class DesktopCell {
     else if (receipt.dispatched === 'sent' && receipt.handoffWindowId) this.foreground = receipt.handoffWindowId
   }
 
-  async run(code: string, signal: AbortSignal): Promise<Result> {
-    const content: Block[] = []
+  async run(code: string, signal: AbortSignal): Promise<CellResult> {
+    const content: CellBlock[] = []
     const receipts: string[] = []
     let lastReceipt = '', repetitions = 0
     const record = (message: string) => {
@@ -175,11 +170,7 @@ export class DesktopCell {
       if (!filesLeft || size > imageLeft) throw new Error('cell image limit reached')
       filesLeft--
       imageLeft -= size
-      content.push({
-        type: 'file', mediaType,
-        providerOptions: { openai: { imageDetail: 'original' } },
-        data: { type: 'data', data },
-      })
+      content.push({ type: 'image', mediaType, data })
     }
     const invoke = async (method: string, [ref, arg, owner]: unknown[]) => {
       check()

@@ -16,7 +16,7 @@ try {
     '{"name":"release-check","private":true}' | Set-Content -LiteralPath package.json
     npm.cmd install --registry=https://registry.npmjs.org --include=optional --ignore-scripts --no-fund --no-audit $specs
     Remove-Item Env:LUNA_HELPER_BIN, Env:NODE_PATH -ErrorAction SilentlyContinue
-    node probe-installed.mjs --handshake-only
+    node probe-installed.mjs --no-overlay
 } finally {
     Pop-Location
 }

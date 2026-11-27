@@ -1,5 +1,3 @@
-/** 独立 SDK 入口。LivingFairy 通过 @lunacua/core/chatluna 注册 computer_run。 */
-
 export * from './types.js'
 export { Transport, type TransportOptions } from './transport.js'
 export { Session, ActionFailure, ClickFailure, type SessionOptions } from './session.js'

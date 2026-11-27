@@ -78,7 +78,7 @@ JS 环境只暴露 Computer Use 能力、普通计算与结果输出，不提供
 ## 源码依据与尚需实证的决定
 
 - [Sky 的操作协议](../01-reference/sky-operating-protocol.md)提供持久 JS、显式窗口选择与按需截图/取树的参照；[本机画图记录](../05-operations/2026-11-22-cua-findings.md)列出了旧适配器的实际故障及验证边界。
-- [回合管理](../../packages/core/src/chatluna/turns.ts)关联工具调用、取消信号与桌面所有者；[Windows 点击](../../crates/lunacua-native/src/win/action.rs)要求目标已在前台。[输入注册表](../../crates/lunacua-native/src/win/registry.rs)和[会话协议](../../crates/lunacua-helper/src/protocol.rs)是核查观察身份、世代和回收的入口。
+- [回合管理](https://github.com/Procyon-Nan/luna-cua/blob/0e0743ad043fa177c03e6468a3d1513fb92ab926/packages/core/src/chatluna/turns.ts)关联工具调用、取消信号与桌面所有者；[Windows 点击](../../crates/lunacua-native/src/win/action.rs)要求目标已在前台。[输入注册表](../../crates/lunacua-native/src/win/registry.rs)和[会话协议](../../crates/lunacua-helper/src/protocol.rs)是核查观察身份、世代和回收的入口。
 - ChatLuna v2 镜像：`packages/agent/core/src/loop/tools.ts` 传入 `call.turn`；`loop/agent.ts` 的正常结束事件与异常钩子是不同出口；`packages/tool/code/src/runner.ts` 的 continuation 限于单次 run。需以实际插件加载验证正常、异常、取消三条路径及模型图像可见性。
 - **必须验证的竞态**：前台检查与实际投递之间存在时间窗口。用可控制的中断点，在检查前、检查后投递前、输入序列中、投递后回执前分别切换目标或终止 helper。逐项记录可阻止的输入、已送达的部分、能否检测和读回。平台无法证明的保证不能写成已实现的能力。
 - 平台验证、沙箱生命周期和图像回传的条件见[验收矩阵](../05-operations/computer-use-acceptance.md)。每个未验证项均属于当前设计评审范围。

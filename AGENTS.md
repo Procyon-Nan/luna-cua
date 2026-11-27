@@ -1,6 +1,6 @@
 # luna-cua
 
-luna-cua 是面向本机桌面操作的 TypeScript SDK 和 Rust 执行器。ChatLuna v2 通过 `@lunacua/core/chatluna` 注册 `computer_run`；其他 Node.js 宿主可直接使用 SDK。当前原生后端和平台包支持 Windows x64。
+luna-cua 是面向本机桌面操作的 TypeScript SDK 和 Rust 执行器。Node.js 宿主通过 `@lunacua/core` 使用协议 SDK，通过 `@lunacua/core/runtime` 执行桌面脚本。当前原生后端和平台包支持 Windows x64。
 
 ## 项目规范
 - 通用协作规则保留在本文件，使用说明放在 `README.md`，设计决策放在 `doc/02-design/`。
@@ -43,9 +43,9 @@ luna-cua/
 ├── packages/                    # npm 工作区
 │   ├── core/
 │   │   ├── src/                 # TypeScript 协议、传输、会话、窗口 SDK 和工具定义
-│   │   │   └── chatluna/        # computer_run 注册、回合管理、QuickJS 环境及桌面客户端
+│   │   │   └── runtime/         # QuickJS 环境、任务执行、窗口与桌面客户端
 │   │   ├── scripts/             # 发布前清理编译输出并复制许可证
-│   │   └── test/                # SDK 和 ChatLuna 适配器测试、协议夹具
+│   │   └── test/                # SDK 和脚本运行时测试、协议夹具
 │   └── win32-x64/               # Windows 平台包；scripts/prepack.mjs 构建并收集可执行文件
 ├── scripts/                     # 版本更新、CI 构建与发布、安装和交互式桌面验收
 ├── tools/re/                    # PE 文件与反汇编研究工具
@@ -71,5 +71,5 @@ luna-cua/
 | --- | --- |
 | [README.md](README.md) | 项目介绍、使用说明与开发说明 |
 | [CHANGELOG.md](CHANGELOG.md) | 各版本的变更记录 |
-| [packages/core/README.md](packages/core/README.md) | SDK 接口、操作示例与 ChatLuna 配置 |
+| [packages/core/README.md](packages/core/README.md) | SDK 接口、运行时配置与操作示例 |
 | [doc/INDEX.md](doc/INDEX.md) | 设计、协议和验收资料 |

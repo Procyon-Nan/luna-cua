@@ -1,19 +1,19 @@
 /**
  * 独立 SDK 的工具定义：将 JSON Schema 参数映射为 ComputerUseService 调用，
- * 并将结果转换成文本和文件块。ChatLuna 的 computer_run 在 chatluna/ 中注册。
+ * 并将结果转换成文本和文件块。
  */
 
 import type { ComputerUseService } from './service.js'
 import type { AppSummary, MouseButton, Observation, Policy, Receipt, WindowSummary } from './types.js'
 
-/** 审批风险等级，与 ChatLuna 的 `Risk` 取值一致。 */
+/** 独立工具声明的审批风险等级。 */
 export type ToolRisk = 'review' | 'dangerous' | 'critical'
 
-/** ChatLuna 的工具 schema 是 JSON Schema 的超集；这里只依赖标准部分。 */
+/** 独立 SDK 的工具定义。 */
 export interface ToolDefinition {
   name: string
   description: string
-  /** JSON Schema（ChatLuna 的 `Schema.object` 等价物）。 */
+  /** JSON Schema 格式的工具参数。 */
   parameters: Record<string, unknown>
   traits?: Record<string, unknown>
   permission?: { name: string; risk?: ToolRisk }

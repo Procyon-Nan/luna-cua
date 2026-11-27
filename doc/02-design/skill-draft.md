@@ -1,6 +1,6 @@
 # 多工具方案的操作手册（历史草稿）
 
-本文示例针对早期的 `computer_*` 分立工具设计。当前版本以 `computer_run` 运行 JavaScript，窗口与桌面模式的提示见 [ChatLuna 适配器](../../packages/core/src/chatluna/index.ts)。
+本文示例针对早期的 `computer_*` 分立工具设计。0.1.x 适配器以 `computer_run` 运行 JavaScript，窗口与桌面模式的提示见 [ChatLuna 适配器](https://github.com/Procyon-Nan/luna-cua/blob/0e0743ad043fa177c03e6468a3d1513fb92ab926/packages/core/src/chatluna/index.ts)。
 
 ## 定位与来源
 

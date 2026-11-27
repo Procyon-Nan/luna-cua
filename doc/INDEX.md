@@ -17,7 +17,7 @@
 
 ## 02-design — 设计决策
 
-LivingFairy 的当前目标见[本机 Computer Use：会话与操作契约](02-design/computer-use.md)，实施顺序见[luna-cua 改造清单](02-design/luna-cua-rework.md)。下表是既有实现及历史方案的设计资料。
+现行 0.2.x 的公开接口和宿主职责见 [SDK 指南](../packages/core/README.md)。[会话与操作契约](02-design/computer-use.md)及[改造清单](02-design/luna-cua-rework.md)记录 0.1.x 在 LivingFairy 中的设计与验收。
 
 | 文档 | 内容 |
 |---|---|

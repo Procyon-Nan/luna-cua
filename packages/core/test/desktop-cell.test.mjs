@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { readFile } from 'node:fs/promises'
 import { fileURLToPath } from 'node:url'
-import { DesktopCell } from '../lib/chatluna/desktop-cell.js'
+import { DesktopCell } from '../lib/runtime/index.js'
 import { Session } from '../lib/session.js'
 
 const helper = fileURLToPath(new URL('./click-helper.mjs', import.meta.url))
@@ -19,17 +19,16 @@ test('desktop mode exposes only the desktop client and clicks in screenshot pixe
   assert.equal((await run('nodeRepl.write(typeof computer)')).content[0].text, 'undefined')
   await assert.rejects(run('await desktop.click({x:25,y:10})'), /new desktop screenshot/)
   const shot = await run('var screen=async()=>{const [s]=await desktop.get_screenshot(); await nodeRepl.emitImage(s.data_url)}; await screen()')
-  assert.equal(shot.content[0].type, 'file')
-  assert.equal(shot.content[0].providerOptions.openai.imageDetail, 'original')
-  assert.equal(shot.content[0].data.data, 'YWJj')
+  assert.equal(shot.content[0].type, 'image')
+  assert.equal(shot.content[0].data, 'YWJj')
   const silent = await run('var [snapshot]=await desktop.get_screenshot()')
-  assert.equal(silent.content.some(b=>b.type==='file'), false)
+  assert.equal(silent.content.some(b=>b.type==='image'), false)
   await assert.rejects(run('await desktop.click({x:25,y:10,expectApp:"Mail"})'), /accepts x/)
   const desktop = await run('await desktop.press_key({key:"Win+d"}); await screen()')
-  assert.equal(desktop.content[0].type, 'file')
+  assert.equal(desktop.content[0].type, 'image')
   assert.match(desktop.content.at(-1).text, /desktop press_key: sent/)
   const launch = await run('var sent=await desktop.click({x:25,y:10,click_count:2}); if(sent!==undefined)throw Error("expected void"); await screen()')
-  assert.equal(launch.content[0].type, 'file')
+  assert.equal(launch.content[0].type, 'image')
   assert.match(launch.content.at(-1).text, /desktop click: sent/)
 })
 
@@ -111,7 +110,7 @@ test('both drag APIs complete a 241-point heart in one cell and return its scree
   for (const draw of ['await desktop.drag({path})',
     'var h=desktop.drag_handle(); await h.start(path[0]); for (const p of path.slice(1)) await h.move_to(p); await h.end()']) {
     const result = await run(draw + '; await nodeRepl.emitImage((await desktop.get_screenshot())[0].data_url)')
-    assert.equal(result.content.filter(b => b.type === 'file').length, 1)
+    assert.equal(result.content.filter(b => b.type === 'image').length, 1)
     assert.match(result.content.at(-1).text, /start: sent\ndesktop move_to: sent × 240\ndesktop end: sent/)
   }
   const stroke = path.map((p,i) => [i ? 'desktop_move' : 'desktop_mouse_down', p])
@@ -197,10 +196,10 @@ test('two windows and JS bindings persist across tool calls; image, dispatch and
   // Requesting a screenshot of a background window is not evidence of a focus takeover.
   await assert.rejects(() => run('await mail.observe()'), /background window/)
   const view = await run('await mail.activate(); var v = await mail.observe({tree:true})')
-  assert.deepEqual(view.filter(b => b.type === 'file'), [{type:'file', mediaType:'image/png', providerOptions:{openai:{imageDetail:'original'}}, data:{type:'data', data:'Y3Vh'}}])
+  assert.deepEqual(view.filter(b => b.type === 'image'), [{type:'image', mediaType:'image/png', data:'Y3Vh'}])
   const result = await run('await v.click({x:5,y:2}); var after = await mail.observe({tree:true}); show(after)')
   assert.equal(JSON.parse(result.find(b => b.type === 'text').text).documentText, '1')
-  assert.equal(result.filter(b => b.type === 'file').length, 1)
+  assert.equal(result.filter(b => b.type === 'image').length, 1)
   assert.match(result.at(-1).text, /click: sent/)
   await assert.rejects(() => run('await after.click({element:"entry"}); throw Error("later line failed")'),
     error => /later line failed/.test(error.message) && /click: sent/.test(error.message))
@@ -236,7 +235,7 @@ test('the catalog exposes actionable windows of a running app without launching 
     var office = apps.find(a => a.id === 'Fixture.Office')
     var win = office.windows.find(w => w.title === 'mail')
     await win.activate(); var view = await win.observe({tree:true}); await view.type('draft')`, signal)
-  assert.equal(result.content.filter(b => b.type === 'file').length, 1)
+  assert.equal(result.content.filter(b => b.type === 'image').length, 1)
   assert.deepEqual((await ledger(session)).map(([m,p]) => [m,p.text]), [['view_type','draft']])
 })
 
@@ -335,4 +334,44 @@ test('same-window keyboard takeover leaves the turn read-only across cells', asy
   assert.equal((await run('v = await inspect(); show(v.documentText)')).content.at(-1).text, '0')
   await assert.rejects(() => run('v.click({element:"entry"})'), /only read back/)
   await assert.rejects(() => run('w.activate()'), /only read back/)
+})
+
+test('explicit host approval covers window operations while keeping helper denials', async t => {
+  for (const defaultAppAccess of ['approve', 'deny']) {
+    const session = new Session({ binaryPath: process.execPath, args:[helper] })
+    const policy = { defaultAppAccess, aumids:{deny:['blocked.exe']}, allowBrowserAndComputerUse:false }
+    await session.setPolicy(policy)
+    const cell = await DesktopCell.start(session, {acceptDefaultApproval:true}, 'fixture', new AbortController().signal)
+    t.after(() => cell.close())
+    const run = code => cell.run(code, new AbortController().signal)
+    assert.deepEqual((await session.getPolicy()).policy, { ...policy, defaultAppAccess: defaultAppAccess === 'approve' ? 'allow' : 'deny' })
+    await run('var [,mail] = await computer.windows()')
+    if (defaultAppAccess === 'deny') {
+      await assert.rejects(run('mail.activate()'), /denied by application policy/)
+      await assert.rejects(run('var [app] = await computer.apps(); await app.launch()'), /denied by application policy/)
+    } else {
+      const result = await run('await mail.activate(); var view = await mail.observe({tree:true}); await view.type("example"); view = await mail.observe({tree:true}); await view.press("Tab")')
+      assert.match(result.content.at(-1).text, /type: sent\s+press: sent/)
+    }
+  }
+})
+
+test('desktop mode rejects an application or URL restriction before exposing the desktop', async () => {
+  for (const rule of [{aumids:{deny:['blocked']}}, {browserUrlPolicy:{default:'deny'}}, {defaultAppAccess:'approve'}]) {
+    const session = new Session({ binaryPath: process.execPath, args:[helper] })
+    try {
+      await session.setPolicy({defaultAppAccess:'allow', ...rule})
+      await assert.rejects(DesktopCell.start(session, {mode:'desktop'}, 'fixture', new AbortController().signal), /policy|unrestricted/i)
+    } finally { await session.dispose() }
+  }
+})
+
+test('a new cell preserves the helper approval policy by default', async t => {
+  const session = new Session({ binaryPath: process.execPath, args: [helper] })
+  await session.setPolicy({ defaultAppAccess: 'approve' })
+  const signal = new AbortController().signal
+  const cell = await DesktopCell.start(session, {}, 'fixture', signal)
+  t.after(() => cell.close())
+  assert.equal((await session.getPolicy()).policy.defaultAppAccess, 'approve')
+  await assert.rejects(cell.run('var [,mail]=await computer.windows(); await mail.activate()', signal), /approval/i)
 })

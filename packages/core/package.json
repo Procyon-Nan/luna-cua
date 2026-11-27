@@ -1,8 +1,12 @@
 {
   "name": "@lunacua/core",
-  "version": "0.1.0",
-  "repository": { "type": "git", "url": "git+https://github.com/Procyon-Nan/luna-cua.git", "directory": "packages/core" },
-  "description": "luna-cua computer-use transport and session client",
+  "version": "0.2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Procyon-Nan/luna-cua.git",
+    "directory": "packages/core"
+  },
+  "description": "Desktop automation SDK and QuickJS runtime for Node.js",
   "type": "module",
   "main": "./lib/index.js",
   "types": "./lib/index.d.ts",
@@ -11,9 +15,9 @@
       "types": "./lib/index.d.ts",
       "default": "./lib/index.js"
     },
-    "./chatluna": {
-      "types": "./lib/chatluna/index.d.ts",
-      "default": "./lib/chatluna/index.js"
+    "./runtime": {
+      "types": "./lib/runtime/index.d.ts",
+      "default": "./lib/runtime/index.js"
     },
     "./package.json": "./package.json"
   },
@@ -31,34 +35,20 @@
   },
   "keywords": [
     "computer-use",
-    "chatluna",
-    "cordis"
+    "desktop-automation",
+    "quickjs"
   ],
   "license": "MIT",
   "devDependencies": {
     "@types/node": "^22.10.2",
-    "cordis": "4.0.0-rc.12",
     "tsx": "^4.23.15",
     "typescript": "^5.7.2"
   },
   "optionalDependencies": {
-    "@lunacua/win32-x64": "0.1.0"
-  },
-  "peerDependencies": {
-    "@chatluna/schema": "^2.0.0-alpha.0",
-    "@chatluna/tool": "^2.0.0-alpha.0"
-  },
-  "peerDependenciesMeta": {
-    "@chatluna/tool": {
-      "optional": true
-    },
-    "@chatluna/schema": {
-      "optional": true
-    }
+    "@lunacua/win32-x64": "0.2.0"
   },
   "dependencies": {
     "@jitl/quickjs-wasmfile-release-sync": "0.32.0",
-    "quickjs-emscripten-core": "0.32.0",
-    "schemastery": "^3.18.0"
+    "quickjs-emscripten-core": "0.32.0"
   }
 }

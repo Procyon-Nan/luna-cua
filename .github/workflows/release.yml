@@ -35,16 +35,6 @@ jobs:
         env:
           BEFORE: ${{ github.event.before }}
         run: node scripts/release-version.mjs detect $env:BEFORE
-      - name: Fetch pinned ChatLuna build dependencies
-        if: steps.version.outputs.release == 'true'
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          repository: ChatLunaLab/boilerplate
-          ref: 367c78ea58b10a94dc54a534da668b9272751e4e
-          token: ${{ secrets.CHATLUNA_VENDOR_TOKEN }}
-          path: tmp/host
-          sparse-checkout: vendor
-          persist-credentials: false
       - name: Test and pack
         if: steps.version.outputs.release == 'true'
         env:
@@ -53,7 +43,6 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $PSNativeCommandUseErrorActionPreference = $true
-          ./scripts/ci-host.ps1 tmp/host/vendor
           npm run typecheck --workspace @lunacua/core
           npm test --workspace @lunacua/core
           rustup toolchain install 1.87.0 --profile minimal --component rust-docs
