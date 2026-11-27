@@ -1,7 +1,8 @@
 # CHANGELOG
 
-## 2026-11-25 version:0.1.0
+## 2026-11-27 version:0.1.0
 
+- pending: 窗口和桌面截图改用 ChatLuna 原生的 `providerOptions.openai.imageDetail` 声明原图精度，移除对顶层 `imageDetail` 补丁的依赖。
 - pending: 对齐 Sky 的窗口观察、单步操作和刷新提示；桌面截图函数在回合内复用并输出原图宽高，明确左上原点和像素坐标范围。
 - pending: `computer_run` 两种模式均返回原始尺寸并请求 `original` 图像精度；由宿主统一选择隐藏、系统或醒目光标。醒目标记的箭尖对应点击热点，提示词要求按目标中心选点并核对结果。
 - pending: 清理截图和适配器：在截图缓冲区绘制光标，按实际 JPEG 大小写入可增长的流；统一截图参数校验、光标配置和 SDK 动作签名。

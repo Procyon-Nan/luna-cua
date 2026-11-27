@@ -6,8 +6,14 @@ import type { DesktopWindow, ViewOptions, WindowView } from '../window.js'
 import { ComputerKernel, type ComputerMode } from './kernel.js'
 import { DesktopClient } from './desktop-client.js'
 
-type Block = { type: 'text'; text: string } |
-  { type: 'file'; mediaType: string; imageDetail: 'original'; data: { type: 'data'; data: string } }
+type Block =
+  | { type: 'text'; text: string }
+  | {
+      type: 'file'
+      mediaType: string
+      providerOptions: { openai: { imageDetail: 'original' } }
+      data: { type: 'data'; data: string }
+    }
 type Result = { content: Block[] }
 export interface ChatlunaConfig {
   mode?: ComputerMode
@@ -169,7 +175,11 @@ export class DesktopCell {
       if (!filesLeft || size > imageLeft) throw new Error('cell image limit reached')
       filesLeft--
       imageLeft -= size
-      content.push({ type: 'file', mediaType, imageDetail: 'original', data: { type: 'data', data } })
+      content.push({
+        type: 'file', mediaType,
+        providerOptions: { openai: { imageDetail: 'original' } },
+        data: { type: 'data', data },
+      })
     }
     const invoke = async (method: string, [ref, arg, owner]: unknown[]) => {
       check()

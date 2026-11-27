@@ -75,7 +75,7 @@ ctx.plugin(computerUse)
 
 ChatLuna 注册一个 `computer_run({code})`。宿主在注册时选择模式，回合内复用同一 JS 环境和客户端。
 
-两种模式均返回原始像素尺寸的截图，文件块固定携带 `imageDetail: 'original'`。宿主的 `@chatluna/provider-aisdk` 需要支持此字段，才能在 OpenAI 兼容 Chat 和 OpenAI Responses 请求中显式指定原图精度。普通聊天图片沿用原设置。
+窗口和桌面模式都返回原始像素尺寸的截图。每张截图通过 ChatLuna 文件字段 `providerOptions.openai.imageDetail: 'original'` 请求原图精度，由 ChatLuna 的模型适配器将该要求写入请求。此设置只作用于 `computer_run` 返回的图片。
 
 - **窗口（默认）**：从 `await computer.apps()` 按名称或 ID 匹配目标，直接使用 `app.windows` 中对应的窗口。如果该应用尚无窗口，调用一次 `await app.launch()`，刷新应用目录，再按同一 ID 取回窗口。后台窗口用 `await win.activate()` 激活；`await win.observe()` 自动返回窗口截图。
 - **全桌面**：宿主使用 `ctx.plugin(computerUse, { mode: 'desktop' })` 开启。模型从 `desktop.get_screenshot()` 取整屏图，用 `nodeRepl.emitImage` 展示，按图上的像素发送键鼠操作。适合从桌面图标、任务栏或开始菜单操作多个应用。桌面动作之后可在同次调用中取图并展示。
