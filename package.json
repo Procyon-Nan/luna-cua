@@ -1,5 +1,14 @@
 {
   "name": "luna-cua-workspace",
   "private": true,
-  "workspaces": ["packages/*"]
+  "version": "0.1.0",
+  "scripts": {
+    "release:version": "node scripts/release-version.mjs bump"
+  },
+  "workspaces": [
+    "packages/*"
+  ],
+  "devDependencies": {
+    "semver": "7.7.3"
+  }
 }

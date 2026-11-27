@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import { realpathSync } from 'node:fs'
 import { dirname, join, isAbsolute, relative, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { parseArgs } from 'node:util'
 import { Session, findHelperPath, resolveHelperPath } from '@lunacua/core'
 
 assert.equal(process.platform + '-' + process.arch, 'win32-x64')
@@ -20,6 +21,14 @@ try {
   assert.equal(caps.platform, 'windows')
   assert.ok(caps.observedActions && caps.desktopLease)
   console.log('PASS: installed helper handshake; windows enumerated:', (await session.listWindows()).length)
+  if (!parseArgs({ options: { 'handshake-only': { type: 'boolean' } } }).values['handshake-only']) {
+    await checkOverlay(session)
+  }
+} finally {
+  await session.dispose()
+}
+
+async function checkOverlay(session) {
   await session.start('installed-package-probe')
   const started = await session.startOverlay()
   assert.equal(started.overlay, true)
@@ -27,8 +36,6 @@ try {
   assert.equal((await session.stopOverlay()).overlay, false)
   assert.throws(() => process.kill(started.pid, 0), { code: 'ESRCH' })
   console.log('PASS: installed helper started its overlay and reaped the child')
-} finally {
-  await session.dispose()
 }
 
 process.env.LUNA_HELPER_BIN = join(dirname(helper), 'nonexistent-probe-helper.exe')

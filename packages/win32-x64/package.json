@@ -1,6 +1,7 @@
 {
   "name": "@lunacua/win32-x64",
   "version": "0.1.0",
+  "repository": { "type": "git", "url": "git+https://github.com/Procyon-Nan/luna-cua.git", "directory": "packages/win32-x64" },
   "description": "Windows x64 native executables for luna-cua",
   "license": "MIT",
   "os": ["win32"],

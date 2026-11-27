@@ -31,6 +31,7 @@ luna-cua 是面向本机桌面操作的 TypeScript SDK 和 Rust 执行器。Chat
 
 ```text
 luna-cua/
+├── .github/workflows/release.yml # main 版本更新后的构建、npm 发布和安装验收
 ├── crates/                      # Cargo 工作区
 │   ├── lunacua-native/          # Windows 窗口、UI 自动化、输入、截图、策略和覆盖层实现
 │   │   ├── src/win/             # Win32 后端；overlay/ 包含渲染、客户端和消息协议
@@ -46,7 +47,7 @@ luna-cua/
 │   │   ├── scripts/             # 发布前清理编译输出并复制许可证
 │   │   └── test/                # SDK 和 ChatLuna 适配器测试、协议夹具
 │   └── win32-x64/               # Windows 平台包；scripts/prepack.mjs 构建并收集可执行文件
-├── scripts/                     # 安装验收、窗口点击、跨窗口操作探针与 Windows 登记表测试窗口
+├── scripts/                     # 版本更新、CI 构建与发布、安装和交互式桌面验收
 ├── tools/re/                    # PE 文件与反汇编研究工具
 ├── doc/
 │   ├── 01-reference/            # 参考实现的研究记录

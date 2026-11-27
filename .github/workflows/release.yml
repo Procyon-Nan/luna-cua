@@ -1,0 +1,112 @@
+name: Publish npm packages
+on:
+  push:
+    branches: [main]
+    paths:
+      - packages/core/package.json
+      - packages/win32-x64/package.json
+      - Cargo.toml
+
+permissions:
+  contents: read
+concurrency:
+  group: npm-release
+  queue: max
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 40
+    outputs:
+      release: ${{ steps.version.outputs.release }}
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24.15.0
+          package-manager-cache: false
+      - run: npm ci --ignore-scripts
+      - id: version
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: node scripts/release-version.mjs detect $env:BEFORE
+      - name: Fetch pinned ChatLuna build dependencies
+        if: steps.version.outputs.release == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ChatLunaLab/boilerplate
+          ref: 367c78ea58b10a94dc54a534da668b9272751e4e
+          token: ${{ secrets.CHATLUNA_VENDOR_TOKEN }}
+          path: tmp/host
+          sparse-checkout: vendor
+          persist-credentials: false
+      - name: Test and pack
+        if: steps.version.outputs.release == 'true'
+        env:
+          RUSTUP_TOOLCHAIN: 1.87.0
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          ./scripts/ci-host.ps1 tmp/host/vendor
+          npm run typecheck --workspace @lunacua/core
+          npm test --workspace @lunacua/core
+          rustup toolchain install 1.87.0 --profile minimal --component rust-docs
+          cargo test --locked --workspace
+          New-Item -ItemType Directory -Force dist | Out-Null
+          npm pack --workspace @lunacua/win32-x64 --pack-destination dist
+          npm pack --workspace @lunacua/core --pack-destination dist
+          ./scripts/ci-install-check.ps1 -Version $env:VERSION -TarballDirectory dist
+      - if: steps.version.outputs.release == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: npm-packages
+          path: dist/*.tgz
+          if-no-files-found: error
+          overwrite: true
+
+  publish:
+    needs: build
+    if: needs.build.outputs.release == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24.15.0
+          package-manager-cache: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: npm-packages
+          path: dist
+      - env:
+          VERSION: ${{ needs.build.outputs.version }}
+          TAG: ${{ needs.build.outputs.tag }}
+        run: node scripts/ci-publish.mjs dist "$VERSION" "$TAG"
+
+  verify:
+    needs: [build, publish]
+    runs-on: windows-2022
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24.15.0
+          package-manager-cache: false
+      - env:
+          VERSION: ${{ needs.build.outputs.version }}
+        run: ./scripts/ci-install-check.ps1 -Version $env:VERSION

@@ -2,6 +2,8 @@
 
 ## 2026-11-28 version:0.1.0
 
+- pending: 新增统一版本更新命令和 GitHub Actions 发布流程。推送 main 的版本变更后，在 Windows 验证两个 npm 包，通过 OIDC 依次发布平台包和 SDK，并从公开 registry 验证安装与执行器握手。
+
 - pending: 两个 npm 包随附项目 MIT 许可证。Windows 平台包另附锁定依赖与 Rust 标准库的许可声明，并映射二进制中的本机源码路径；记录 npm 公开发布、安装验收和完整性核对流程。
 - pending: 独立 SDK 的 `computer_windows` 可启动应用，工具元数据改为写操作、串行执行并声明操作风险。
 

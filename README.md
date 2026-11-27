@@ -42,18 +42,13 @@ export function apply(ctx: Context) {
 npm ci
 ```
 
-编译 ChatLuna 适配器还需要 TypeScript 能从 `packages/core` 解析宿主的 `@chatluna/agent`、`@chatluna/schema`、`@chatluna/tool` 和 `cordis`。如果这些模块已在工作区中可解析，直接运行下一组检查。对于独立检出的仓库，可在 `npm ci` 后创建目录链接（将第一行换成实际路径）：
+编译和测试 ChatLuna 适配器需要模板分发的宿主包。已配置宿主依赖的开发环境可直接执行后续检查。对于干净检出，在 PowerShell 中从模板的 `vendor` 目录加载依赖；Cordis 由 `npm ci` 安装：
 
 ```powershell
-$hostModules = 'C:/path/to/chatluna/node_modules'
-New-Item -ItemType Directory -Force packages/core/node_modules/@chatluna | Out-Null
-foreach ($name in '@chatluna/agent', '@chatluna/schema', '@chatluna/tool', 'cordis') {
-  $source = (Resolve-Path (Join-Path $hostModules $name)).Path
-  New-Item -ItemType Junction -Path "packages/core/node_modules/$name" -Target $source | Out-Null
-}
+./scripts/ci-host.ps1 -VendorDirectory C:/path/to/boilerplate/vendor
 ```
 
-只使用构建好的 `@lunacua/core` SDK 时，宿主无需这些开发链接。运行以下命令检查 TypeScript、测试 SDK 并构建原生执行器：
+运行以下命令检查 TypeScript、测试 SDK 并构建原生执行器：
 
 ```powershell
 npm run typecheck --workspace @lunacua/core
@@ -89,29 +84,26 @@ npm install --ignore-scripts C:/path/to/packages/lunacua-win32-x64-0.1.0.tgz C:/
 | 1 | `@lunacua/win32-x64` | Windows x64 的 helper、覆盖层、包清单、项目许可证，以及 Cargo 依赖和 Rust 标准库声明 |
 | 2 | `@lunacua/core` | 独立 SDK 与 ChatLuna 适配器的 JavaScript、TypeScript 声明、包清单、SDK README 和项目许可证 |
 
-构建机的 Rust 工具链需要包含 `rust-docs` 组件，以提供标准库随附的许可声明。发布前确认两个包的版本一致，且 core 的可选依赖精确指向该版平台包。npm 账号需要 `@lunacua` 作用域的公开发布权限。根工作区为私有包；Rust 二进制随平台包交付。
+[发布工作流](.github/workflows/release.yml) 在推送到 `main` 时比较推送前后的版本。首次建立分支和版本未变的推送跳过发布；稳定版发布为 `latest`，预发布版（如 `0.2.0-beta.1`）发布为 `next`。
 
-从仓库根目录对**验收过的 tarball** 执行发布。以下为 0.1.0 的 PowerShell 示例，每一步成功后再执行下一步：
+### 首次配置
 
-```powershell
-$registry = 'https://registry.npmjs.org/'
-$platform = './target/npm/packages/lunacua-win32-x64-0.1.0.tgz'
-$core = './target/npm/packages/lunacua-core-0.1.0.tgz'
-npm whoami --registry=$registry
-npm publish $platform --access public --tag latest --registry=$registry --dry-run
-npm publish $core --access public --tag latest --registry=$registry --dry-run
+1. 分别进入 npm 上 [core](https://www.npmjs.com/package/@lunacua/core/access) 和 [win32-x64](https://www.npmjs.com/package/@lunacua/win32-x64/access) 的包设置，添加 **Trusted Publisher → GitHub Actions**。Owner 填 `Procyon-Nan`，Repository 填 `luna-cua`，Workflow filename 填 `release.yml`；Environment 留空，并允许直接发布（`npm publish`）。工作流使用 GitHub OIDC，不需要 npm token。
+2. 在 [仓库的 Actions secrets](https://github.com/Procyon-Nan/luna-cua/settings/secrets/actions) 创建 `CHATLUNA_VENDOR_TOKEN`。使用对 `ChatLunaLab/boilerplate` 有 **Contents: Read** 的细粒度 GitHub token；组织要求批准时，先完成批准。这个凭据只用于 Windows 构建作业读取指定提交的 `vendor/`。发布作业仅接收两个已验收的压缩包。
+
+### 更新版本
+
+在仓库根目录安装开发依赖后，传入要发布的新版本：
+
+```sh
+npm run release:version -- 0.1.1
 ```
 
-如果 `npm whoami` 返回 401，先运行 `npm login --registry=$registry`，使用有该作用域发布权限的账号登录。确认清单后发布平台包，用 `npm view` 核对 `dist.integrity` 与 `npm pack --json` 输出的 `integrity`，再发布核心包并做同样的核对：
+命令同步更新 npm 工作区与两个包的版本、core 对平台包的精确依赖、Cargo 工作区版本和两份锁文件。更新 [CHANGELOG](CHANGELOG.md)，提交并推送 `main` 即可，无需打 Git 标签或本地运行 `npm publish`。一次推送发布最终提交中的版本。
 
-```powershell
-npm publish $platform --access public --tag latest --registry=$registry
-npm view '@lunacua/win32-x64@0.1.0' dist.integrity --registry=$registry
-npm publish $core --access public --tag latest --registry=$registry
-npm view '@lunacua/core@0.1.0' dist.integrity --registry=$registry
-```
+Windows 构建作业执行类型检查、SDK 和 Rust 测试，并从打好的 tarball 验证安装与 helper 握手。独立的发布作业先发平台包，待公开 registry 返回与本地 tarball 一致的 SHA-512 后再发 core；最后一个 Windows 作业只从 npm 安装 core，验证它能自动装上平台包并启动执行器。
 
-最后在空的 Windows x64 npm 项目中运行 `npm install --include=optional @lunacua/core@0.1.0`，再运行安装验收脚本，验证平台包由 core 的可选依赖自动安装。
+如果 npm 已接受上传但版本仍在处理中，可在 GitHub Actions 对原运行选择 **Re-run failed jobs**。发布作业复用该次构建产物：已发布且校验值一致的包跳过，不一致时停止。
 
 ## 更多资料
 

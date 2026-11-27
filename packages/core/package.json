@@ -1,6 +1,7 @@
 {
   "name": "@lunacua/core",
   "version": "0.1.0",
+  "repository": { "type": "git", "url": "git+https://github.com/Procyon-Nan/luna-cua.git", "directory": "packages/core" },
   "description": "luna-cua computer-use transport and session client",
   "type": "module",
   "main": "./lib/index.js",
@@ -36,6 +37,7 @@
   "license": "MIT",
   "devDependencies": {
     "@types/node": "^22.10.2",
+    "cordis": "4.0.0-rc.12",
     "tsx": "^4.23.15",
     "typescript": "^5.7.2"
   },
