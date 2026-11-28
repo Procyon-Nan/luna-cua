@@ -1,6 +1,6 @@
 {
   "name": "@lunacua/core",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/Procyon-Nan/luna-cua.git",
@@ -45,7 +45,7 @@
     "typescript": "^5.7.2"
   },
   "optionalDependencies": {
-    "@lunacua/win32-x64": "0.2.0"
+    "@lunacua/win32-x64": "0.2.1"
   },
   "dependencies": {
     "@jitl/quickjs-wasmfile-release-sync": "0.32.0",

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { resolve } from 'node:path'
 import { setTimeout } from 'node:timers/promises'
 
 const registry = 'https://registry.npmjs.org'
@@ -23,7 +23,7 @@ async function integrity(name) {
 
 for (const part of ['win32-x64', 'core']) {
   const name = '@lunacua/' + part
-  const file = join(dir, 'lunacua-' + part + '-' + version + '.tgz')
+  const file = resolve(dir, 'lunacua-' + part + '-' + version + '.tgz')
   const expected = 'sha512-' + createHash('sha512').update(readFileSync(file)).digest('base64')
   let actual = await integrity(name)
   if (!actual) {

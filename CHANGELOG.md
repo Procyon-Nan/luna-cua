@@ -1,9 +1,13 @@
 # CHANGELOG
 
+## 2026-11-28 version:0.2.1
+
+- pending: 自动发布时向 npm 传入本地 tarball 的绝对路径，避免相对路径被解析为 GitHub 仓库名。
+
 ## 2026-11-28 version:0.2.0
 
-- pending: 移除 `@lunacua/core/chatluna`；独立的 `@lunacua/core/runtime` 提供窗口和桌面脚本执行，返回文本与原始图片，由宿主管理授权、回合和展示。ChatLuna 用户改由 LivingFairy 注册工具。
-- pending: SDK 的安装、构建、测试与发布只使用公开依赖；移除 CI 的私有模板检出和访问凭据，发布前后均用安装包的 QuickJS 运行时只读枚举窗口。
+- 1538f08: 移除 `@lunacua/core/chatluna`；独立的 `@lunacua/core/runtime` 提供窗口和桌面脚本执行，返回文本与原始图片，由宿主管理授权、回合和展示。ChatLuna 用户改由 LivingFairy 注册工具。
+- 1538f08: SDK 的安装、构建、测试与发布只使用公开依赖；移除 CI 的私有模板检出和访问凭据，发布前后均用安装包的 QuickJS 运行时只读枚举窗口。
 
 ## 2026-11-28 version:0.1.0
 
