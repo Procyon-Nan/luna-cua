@@ -66,14 +66,22 @@ impl Turn {
     }
 
     pub fn touch(&mut self) -> bool {
+        self.touch_at(Instant::now())
+    }
+
+    fn touch_at(&mut self, now: Instant) -> bool {
         let Some(t) = &mut self.0 else { return false };
-        if t.last_action.elapsed() >= TURN_IDLE { return false; }
-        t.last_action = Instant::now();
+        if now.duration_since(t.last_action) >= TURN_IDLE { return false; }
+        t.last_action = now;
         true
     }
 
     pub fn idle_remaining(&self) -> Option<Duration> {
-        self.0.as_ref().map(|t| TURN_IDLE.saturating_sub(t.last_action.elapsed()))
+        self.idle_remaining_at(Instant::now())
+    }
+
+    fn idle_remaining_at(&self, now: Instant) -> Option<Duration> {
+        self.0.as_ref().map(|t| TURN_IDLE.saturating_sub(now.duration_since(t.last_action)))
     }
 }
 
@@ -261,9 +269,10 @@ mod tests {
         assert!(turn.is_active());
         assert_eq!(turn.id(), Some("t1"));
         assert!(turn.touch());
-        turn.0.as_mut().unwrap().last_action -= TURN_IDLE;
-        assert!(!turn.touch());
-        assert_eq!(turn.idle_remaining(), Some(Duration::ZERO));
+        let deadline = turn.0.as_ref().unwrap().last_action + TURN_IDLE;
+        assert_eq!(turn.idle_remaining_at(deadline - Duration::from_secs(1)), Some(Duration::from_secs(1)));
+        assert!(!turn.touch_at(deadline));
+        assert_eq!(turn.idle_remaining_at(deadline), Some(Duration::ZERO));
         assert!(turn.end());
         assert!(!turn.is_active());
     }
