@@ -6,7 +6,7 @@
 
 本草稿参考 `docs/skills/oai_sky_lib/windows/SKILL.md` 中关于观察、输入和核验的操作顺序。
 
-见 [../01-reference/sky-operating-protocol.md](../01-reference/sky-operating-protocol.md)。
+见 [../01-reference/codex-cua-operating-protocol.md](../01-reference/codex-cua-operating-protocol.md)。
 
 ## 放在哪
 

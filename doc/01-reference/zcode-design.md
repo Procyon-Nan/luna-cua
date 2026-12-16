@@ -62,7 +62,7 @@ UIA patterns → PostMessage(WM_*) → 前台 SendInput
 
 对照数据见 [luna-cua 的 Windows 实测记录](../04-platform/windows-native.md)。
 
-**这条路线是 ZCode 独有的。** Sky 的 Windows helper 导入表里既没有 `PostMessageW` 也没有 `SendMessageW`，输入只有 `SendInput` 一条通道（见 [sky-helper-internals.md](sky-helper-internals.md) 第二节）。三家对比：
+**这条路线是 ZCode 独有的。** Sky 的 Windows helper 导入表里既没有 `PostMessageW` 也没有 `SendMessageW`，输入只有 `SendInput` 一条通道（见 [codex-cua-helper-rust.md](codex-cua-helper-rust.md) 导入表一节）。三家对比：
 
 | | 输入通道 |
 |---|---|

@@ -52,7 +52,7 @@
 
 显示器捕获后按边界裁剪与按窗口捕获是两条路径。本次 `CreateForWindow` 探针在遮挡时仍返回窗口帧。
 
-Sky 的完整截图链路（二进制取证，见 [../01-reference/sky-helper-internals.md](../01-reference/sky-helper-internals.md) 第 2.4 节）：
+Sky 的完整截图链路（二进制取证，见 [../01-reference/codex-cua-helper-rust.md](../01-reference/codex-cua-helper-rust.md) 截图与帧缓存一节）：
 
 ```
 MonitorFromWindow → GetMonitorInfoW → CreateForMonitor
@@ -173,7 +173,7 @@ Program Manager
 Taskbar
 ```
 
-Sky 内置的名单（二进制取证，见 [../01-reference/sky-helper-internals.md](../01-reference/sky-helper-internals.md) 第三节）与上面高度重合，但多两条：
+Sky 内置的名单（二进制取证，见 [../01-reference/codex-cua-helper-rust.md](../01-reference/codex-cua-helper-rust.md) 窗口过滤一节）与上面高度重合，但多两条：
 
 ```
 Windows.UI.Core.CoreWindow
@@ -234,7 +234,7 @@ clip_formats = Bitmap, Bitmap, Rich Text Format, System.String, UnicodeText, Tex
 1. 剪贴板是**延迟渲染**的：读取仍依赖数据提供方。提供方退出前，应将待恢复的格式具体化或复制到本进程
 2. `CF_HDROP`、私有格式复制成本高
 3. 被别的进程打开时 `OpenClipboard` 失败要重试
-4. Sky 的做法是「先写 → 读回校验 → Ctrl+V」。二进制取证确认了完整链路：`OpenClipboard` + `EmptyClipboard` + `GlobalAlloc` + `GlobalLock` + `SetClipboardData`，然后用 `GetClipboardData` 读回比对，不匹配报 `clipboard did not contain requested text after setting it`，匹配才发 `CTRLV`。见 [../01-reference/sky-helper-internals.md](../01-reference/sky-helper-internals.md) 第 2.6 节。
+4. Sky 的做法是「先写 → 读回校验 → Ctrl+V」。二进制取证确认了完整链路：`OpenClipboard` + `EmptyClipboard` + `GlobalAlloc` + `GlobalLock` + `SetClipboardData`，然后用 `GetClipboardData` 读回比对，不匹配报 `clipboard did not contain requested text after setting it`，匹配才发 `CTRLV`。见 [../01-reference/codex-cua-helper-rust.md](../01-reference/codex-cua-helper-rust.md) 输入与剪贴板一节。
 5. 写入到恢复之间，其他进程可以读到临时内容
 6. 恢复前校验 `GetClipboardSequenceNumber` 未变，变了就放弃恢复
 

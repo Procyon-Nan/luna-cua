@@ -17,7 +17,7 @@
 | `get_window_state` 严格形状校验 | **建** | 校验 `accessibility.tree` 必须是 string，这个做法对 |
 | `get_window_state` 默认值（text:false, screenshot:true） | **改** | 反转为 `tree:true, screenshot:false`。桌宠的主要成本是 token，图默认不要 |
 | `get_window_state` 主动 `emitImage` | **舍** | 有副作用的 getter。展示归 LivingFairy |
-| `click` / `click_element` 两个 RPC | **改** | 合并成一个动作，按 target 类型路由。对外不暴露「坐标点击 vs 元素点击是两个 RPC」。**注意 Sky 的 `click_element` 也走 `SendInput`**（二进制里 `InvokePattern` 出现 0 次，元素只用来取 BoundingRectangle），所以它同样抢焦点。我们要在此基础上加 `InvokePattern` 一级，见 [sky-helper-internals](../01-reference/sky-helper-internals.md) 第 9.2 节 |
+| `click` / `click_element` 两个 RPC | **改** | 合并成一个动作，按 target 类型路由。对外不暴露「坐标点击 vs 元素点击是两个 RPC」。**注意 Sky 的 `click_element` 也走 `SendInput`**（二进制里 `InvokePattern` 出现 0 次，元素只用来取 BoundingRectangle），所以它同样抢焦点。我们要在此基础上加 `InvokePattern` 一级，见 [codex-cua-helper-rust](../01-reference/codex-cua-helper-rust.md) 元素校验一节 |
 | `scroll`（`x/y` 必填 + 像素增量） | **改** | 方向 + 量为主。`WM_MOUSEWHEEL` 后台在 10 个场景全失败，像素增量对后台通道更不友好 |
 | `drag`（单段 from/to） | **建** | 加 `durationMs`，不需要 `drag_handle` 状态机 |
 | `press_key`（`+` 分隔 chord） | **改** | `key + modifiers` 为主，chord 字符串兼容 |
@@ -29,7 +29,7 @@
 | `start/stop_audio_recording` | **建** | WASAPI loopback，不需要麦克风权限（录的是渲染混音）。输出 24 kHz / 16 位 / 双声道 WAV，`silent` 标记端点无播放的情况。工具层给 `dangerous` 风险级 |
 | 截图会话缓存 + `FrameArrived` 订阅 | **建** | Sky 的 `captureCachedSessionCount` / `lastCaptureInvalidationReason` / `computer-use cached capture session failed` 证明它按会话缓存而非每次新建 WGC 会话。WGC 首帧 1~2s，不缓存则每次观察都等 |
 | 坐标输入前 `WindowFromPoint` 校验 | **建** | Sky 的 `(<x>, <y>) is over <app>, not target window <app>`。这是「显示位置 = 投递位置」唯一的运行时保证 |
-| 元素三重校验（runtime ID / 进程 / 父节点） | **建** | 见 [sky-helper-internals](../01-reference/sky-helper-internals.md) 第九节。补上 `observationId` 校验 |
+| 元素三重校验（runtime ID / 进程 / 父节点） | **建** | 见 [codex-cua-helper-rust](../01-reference/codex-cua-helper-rust.md) 元素校验一节。补上 `observationId` 校验 |
 | 诊断字段集 | **建（子集）** | 取 `rootHwnd` / `inputHwnd` / `snapshotRevision` / `accessibilityRevision` / `lastCaptureInvalidationReason`，其余字段需要时再加 |
 | `diagnostic_state` 作为正式方法 | **改** | 不对外暴露成工具，作为 helper 内部诊断，插件侧仅在日志里用 |
 
@@ -102,7 +102,7 @@
 |---|---|
 | 回执三态（sent / possibly_sent / not_sent） | **建**。这是「模型能否自己判断该不该重试」的唯一可靠依据 |
 | 多会话彩色光标 | **建**，做成 `Presenter` 的参考实现 |
-| 输入三级阶梯（UIA → PostMessage → SendInput） | **建**。这是 ZCode 的设计；所检查的 Sky helper 导入表含 `SendInput`，未查到 `PostMessage`。见[导入表分析](../01-reference/sky-helper-internals.md)第二节。 |
+| 输入三级阶梯（UIA → PostMessage → SendInput） | **建**。这是 ZCode 的设计；所检查的 Sky helper 导入表含 `SendInput`，未查到 `PostMessage`。见[导入表分析](../01-reference/codex-cua-helper-rust.md)导入表一节。 |
 | 命名管道 + bearer token + PID 复核 | **暂不**。stdio + 父进程 pid 监视够用，后续按需 |
 | AX 树字符预算（而非节点数） | **建** |
 | `state_id + node_id + index` 三件套 | **建**，映射为我们的 `observationId + elementId` |

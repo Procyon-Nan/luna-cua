@@ -208,7 +208,7 @@ D2D 上下文**不能**调 `EndDraw`——这一帧要用 `surface.EndDraw` 收�
 **证据**（本项目从二进制读出）：
 
 - Sky 有 `user input monitor unavailable; guarded input cannot continue`
-- 参考诊断与已知元素集合未建立时的拒绝分支对应，见[参考记录](../01-reference/sky-helper-internals.md)。
+- 参考诊断与已知元素集合未建立时的拒绝分支对应，见[参考记录](../01-reference/codex-cua-helper-rust.md)。
 
 **验收条件**：监控状态不可用时，停止发送依赖该状态的输入，记录原因。
 

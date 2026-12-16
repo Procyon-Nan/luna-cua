@@ -56,7 +56,7 @@
 | 回执四轴（`dispatch` × `effect` × `route` × `evidence`） | 分别记录输入投递、界面效果、执行方式与证据 |
 | 派发点产生展示事件 | L2 在投递时通过同一条 stdio 连接发出事件 |
 | 用字符串编码窗口 ID | `JSON.stringify` 无法直接序列化 `bigint` |
-| `elementId` 绑定观察 | Windows helper 校验 runtime ID、进程和父节点；滚动后，同一控件可对应不同数据行。观察 ID 提供检查引用是否过期的依据。见[元素索引校验](../01-reference/sky-helper-internals.md)第九节。 |
+| `elementId` 绑定观察 | Windows helper 校验 runtime ID、进程和父节点；滚动后，同一控件可对应不同数据行。观察 ID 提供检查引用是否过期的依据。见[元素索引校验](../01-reference/codex-cua-helper-rust.md)元素校验一节。 |
 | `backgroundInput: false` | 调用方可在输入前读取前台要求 |
 | `helperGeneration` 绑定元素注册表 | 进程重启后使历史引用失效 |
 | 按需启动 helper | 由启动者管理进程生命周期 |

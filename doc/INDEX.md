@@ -6,12 +6,14 @@
 
 | 文档 | 内容 |
 |---|---|
-| [sky-architecture.md](01-reference/sky-architecture.md) | 宿主、客户端与原生 helper 的职责 |
-| [sky-anatomy.md](01-reference/sky-anatomy.md) | 包结构、四种 client、helper 模块清单、能力与工作量 |
-| [sky-helper-internals.md](01-reference/sky-helper-internals.md) | 二进制逆向：导入表、反汇编还原的树压缩规则、输入路径、元素校验、界面改动检测、光标管理器 |
-| [sky-api-surface.md](01-reference/sky-api-surface.md) | 四种 client 的完整方法清单、三种定位模型、跨调用状态依赖、文档与实现的冲突 |
-| [sky-operating-protocol.md](01-reference/sky-operating-protocol.md) | SKILL.md 里的操作顺序：观察、目标选择、恢复、重试策略 |
-| [sky-overlay.md](01-reference/sky-overlay.md) | 光标、边框与状态条的绘制方式 |
+| [codex-cua-architecture.md](01-reference/codex-cua-architecture.md) | 当前 Codex App 通用 CU 包结构、unified `cua_repl` 宿主集成、功能门控、审批桥与源码还原位置 |
+| [codex-cua-api.md](01-reference/codex-cua-api.md) | `@oai/sky`、`@oai/cua`、`@oai/cua-repl` 全量 API、源码还原、平台绑定与文档冲突 |
+| [codex-cua-browser.md](01-reference/codex-cua-browser.md) | `@oai/browser-desktop` 浏览器运行时、Chrome 扩展/IAB/MCP Apps/CDP 后端、AX/Playwright、能力与安全 |
+| [codex-cua-operating-protocol.md](01-reference/codex-cua-operating-protocol.md) | 当前模型操作协议：观察/动作循环、恢复、安全边界、确认政策与浏览器/音频纪律 |
+| [codex-cua-helper-rust.md](01-reference/codex-cua-helper-rust.md) | Rust helper 0.8.6 逆向：依赖、协议、WGC/UIA、树压缩阈值、输入中断、URL 策略、审批与音频；附原工程目录级可读源码重建 |
+| [codex-cua-helper-swift.md](01-reference/codex-cua-helper-swift.md) | Swift helper 0.8.6 逆向：Windows 3 协议、分页 AX、Office 粘贴状态机、后台输入、Appshot；附原工程目录级可读源码重建 |
+| [codex-cua-overlay.md](01-reference/codex-cua-overlay.md) | Rust/Swift 覆盖层、虚拟光标、系统光标管理器与 Appshot 呈现 |
+| [skydive-macos-analysis.md](01-reference/skydive-macos-analysis.md) | Skydive macOS 客户端拆解：包结构、宿主集成、WebRTC 双工、协议事件、命令 DSL、安全与持久化 |
 | [zcode-design.md](01-reference/zcode-design.md) | 回执三态、多会话光标、Windows 输入三级阶梯、已记录的输入限制 |
 | [cua-driver.md](01-reference/cua-driver.md) | 开源执行器的接口契约与平台约束 |
 
@@ -32,7 +34,7 @@
 
 | 文档 | 内容 |
 |---|---|
-| [sky-transport.md](03-protocol/sky-transport.md) | Sky 的两套传输、帧格式、消息信封、方法全集、回合语义、审批、中断、超时 |
+| [codex-cua-transport.md](03-protocol/codex-cua-transport.md) | cua_repl/Node REPL、native pipe、helper NDJSON、审批/回合、浏览器服务与 access/auth 管道协议 |
 | [lunacua-protocol.md](03-protocol/lunacua-protocol.md) | luna-cua 自己的协议：统一的 u32 LE 帧、JSON-RPC 2.0、错误码、进程契约 |
 
 ## 04-platform — 平台实现

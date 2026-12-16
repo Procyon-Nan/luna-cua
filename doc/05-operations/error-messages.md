@@ -40,7 +40,7 @@ user input was detected in this window; call get_window_state before continuing
 user input monitor unavailable; guarded input cannot continue
 ```
 
-第一行表示当前窗口出现上次观察集合以外的元素，处理方式是重新观察。第二行表示已知集合尚未建立（内部哨兵值 `-1`），执行器拒绝输入。见[界面改动检测分析](../01-reference/sky-helper-internals.md)。
+第一行表示当前窗口出现上次观察集合以外的元素，处理方式是重新观察。第二行表示已知集合尚未建立（内部哨兵值 `-1`），执行器拒绝输入。见[用户输入与中断分析](../01-reference/codex-cua-helper-rust.md)。
 
 ## 窗口状态异常
 

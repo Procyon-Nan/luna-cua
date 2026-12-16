@@ -106,7 +106,7 @@ Swift helper 的字符串包含 `stdin line exceeded 1 MiB`、`stdout queue exce
 | 是否校验 | 校验元素身份（runtime ID / 进程 / 父节点） | 未知即抛错 |
 | 跨 state 复用 | 控件被复用后，相同身份可以对应另一行内容 | 过期观察返回错误 |
 
-**更正**：本文此前写「Sky 的 `element_index` 不校验，树一变就静默点错」。取证后确认 helper 内部有完整的三重校验（见 [../01-reference/sky-helper-internals.md](../01-reference/sky-helper-internals.md) 第九节），失效时会硬失败并给出明确文案。
+**更正**：本文此前写「Sky 的 `element_index` 不校验，树一变就静默点错」。取证后确认 helper 内部有完整的三重校验（见 [../01-reference/codex-cua-helper-rust.md](../01-reference/codex-cua-helper-rust.md) 元素校验一节），失效时会硬失败并给出明确文案。
 
 三项校验检查元素身份。列表滚动可让同一按钮对应不同数据行，运行时 ID 和父节点却保持不变；此时需要刷新观察以确认内容。
 

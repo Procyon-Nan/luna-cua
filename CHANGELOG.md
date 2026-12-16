@@ -1,7 +1,11 @@
 # CHANGELOG
 
-## 2026-11-28 version:0.2.1
+## 2026-12-16 version:0.2.1
 
+- pending: 以当前 Codex App `26.1212.4238.0` 的 `@oai/sky@0.8.6`、`@oai/cua@0.2.9`、`@oai/browser-desktop@0.1.1` 及 Rust/Swift helper 二进制为准，重写通用 CU 包架构、API、浏览器、helper、操作协议、覆盖层与传输协议分析文档，删除基于旧版 `0.7.17` 的 `sky-*` 文档并更新全部引用。
+- pending: 记录当前 JS 包、宿主主进程 bundle 与 `node_repl.exe` 内嵌内核的源码还原位置、`nodeRepl` 基础与信任扩展接口及内嵌消息类型。
+- pending: 按原工程目录结构重建 Rust/Swift helper 可读等价源码树（`tmp/codex-cu/reconstructed-src/rust-helper` 32 个源文件、`swift-helper` 26 个源文件），附 RVA/字符串证据索引与未决点标注。
+- pending: 记录 Skydive macOS 客户端的包结构、宿主集成、WebRTC 双工协议、命令 DSL、安全与持久化分析报告。
 - pending: 回合空闲超时测试改用向前推进的时间点验证五分钟边界，修复 Windows CI 中倒减单调时钟导致的下溢。
 - pending: 自动发布时向 npm 传入本地 tarball 的绝对路径，避免相对路径被解析为 GitHub 仓库名。
 

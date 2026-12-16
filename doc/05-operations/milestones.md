@@ -94,7 +94,7 @@ SendInput (需激活窗口)
 
 ### M6：界面改动检测
 
-**Sky 的实现路线**（反汇编确证，见 [../01-reference/sky-helper-internals.md](../01-reference/sky-helper-internals.md) 第 2.2 节）：将当前元素与上次观察的已知集合比较。
+**Sky 的实现路线**（反汇编确证，见 [../01-reference/codex-cua-helper-rust.md](../01-reference/codex-cua-helper-rust.md) 用户输入与中断一节）：将当前元素与上次观察的已知集合比较。
 
 ```
 get_window_state
