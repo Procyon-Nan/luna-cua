@@ -1,10 +1,13 @@
 import { randomUUID } from 'node:crypto'
+import timers from 'node:timers/promises'
 import { resolveHelperPath } from '../locate.js'
 import { ActionFailure, Session } from '../session.js'
-import type { CursorStyle, DispatchEvent, Observation, Receipt, Screenshot } from '../types.js'
+import type { CursorStyle, Dispatched, DispatchEvent, Observation, Receipt, Screenshot } from '../types.js'
 import type { DesktopWindow, ViewOptions, WindowView } from '../window.js'
 import { ComputerKernel, type ComputerMode } from './kernel.js'
 import { DesktopClient } from './desktop-client.js'
+
+const OBSERVATION_DELAY_MS = 100
 
 export type CellBlock =
   | { type: 'text'; text: string }
@@ -54,6 +57,7 @@ export class DesktopCell {
   private readonly windows = new Map<string, DesktopWindow>()
   private readonly views = new Map<string, WindowView>()
   private apps = new Set<string>()
+  private observeAfter = 0
   // Only a verified action or the app we just launched can replace the focus baseline.
   private foreground?: string | null
   private launchedExecutable?: string
@@ -108,6 +112,14 @@ export class DesktopCell {
 
   get isClosed() { return this.kernel.isClosed || !this.session.alive }
 
+  private async waitForObservation(signal: AbortSignal) {
+    for (;;) {
+      const remaining = this.observeAfter - performance.now()
+      if (remaining <= 0) return
+      await timers.setTimeout(Math.ceil(remaining), undefined, { signal })
+    }
+  }
+
   private foregroundForInput() {
     if (!this.writes) throw new Error('desktop writes are disabled')
     if (typeof this.foreground !== 'string') throw new Error('foreground changed, unavailable, or input stopped; this turn can only read back')
@@ -148,7 +160,9 @@ export class DesktopCell {
     const content: CellBlock[] = []
     const receipts: string[] = []
     let lastReceipt = '', repetitions = 0
-    const record = (message: string) => {
+    const recordAction = (dispatched: Dispatched, message: string) => {
+      // A lost acknowledgement can still mean the UI changed.
+      if (dispatched !== 'not_sent') this.observeAfter = performance.now() + OBSERVATION_DELAY_MS
       if (lastReceipt === message) receipts[receipts.length - 1] = message + ' × ' + ++repetitions
       else { receipts.push(message); lastReceipt = message; repetitions = 1 }
     }
@@ -175,6 +189,7 @@ export class DesktopCell {
       content.push({ type: 'image', mediaType, data })
     }
     const invoke = async (method: string, [ref, arg, owner]: unknown[]) => {
+      if (method === 'desktopObserve' || method === 'observe') await this.waitForObservation(signal)
       check()
       const keyboard = method === 'type' || method === 'press'
       try {
@@ -187,7 +202,7 @@ export class DesktopCell {
           if (!this.writes) throw new Error('desktop writes are disabled')
           inputInFlight = 'desktop ' + ref
           await this.desktop.input(ref, arg, typeof owner === 'string' ? owner : undefined)
-          record(inputInFlight + ': sent')
+          recordAction('sent', inputInFlight + ': sent')
           return null
         }
         if (method === 'apps') {
@@ -213,7 +228,7 @@ export class DesktopCell {
           const receipt = await this.session.launchApp(ref, this.foreground ?? null).catch(cause => { throw new ActionFailure(cause) })
           this.foreground ??= null
           this.launchedExecutable = receipt.executable?.toLowerCase()
-          record('launch: sent; ' + receipt.displayName)
+          recordAction('sent', 'launch: sent; ' + receipt.displayName)
           return receipt
         }
         if (typeof ref !== 'string') throw new Error('invalid desktop reference')
@@ -226,14 +241,14 @@ export class DesktopCell {
               // An old focused flag cannot authorize taking focus back from another window.
               this.updateWindows(await this.session.windowSnapshot())
               if (this.foregroundForInput() !== w.windowId) throw new Error('foreground changed; enumerate windows again')
-              record('already foreground: ' + w.windowId)
+              recordAction('not_sent', 'already foreground: ' + w.windowId)
               return null
             }
             this.launchedExecutable = undefined
             inputInFlight = 'activate'
             await w.activate(expected)
             this.foreground = w.windowId
-            record('activated: ' + w.windowId)
+            recordAction('sent', 'activated: ' + w.windowId)
             return null
           }
           const view = await w.observe(viewOptions(arg, this.cursorStyle))
@@ -259,11 +274,13 @@ export class DesktopCell {
         const receipt = await applyViewAction(view, method, arg)
         if (method === 'click') this.afterClick(receipt)
         else if (receipt.foregroundChanged || (keyboard && receipt.dispatched === 'possibly_sent')) this.foreground = null
-        record(method + ': ' + describeReceipt(receipt))
+        recordAction(receipt.dispatched, method + ': ' + describeReceipt(receipt))
         return receipt
       } catch (error) {
         if (method === 'desktopObserve' || (method === 'desktopInput' && owner === undefined)) await this.desktop?.cancelDrag()
-        if (error instanceof ActionFailure) record((inputInFlight ?? method) + ': ' + error.dispatched)
+        if (error instanceof ActionFailure) {
+          recordAction(error.dispatched, (inputInFlight ?? method) + ': ' + error.dispatched)
+        }
         const data = (error as { data?: { kind?: string } } | null)?.data
         if (data?.kind === 'foreground_changed' || data?.kind === 'keyboard_focus_changed' ||
             ((keyboard || method === 'click' || method === 'launch') &&
@@ -283,7 +300,7 @@ export class DesktopCell {
       // A failed cell must not leave the user's button held between tool calls.
       await this.desktop?.cancelDrag()
       // Preserve completed dispatch evidence even when a later line of JS fails.
-      if (inputInFlight) record(inputInFlight + ': possibly_sent; observe before further input')
+      if (inputInFlight) recordAction('possibly_sent', inputInFlight + ': possibly_sent; observe before further input')
       if (!receipts.length) throw error
       throw new Error(String(error) + '\n' + receipts.join('\n'), { cause: error })
     }

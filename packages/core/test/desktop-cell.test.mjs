@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import timers from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { DesktopCell } from '../lib/runtime/index.js'
 import { Session } from '../lib/session.js'
@@ -30,6 +31,35 @@ test('desktop mode exposes only the desktop client and clicks in screenshot pixe
   const launch = await run('var sent=await desktop.doubleClick({x:25,y:10}); if(sent!==undefined)throw Error("expected void"); await desktop.observe()')
   assert.equal(launch.content[1].type, 'image')
   assert.match(launch.content.at(-1).text, /desktop doubleClick: sent/)
+})
+
+test('observations wait only for the remaining interval after the latest input, even across runs', async t => {
+  let now = 0
+  const waits = []
+  t.mock.method(performance, 'now', () => now)
+  t.mock.method(timers, 'setTimeout', async ms => { waits.push(ms); now += ms })
+  const desktop = await start({ mode: 'desktop' }, { FIXTURE_PARTIAL_CLICK: '1' }).cell
+  t.after(() => desktop.close())
+  const run = code => desktop.run(code, signal)
+  await run('await desktop.observe(); await desktop.press("Tab")')
+  now += 20
+  await run('await desktop.type("text"); await desktop.drag([{x:1,y:1},{x:2,y:2}])')
+  assert.deepEqual(waits, [])
+  now += 35
+  await run('await desktop.observe(); await desktop.observe(); await desktop.press("Tab")')
+  now += 150
+  await run('await desktop.observe()')
+  assert.deepEqual(waits, [65])
+  await assert.rejects(run('await desktop.doubleClick({x:25,y:10})'), /possibly_sent/)
+  await run('await desktop.observe()')
+  assert.deepEqual(waits, [65, 100])
+
+  const window = await start().cell
+  t.after(() => window.close())
+  await window.run('var [w] = await computer.windows(); var v = await w.observe({tree:true})', signal)
+  await assert.rejects(window.run('v.type(42)', signal), /not_sent/)
+  await window.run('v = await w.observe({tree:true}); v.press("Tab"); await w.observe({tree:true,screenshot:false})', signal)
+  assert.deepEqual(waits, [65, 100, 100])
 })
 
 test('a rejected observation emits no partial caption and blocks input until the next observation', async t => {
