@@ -54,6 +54,7 @@ const setup = `
   const { parse, stringify } = JSON
   const { freeze, defineProperty } = Object
   const hostError = Error
+  let turn = 0
   function call(method, ref, args) {
     const reply = parse(send(method, ref, stringify(args)))
     if (reply.ok) return reply.result
@@ -87,9 +88,12 @@ const setup = `
     apps() {
       const list = call('apps', null, [])
       for (let i = 0; i < list.length; i++) {
-        const app = list[i], id = app.id
+        const app = list[i], id = app.id, created = turn
         for (let j = 0; j < app.windows.length; j++) app.windows[j] = window(app.windows[j])
-        list[i] = freeze({ ...app, launch: () => call('launch', id, []) })
+        list[i] = freeze({ ...app, launch() {
+          if (created !== turn) throw new hostError('application expired; enumerate again')
+          return call('launch', id, [])
+        } })
       }
       return list
     }
@@ -126,10 +130,12 @@ const setup = `
     },
     type: input('type'), press: input('press'), paste: input('paste'),
     dragHandle() {
+      const created = turn
       const id = String(++nextDrag)
       let state = 'idle'
       function step(method, expected, next) {
         return async point => {
+          if (created !== turn) throw new hostError('drag handle expired; create a new handle')
           if (state !== expected) throw new hostError('drag handle ' + method + ' is not available in state ' + state)
           state = next
           try { withDrag(id, () => call('desktopInput', method, [point, id])) }
@@ -142,9 +148,10 @@ const setup = `
   }) })
   defineProperty(globalThis, 'show', { value: write })
   `}
+  return () => { turn++ }
 })()
 `
-ctx.unwrapResult(ctx.evalCode(setup, 'computer-bootstrap.js')).dispose()
+const endTurn = ctx.unwrapResult(ctx.evalCode(setup, 'computer-bootstrap.js'))
 
 // QuickJS JS_EVAL_TYPE_GLOBAL | JS_EVAL_FLAG_ASYNC: await with persistent global bindings.
 const ASYNC_GLOBAL = 1 << 7
@@ -190,7 +197,11 @@ function run(source: string, scope: Scope) {
   }
 }
 
-port.on('message', (source: string) => {
+port.on('message', (source: string | null) => {
+  if (source === null) {
+    ctx.unwrapResult(ctx.callFunction(endTurn, ctx.undefined)).dispose()
+    return
+  }
   running = true
   try {
     const result = Scope.withScope(scope => run(source, scope))

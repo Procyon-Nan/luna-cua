@@ -16,6 +16,8 @@ export interface CellResult { content: CellBlock[] }
 
 export interface DesktopCellOptions {
   mode?: ComputerMode
+  /** Share JavaScript bindings across sequential turns of the same agent. */
+  environment?: DesktopEnvironment
   binaryPath?: string
   requestTimeoutMs?: number
   enableWrites?: boolean
@@ -53,7 +55,45 @@ function applyViewAction(view: WindowView, method: string, arg: unknown): Promis
   }
 }
 
+const reserve = Symbol('reserve')
+const detach = Symbol('detach')
+
+/** A single script heap. All desktop resources belong to the attached cell. */
+export class DesktopEnvironment {
+  private kernel?: ComputerKernel
+  private state: 'idle' | 'busy' | 'disposed' = 'idle'
+
+  constructor(readonly mode: ComputerMode) {}
+
+  get ready() { return !!this.kernel && !this.kernel.isClosed }
+
+  // Reserve before starting the helper, but create QuickJS only after policy checks.
+  [reserve](signal: AbortSignal) {
+    if (this.state !== 'idle') throw new Error('Computer environment is ' + this.state)
+    if (this.kernel?.isClosed) throw new Error('Computer environment is closed')
+    this.state = 'busy'
+    return async () => {
+      this.kernel ??= await ComputerKernel.create(signal, this.mode)
+      if (this.state === 'disposed' || this.kernel.isClosed) {
+        this.kernel.dispose()
+        throw new Error('Computer environment is closed')
+      }
+      return this.kernel
+    }
+  }
+
+  [detach]() {
+    if (this.state === 'busy') this.state = 'idle'
+  }
+
+  dispose() {
+    this.state = 'disposed'
+    this.kernel?.dispose()
+  }
+}
+
 export class DesktopCell {
+  private closing?: Promise<void>
   private readonly windows = new Map<string, DesktopWindow>()
   private readonly views = new Map<string, WindowView>()
   private apps = new Set<string>()
@@ -63,24 +103,29 @@ export class DesktopCell {
   private launchedExecutable?: string
 
   private constructor(private session: Session, private kernel: ComputerKernel,
-    private writes: boolean, private cursorStyle: CursorStyle, private desktop?: DesktopClient) {}
+    private writes: boolean, private cursorStyle: CursorStyle, private desktop?: DesktopClient,
+    private environment?: DesktopEnvironment) {}
 
   static open(config: DesktopCellOptions, turn: string, signal: AbortSignal) {
-    signal.throwIfAborted()
-    return this.start(new Session({ binaryPath: config.binaryPath ?? resolveHelperPath(),
-      parentPid: process.pid, requestTimeoutMs: config.requestTimeoutMs }), config, turn, signal)
+    return this.start(undefined, config, turn, signal)
   }
 
-  static async start(session: Session, config: DesktopCellOptions, turn: string, signal: AbortSignal) {
-    const cancel = () => { void session.dispose() }
-    signal.addEventListener('abort', cancel, { once: true })
+  static async start(session: Session | undefined, config: DesktopCellOptions, turn: string, signal: AbortSignal) {
+    const { environment } = config
+    const cancel = () => { void session?.dispose() }
+    let resume: (() => Promise<ComputerKernel>) | undefined
     let kernel: ComputerKernel | undefined
     try {
       signal.throwIfAborted()
+      const mode = config.mode ?? environment?.mode ?? 'window'
+      if (environment && mode !== environment.mode) throw new Error('Computer environment mode mismatch')
+      if (mode !== 'window' && mode !== 'desktop') throw new Error('invalid computer mode: ' + mode)
+      resume = environment?.[reserve](signal)
+      session ??= new Session({ binaryPath: config.binaryPath ?? resolveHelperPath(),
+        parentPid: process.pid, requestTimeoutMs: config.requestTimeoutMs })
+      signal.addEventListener('abort', cancel, { once: true })
       if (config.onDispatch) session.onDispatch(config.onDispatch)
       session.onState(phase => { if (phase === 'expired' || phase === 'interrupted') config.onStop?.(phase) })
-      const mode = config.mode ?? 'window'
-      if (mode !== 'window' && mode !== 'desktop') throw new Error('invalid computer mode: ' + mode)
       const caps = await session.capabilities()
       if (!caps.desktopLease) throw new Error('script runtime requires desktopLease support')
       const required = mode === 'desktop' ? 'desktopScreenshotPixels' : 'observedActions'
@@ -97,20 +142,21 @@ export class DesktopCell {
         throw new Error('desktop mode requires unrestricted application and URL access')
       }
       if (acceptApproval) await session.setPolicy({ ...policy, defaultAppAccess: 'allow' })
-      kernel = await ComputerKernel.create(signal, mode)
+      kernel = await (resume ? resume() : ComputerKernel.create(signal, mode))
       signal.throwIfAborted()
       return new DesktopCell(session, kernel, config.enableWrites !== false, config.cursorStyle ?? 'hidden',
-        mode === 'desktop' ? new DesktopClient(session) : undefined)
+        mode === 'desktop' ? new DesktopClient(session, !!environment) : undefined, environment)
     } catch (error) {
       kernel?.dispose()
-      await session.dispose()
+      await session?.dispose()
+      if (resume) environment?.[detach]()
       throw error
     } finally {
       signal.removeEventListener('abort', cancel)
     }
   }
 
-  get isClosed() { return this.kernel.isClosed || !this.session.alive }
+  get isClosed() { return !!this.closing || this.kernel.isClosed || !this.session.alive }
 
   private async waitForObservation(signal: AbortSignal) {
     for (;;) {
@@ -157,6 +203,7 @@ export class DesktopCell {
   }
 
   async run(code: string, signal: AbortSignal): Promise<CellResult> {
+    if (this.isClosed) throw new Error('desktop cell is closed')
     const content: CellBlock[] = []
     const receipts: string[] = []
     let lastReceipt = '', repetitions = 0
@@ -309,11 +356,19 @@ export class DesktopCell {
     return { content }
   }
 
-  async close(): Promise<void> {
-    this.kernel.dispose()
+  close(): Promise<void> {
+    if (this.closing) return this.closing
+    const { environment } = this
+    if (environment) this.kernel.endTurn()
+    else this.kernel.dispose()
     this.windows.clear()
     this.views.clear()
-    await this.session.dispose()
+    this.apps.clear()
+    this.closing = this.session.dispose().then(
+      () => environment?.[detach](),
+      error => { environment?.dispose(); throw error },
+    )
+    return this.closing
   }
 }
 

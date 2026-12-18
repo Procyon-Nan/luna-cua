@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import timers from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
-import { DesktopCell } from '../lib/runtime/index.js'
+import { DesktopCell, DesktopEnvironment } from '../lib/runtime/index.js'
 import { Session } from '../lib/session.js'
 
 const helper = fileURLToPath(new URL('./click-helper.mjs', import.meta.url))
@@ -11,6 +11,44 @@ const start = (config = {}, env) => {
   const session = new Session({ binaryPath: process.execPath, args: [helper], env })
   return { session, cell: DesktopCell.start(session, config, 'fixture', signal) }
 }
+
+test('only bindings survive a desktop turn, with fresh input and drag state', async t => {
+  const environment = new DesktopEnvironment('desktop')
+  t.after(() => environment.dispose())
+  const first = await start({ environment }).cell
+  t.after(() => first.close())
+  await first.run('const n=41; function next(){return n+1}; await desktop.observe(); var pen=desktop.dragHandle()', signal)
+  const options = { environment, get binaryPath() { assert.fail('must reject before starting the helper') } }
+  await assert.rejects(DesktopCell.open(options, 'busy', signal), /busy/)
+  await first.close()
+  assert.ok(environment.ready)
+  const second = await start({ environment }).cell
+  t.after(() => second.close())
+  await assert.rejects(first.run('show(next())', signal), /closed/)
+  assert.equal((await second.run('show(next())', signal)).content[0].text, '42')
+  await assert.rejects(second.run('await desktop.press("Enter")', signal), /new desktop screenshot/)
+  await second.run('await desktop.observe()', signal)
+  await assert.rejects(second.run('await pen.start({x:1,y:1})', signal), /drag handle expired/)
+  await second.run('await desktop.press("Enter")', signal)
+  await second.close()
+  environment.dispose()
+  await assert.rejects(DesktopCell.open(options, 'disposed', signal), /disposed/)
+})
+
+test('old capabilities stay expired even after enumerating the same apps and windows', async t => {
+  const environment = new DesktopEnvironment('window')
+  t.after(() => environment.dispose())
+  const first = await start({ environment }).cell
+  t.after(() => first.close())
+  await first.run('var [app]=computer.apps(), [w]=computer.windows(), v=w.observe()', signal)
+  await first.close()
+  const second = await start({ environment }).cell
+  t.after(() => second.close())
+  await second.run('computer.apps(); computer.windows()[0].observe()', signal)
+  await assert.rejects(second.run('app.launch()', signal), /application expired/)
+  await assert.rejects(second.run('w.observe()', signal), /window expired/)
+  await assert.rejects(second.run('v.press("Tab")', signal), /view expired/)
+})
 
 test('desktop mode exposes only the desktop client and clicks in screenshot pixels', async t => {
   const cell = await start({mode:'desktop'}).cell

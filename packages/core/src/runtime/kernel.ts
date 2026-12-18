@@ -6,7 +6,7 @@ export type ComputerMode = 'window' | 'desktop'
 type Invoke = (method: string, args: unknown[]) => Promise<unknown>
 type Active = { invoke: Invoke; finish: (error?: Error) => void }
 
-// Each turn gets its own QuickJS heap; Node and the desktop live outside it.
+// Only the running cell can reach the host through its invoke callback.
 export class ComputerKernel {
   private active?: Active
   private closed = false
@@ -25,6 +25,14 @@ export class ComputerKernel {
 
   get isClosed(): boolean {
     return this.closed
+  }
+
+  endTurn() {
+    if (this.active) this.dispose()
+    if (this.closed) return
+    // Invalidate guest handles before the next script in this worker's FIFO.
+    this.worker.postMessage(null)
+    this.worker.unref()
   }
 
   static async create(signal?: AbortSignal, mode: ComputerMode = 'window'): Promise<ComputerKernel> {
@@ -68,6 +76,7 @@ export class ComputerKernel {
         if (error) reject(error)
         else resolve()
       } }
+      this.worker.ref()
       this.worker.postMessage(code)
     })
   }

@@ -21,10 +21,9 @@ function delta(value: unknown): number {
 }
 
 export class DesktopClient {
-  private needsScreenshot = false
   private dragOwner?: string
   private closed = false
-  constructor(private session: Session) {}
+  constructor(private session: Session, private needsScreenshot = false) {}
 
   private assertOpen() {
     if (this.closed) throw new Error('Windows desktop client is closed')

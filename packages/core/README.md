@@ -26,6 +26,10 @@ Windows x64 的 helper 和覆盖层由同版本的 `@lunacua/win32-x64` 随 npm 
 
 宿主通过 `DesktopCell.open(options, taskId, signal)` 建立任务。同一个 cell 中，多次调用 `run(code, signal)` 可以复用脚本变量和窗口引用。宿主应串行执行调用，并在任务结束、取消或失败时关闭 cell。
 
+需要跨回合复用变量和函数时，从 `@lunacua/core/runtime` 导入 `DesktopEnvironment`，为每个 Agent 创建独立的 `const environment = new DesktopEnvironment('desktop')` 或使用 `'window'`。每回合将同一个 `environment` 传给 `DesktopCell.open({ environment, ...options }, taskId, signal)`，结束时执行 `await cell.close()`。等待关闭完成后再打开下一个 cell。省略 `environment` 时，关闭 cell 会同时销毁 QuickJS。
+
+`environment.ready` 表示已有可用的脚本环境。跨回合只保留 JavaScript 状态，每回合重新建立本机会话并检查权限。旧应用、窗口、观察和拖动句柄失效。使用共享环境的桌面脚本每回合先调用 `await desktop.observe()` 才能发送输入。宿主负责空闲回收，重置、切换模式或结束 Agent 时调用 `environment.dispose()` 并丢弃该对象。
+
 在同一个 cell 内，`desktop.observe()` 和 `win.observe()` 会补足最近一次操作后的 100 毫秒刷新间隔。跨 `run()` 调用时只等待剩余时间。尚无输入时可直接观察，连续输入和拖动各点之间也不额外等待。操作结果为 `possibly_sent` 时同样留出刷新时间，`not_sent` 不重置计时。应用仍在加载时，根据返回的画面或控件树决定是否再次观察。
 
 以下是由用户主动运行的一次性截图脚本：用户授权读取整个桌面，宿主通过 `acceptDefaultApproval` 传递此次授权，并用 `enableWrites: false` 禁用输入。脚本将截图写入当前目录的 `desktop.jpg`。
