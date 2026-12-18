@@ -36,10 +36,7 @@ import { DesktopCell } from '@lunacua/core/runtime'
 const signal = AbortSignal.timeout(30_000)
 const cell = await DesktopCell.open({ mode: 'desktop', enableWrites: false, acceptDefaultApproval: true }, randomUUID(), signal)
 try {
-  const result = await cell.run(
-    'var [screen] = await desktop.get_screenshot(); await nodeRepl.emitImage(screen.data_url)',
-    signal,
-  )
+  const result = await cell.run('await desktop.observe()', signal)
   for (const block of result.content) {
     if (block.type === 'image') await writeFile('desktop.jpg', Buffer.from(block.data, 'base64'))
     else console.log(block.text)
@@ -77,18 +74,17 @@ if (target) {
 
 ### 桌面模式
 
-宿主在 `DesktopCell.open` 中指定 `mode: 'desktop'` 后，脚本使用全桌面客户端 `desktop`。用 `var screen = async () => { const [s] = await desktop.get_screenshot(); await nodeRepl.emitImage(s.data_url) }; await screen()` 查看当前画面。坐标取自最新截图，键盘输入发往当前焦点。显示器布局变化后重新截图；应用仍在更新时，先观察结果再继续。完成后调用 `await desktop.close()`。
+宿主在 `DesktopCell.open` 中指定 `mode: 'desktop'` 后，脚本通过 `await desktop.observe()` 观察桌面。运行时将尺寸和图片直接加入当次工具结果，脚本收到 `{ width, height }`。宿主需要自行处理原始图片时，可调用 SDK 的 `session.captureDesktop()`。
 
 全桌面客户端提供以下操作：
 
 | 操作 | 调用 |
 |---|---|
-| 观察 | `const [shot] = await desktop.get_screenshot(); await nodeRepl.emitImage(shot.data_url)`；亦可读取 `shot.bytes`、`shot.filepath`。 |
-| 打开系统界面、按键 | `await desktop.press_key({key:"Win+r"})`、`await desktop.press_key({key:"Enter"})`。 |
-| 输入当前焦点 | `await desktop.type_text({text})` 逐字输入；`await desktop.paste({text})` 替换剪贴板并粘贴。 |
-| 点击、移动、滚动 | `desktop.click({x,y,click_count,mouse_button})`、`desktop.move({x,y})`、`desktop.scroll({x,y,delta_x,delta_y})`，滚轮一格为 120，正 X 向右、正 Y 向下。 |
-| 连续或分步拖动 | `await desktop.drag({path:[{x,y}, ...]})`；也可用 `desktop.drag_handle()`，依次 `start(point)`、`move_to(point)`、`end()`。 |
-| 结束 | `await desktop.close()` 关闭该客户端，清理临时截图和输入；关闭 cell 时也会清理。 |
+| 点击并观察 | `await desktop.click({x,y}); await desktop.observe()`。可选 `button` 指定鼠标键，`clickCount` 取 1、2 或 3。双击可用 `await desktop.doubleClick({x,y})`。 |
+| 按键与输入 | `await desktop.press('Ctrl+A')` 发送快捷键，`await desktop.type(text)` 逐字输入，`await desktop.paste(text)` 通过剪贴板粘贴。 |
+| 移动与滚动 | `await desktop.move({x,y})`、`await desktop.scroll({x,y,deltaX,deltaY})`。滚轮一格为 120，正 X 向右、正 Y 向下。 |
+| 连续或分步拖动 | `await desktop.drag([from, to])` 接受至少两个坐标点。分步拖动时用 `const h = desktop.dragHandle()`，依次执行 `await h.start(from)`、`await h.moveTo(to)`、`await h.end()`。 |
+| 结束 | `await desktop.close()` 关闭客户端并释放输入。宿主关闭 cell 时也会清理。 |
 
 建议先截图确认界面。新客户端可直接向当前焦点发送按键、文本或粘贴；按坐标操作时需要截图。截图按虚拟桌面拼接各显示器，默认使用实际像素；坐标以返回图像的左上角为原点。窗口模式的焦点控件约束仅适用于窗口方法。桌面模式要求应用和 URL 访问均获准；即便只截图，显式拒绝规则也会阻止创建整桌面 cell。
 

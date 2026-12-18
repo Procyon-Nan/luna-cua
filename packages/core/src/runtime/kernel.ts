@@ -80,8 +80,7 @@ export class ComputerKernel {
       if (ref !== null) args.unshift(ref)
       const result = await cell.invoke(method, args)
       reply = JSON.stringify({ ok: true, result })
-      const limit = method === 'desktop' ? 12 * 1024 * 1024 : 1024 * 1024
-      if (Buffer.byteLength(reply) > limit) throw new Error('Host response exceeds the size limit')
+      if (Buffer.byteLength(reply) > 1024 * 1024) throw new Error('Host response exceeds the size limit')
     } catch (cause) {
       const error = cause as { message?: string; code?: number | string; dispatched?: string } | null
       reply = JSON.stringify({ ok: false, message: String(error?.message ?? cause).slice(0, 8192),

@@ -1,9 +1,5 @@
-import { randomUUID } from 'node:crypto'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
 import { ActionFailure, type Session } from '../session.js'
-import type { CursorStyle, DesktopReceipt, MouseButton } from '../types.js'
+import type { CursorStyle, DesktopReceipt, MouseButton, Screenshot } from '../types.js'
 
 function args(value: unknown, method: string, allowed: string[]): Record<string, unknown> {
   if (!value || typeof value !== 'object' || Array.isArray(value) ||
@@ -26,7 +22,6 @@ function delta(value: unknown): number {
 
 export class DesktopClient {
   private needsScreenshot = false
-  private directory?: string
   private dragOwner?: string
   private closed = false
   constructor(private session: Session) {}
@@ -40,21 +35,16 @@ export class DesktopClient {
     if (this.dragOwner === id) return this.cancelDrag()
   }
 
-  async screenshot(cursorStyle: CursorStyle, check: () => void) {
+  async observe(cursorStyle: CursorStyle, emit: (shot: Screenshot) => void) {
     this.assertOpen()
     this.needsScreenshot = true
     const shot = await this.session.captureDesktop({ cursorStyle }).catch(async error => {
       if (error?.code === -32009 && this.session.alive) await this.cancelDrag(true)
       throw error
     })
-    check()
-    this.assertOpen()
-    if (shot.bytes > 8 * 1024 * 1024) throw new Error('desktop screenshot exceeds 8 MiB')
-    this.directory ??= mkdtempSync(join(tmpdir(), 'lunacua-desktop-'))
-    const filepath = join(this.directory, randomUUID() + '.jpg')
-    writeFileSync(filepath, Buffer.from(shot.data, 'base64'), { mode: 0o600 })
+    emit(shot)
     this.needsScreenshot = false
-    return [{ filepath, data_url: shot.url ?? 'data:image/jpeg;base64,' + shot.data, width: shot.width, height: shot.height }]
+    return { width: shot.width, height: shot.height }
   }
 
   async cancelDrag(force = false) {
@@ -62,8 +52,8 @@ export class DesktopClient {
     this.dragOwner = undefined
     try { await this.session.desktopCancel() }
     catch (cause) {
-      try { await this.session.dispose() }
-      finally { this.dispose() }
+      this.closed = true
+      await this.session.dispose()
       throw new Error('Desktop drag cleanup failed; the session is closed', { cause })
     }
   }
@@ -72,33 +62,34 @@ export class DesktopClient {
     this.assertOpen()
     if (this.needsScreenshot && method !== 'end') throw new Error('Take a new desktop screenshot before sending input')
     if (this.dragging && this.dragOwner !== owner) throw new Error('Finish the active drag before using another input')
-    if ((method === 'move_to' || method === 'end') && this.dragOwner !== owner) throw new Error('The drag is no longer active')
+    if ((method === 'moveTo' || method === 'end') && this.dragOwner !== owner) throw new Error('The drag is no longer active')
     let request: () => Promise<DesktopReceipt>
-    if (method === 'click') {
-      const o = args(value, method, ['x', 'y', 'click_count', 'mouse_button'])
-      const { click_count = 1, mouse_button = 'left' } = o
-      if (click_count !== 1 && click_count !== 2 && click_count !== 3) throw new Error('click_count must be 1, 2 or 3')
-      if (typeof mouse_button !== 'string' || !['left','right','middle','l','r','m'].includes(mouse_button)) throw new Error('invalid mouse_button')
+    if (method === 'click' || method === 'doubleClick') {
+      const double = method === 'doubleClick'
+      const o = args(value, method, double ? ['x', 'y', 'button'] : ['x', 'y', 'button', 'clickCount'])
+      const { clickCount = double ? 2 : 1, button = 'left' } = o
+      if (clickCount !== 1 && clickCount !== 2 && clickCount !== 3) throw new Error('clickCount must be 1, 2 or 3')
+      if (typeof button !== 'string' || !['left','right','middle','l','r','m'].includes(button)) throw new Error('invalid button')
       const p = pixel(o)
-      request = () => this.session.desktopClick({ ...p, clickCount: click_count, button: mouse_button as MouseButton })
+      request = () => this.session.desktopClick({ ...p, clickCount, button: button as MouseButton })
     } else if (method === 'scroll') {
-      const o = args(value, method, ['x','y','delta_x','delta_y'])
-      const p = pixel(o), deltaX = delta(o.delta_x), deltaY = delta(o.delta_y)
+      const o = args(value, method, ['x', 'y', 'deltaX', 'deltaY'])
+      const p = pixel(o), deltaX = delta(o.deltaX), deltaY = delta(o.deltaY)
       request = () => this.session.desktopScroll({ ...p, deltaX, deltaY })
-    } else if (method === 'move' || method === 'move_to' || method === 'start') {
+    } else if (method === 'move' || method === 'moveTo' || method === 'start') {
       const p = pixel(args(value, method, ['x','y']))
       if (method === 'start') this.dragOwner = owner
       request = () => method === 'start' ? this.session.desktopMouseDown(p) : this.session.desktopMove(p)
     } else if (method === 'end') {
       request = () => this.session.desktopMouseUp()
-    } else if (method === 'press_key') {
-      const { key } = args(value, method, ['key'])
-      if (typeof key !== 'string' || !key) throw new Error('press_key expects a key or chord')
-      request = () => this.session.desktopPressKey({ key })
-    } else if (method === 'type_text' || method === 'paste') {
-      const { text } = args(value, method, ['text'])
-      if (typeof text !== 'string') throw new Error(method + ' expects text')
-      request = () => method === 'paste' ? this.session.desktopPaste({ text }) : this.session.desktopTypeText({ text })
+    } else if (method === 'press') {
+      if (typeof value !== 'string' || !value) throw new Error('press expects a key or chord')
+      request = () => this.session.desktopPressKey({ key: value })
+    } else if (method === 'type' || method === 'paste') {
+      if (typeof value !== 'string') throw new Error(method + ' expects text')
+      request = method === 'paste'
+        ? () => this.session.desktopPaste({ text: value })
+        : () => this.session.desktopTypeText({ text: value })
     } else throw new Error('unsupported desktop input: ' + method)
 
     try {
@@ -116,16 +107,12 @@ export class DesktopClient {
 
   async close() {
     if (this.closed) return
+    this.closed = true
+    this.dragOwner = undefined
     try { await this.session.desktopClose() }
     catch (error) {
       await this.session.dispose()
       throw error
-    } finally { this.dispose() }
-  }
-
-  dispose() {
-    this.closed = true
-    this.dragOwner = undefined
-    if (this.directory) { rmSync(this.directory, { recursive: true, force: true }); this.directory = undefined }
+    }
   }
 }

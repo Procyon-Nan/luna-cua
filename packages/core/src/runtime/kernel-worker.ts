@@ -15,8 +15,7 @@ const bridge = ctx.newFunction('callHost', (method, ref, payload) => {
   if (!running) throw new Error('No active computer cell')
   const json = ctx.getString(payload!)
   const name = ctx.getString(method!)
-  const limit = name === 'emitImage' ? 12 * 1024 * 1024 : 256 * 1024
-  if (Buffer.byteLength(json) > limit) throw new Error('Host arguments exceed the size limit')
+  if (Buffer.byteLength(json) > 256 * 1024) throw new Error('Host arguments exceed the size limit')
   Atomics.store(flag, 0, 0)
   port.postMessage({ type: 'call', method: name,
     ref: ctx.typeof(ref!) === 'string' ? ctx.getString(ref!) : null, json })
@@ -47,15 +46,6 @@ Scope.withScope(scope => {
   ctx.setProp(ctx.global, 'clearTimeout', clear)
 })
 
-// Decode lazily: a screen used only for emitImage need not allocate a second JPEG.
-const imageBytes = ctx.newFunction('jpegBytes', url => {
-  const data = ctx.getString(url!)
-  const bytes = Uint8Array.from(Buffer.from(data.slice(data.indexOf(',') + 1), 'base64'))
-  return ctx.newArrayBuffer(bytes.buffer)
-})
-ctx.setProp(ctx.global, 'jpegBytes', imageBytes)
-imageBytes.dispose()
-
 // Bind real references inside closures. Guest-supplied JSON never supplies a window/view ref.
 const setup = `
 (() => {
@@ -73,8 +63,7 @@ const setup = `
     throw error
   }
   const write = text => call('show', null, [text])
-  const decode = globalThis.jpegBytes, Bytes = Uint8Array
-  delete globalThis.jpegBytes
+  defineProperty(globalThis, 'nodeRepl', { value: freeze({ write }) })
   ${mode === 'window' ? `
   const views = new WeakMap()
   const setView = views.set.bind(views), getView = views.get.bind(views)
@@ -105,7 +94,6 @@ const setup = `
       return list
     }
   }) })
-  defineProperty(globalThis, 'nodeRepl', { value: freeze({ write }) })
   defineProperty(globalThis, 'show', { value(value) {
     const ref = getView(value)
     if (ref !== undefined) call('showView', ref, [])
@@ -124,23 +112,20 @@ const setup = `
   }
   defineProperty(globalThis, 'desktop', { value: freeze({
     target: 'windows_desktop',
-    get_screenshot: async () => call('desktop', null, []).map(shot => {
-      let bytes
-      return freeze({ ...shot, get bytes() { return bytes ??= new Bytes(decode(shot.data_url)) } })
-    }),
-    click: input('click'), move: input('move'), scroll: input('scroll'),
-    async drag({path}) {
+    observe: async () => call('desktopObserve', null, []),
+    click: input('click'), doubleClick: input('doubleClick'), move: input('move'), scroll: input('scroll'),
+    async drag(path) {
       if (!Array.isArray(path) || path.length < 2) throw new hostError('drag requires at least two points')
       const [first, ...rest] = path
       const id = String(++nextDrag)
       withDrag(id, () => {
         call('desktopInput', 'start', [first, id])
-        for (const point of rest) call('desktopInput', 'move_to', [point, id])
+        for (const point of rest) call('desktopInput', 'moveTo', [point, id])
         call('desktopInput', 'end', [null, id])
       })
     },
-    type_text: input('type_text'), press_key: input('press_key'), paste: input('paste'),
-    drag_handle() {
+    type: input('type'), press: input('press'), paste: input('paste'),
+    dragHandle() {
       const id = String(++nextDrag)
       let state = 'idle'
       function step(method, expected, next) {
@@ -151,13 +136,9 @@ const setup = `
           catch (error) { state = 'ended'; throw error }
         }
       }
-      return freeze({ start: step('start','idle','dragging'), move_to: step('move_to','dragging','dragging'), end: step('end','dragging','ended') })
+      return freeze({ start: step('start','idle','dragging'), moveTo: step('moveTo','dragging','dragging'), end: step('end','dragging','ended') })
     },
     close: async () => { call('desktopClose', null, []) }
-  }) })
-  defineProperty(globalThis, 'nodeRepl', { value: freeze({
-    emitImage: async dataUrl => { call('emitImage', null, [dataUrl]) },
-    write
   }) })
   defineProperty(globalThis, 'show', { value: write })
   `}

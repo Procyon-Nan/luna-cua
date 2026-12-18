@@ -66,19 +66,19 @@
 ## windows_desktop（全桌面会话）
 
 对照对象是随桌面应用发布的 `@oai/sky` 构建产物：`types/Desktop.d.ts` 的
-`Client`、`targets/windows/desktop_client.js` 与 `bin/windows/swift/x64/`
-里的 helper。方法集合与它一一对应。
+`Client`、`targets/windows_desktop/desktop_client.js` 与 `bin/windows/swift/x64/`
+里的 helper。下表按能力对照。QuickJS 脚本接口见 [SDK 桌面模式](../../packages/core/README.md#桌面模式)。
 
 | Sky 能力 | luna-cua | 理由 |
 |---|---|---|
-| `get_screenshot()` | **建** | `capture_desktop`，返回 `desktop-<n>` 作为坐标动作的凭据 |
+| `get_screenshot()` | **改** | 脚本调用 `desktop.observe()`，图片直接加入工具结果，脚本仅获取宽高。SDK 通过 `captureDesktop()` 获取原始图片。 |
 | `start/stop_audio_recording` | **建** | 同名方法 |
 | `desktop_click` / `desktop_move` / `desktop_scroll` | **建** | 与窗口级动作走同一条 `SendInput` 通道；`120` 是一格 |
 | `desktop_mouse_down` / `desktop_mouse_up` | **建** | 分开的原语，按下与抬起之间允许插入截图 |
 | `desktop_type_text` / `desktop_press_key` / `desktop_paste` | **建** | `paste` 走剪贴板，中文与 emoji 长文本只能靠它 |
 | `desktop_cancel` / `desktop_close` | **建** | 释放会话持有的鼠标键；关闭后回报 `stopped` |
 | `drag(path: Point[])` | **建** | 首点按下、中间点逐个移动、末点抬起；少于两点拒绝 |
-| `drag_handle()`（`start`/`move_to`/`end`） | **建** | 与 Sky 相同，是**客户端**状态机，helper 只有三个鼠标原语 |
+| `drag_handle()`（`start`/`move_to`/`end`） | **改** | 脚本使用 `desktop.dragHandle()` 的 `start`、`moveTo` 和 `end`。客户端管理拖动状态，helper 负责鼠标按下、移动和抬起。 |
 | `MouseButton` 单字母别名 `l`/`r`/`m` | **建** | Sky 的正式取值 |
 | 桌面输入的截图前提 | **改** | 坐标动作需要截图几何信息，按键和文本可以直接发给当前焦点。刷新截图失败后，须重新成功截图才能继续。见[桌面输入协议](../03-protocol/lunacua-protocol.md#桌面级输入)。 |
 | `desktop_prepare_input` / `desktop_cleanup_mouse_up` / `desktop_pointer_v1` / `desktop_timing_v1·v2` | **舍** | helper 内部的协议版本协商与「输入前准备」队列。Sky 的 Swift helper 需要它们来串行化并发输入与光标动画；我们的 helper 单线程顺序处理请求，这些状态没有对象。并发保护改为请求超时与 `desktop_cancel` |

@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { readFile } from 'node:fs/promises'
 import { fileURLToPath } from 'node:url'
 import { DesktopCell } from '../lib/runtime/index.js'
 import { Session } from '../lib/session.js'
@@ -18,18 +17,33 @@ test('desktop mode exposes only the desktop client and clicks in screenshot pixe
   const run = code => cell.run(code, signal)
   assert.equal((await run('nodeRepl.write(typeof computer)')).content[0].text, 'undefined')
   await assert.rejects(run('await desktop.click({x:25,y:10})'), /new desktop screenshot/)
-  const shot = await run('var screen=async()=>{const [s]=await desktop.get_screenshot(); await nodeRepl.emitImage(s.data_url)}; await screen()')
-  assert.equal(shot.content[0].type, 'image')
-  assert.equal(shot.content[0].data, 'YWJj')
-  const silent = await run('var [snapshot]=await desktop.get_screenshot()')
-  assert.equal(silent.content.some(b=>b.type==='image'), false)
+  const shot = await run('nodeRepl.write(await desktop.observe())')
+  assert.deepEqual(shot.content, [
+    { type: 'text', text: 'Screenshot: 100 × 50 px' },
+    { type: 'image', mediaType: 'image/jpeg', data: 'YWJj' },
+    { type: 'text', text: '{"width":100,"height":50}' },
+  ])
   await assert.rejects(run('await desktop.click({x:25,y:10,expectApp:"Mail"})'), /accepts x/)
-  const desktop = await run('await desktop.press_key({key:"Win+d"}); await screen()')
-  assert.equal(desktop.content[0].type, 'image')
-  assert.match(desktop.content.at(-1).text, /desktop press_key: sent/)
-  const launch = await run('var sent=await desktop.click({x:25,y:10,click_count:2}); if(sent!==undefined)throw Error("expected void"); await screen()')
-  assert.equal(launch.content[0].type, 'image')
-  assert.match(launch.content.at(-1).text, /desktop click: sent/)
+  const desktop = await run('await desktop.press("Win+d"); await desktop.observe()')
+  assert.equal(desktop.content[1].type, 'image')
+  assert.match(desktop.content.at(-1).text, /desktop press: sent/)
+  const launch = await run('var sent=await desktop.doubleClick({x:25,y:10}); if(sent!==undefined)throw Error("expected void"); await desktop.observe()')
+  assert.equal(launch.content[1].type, 'image')
+  assert.match(launch.content.at(-1).text, /desktop doubleClick: sent/)
+})
+
+test('a rejected observation emits no partial caption and blocks input until the next observation', async t => {
+  const cell = await start({ mode: 'desktop' }).cell
+  t.after(() => cell.close())
+  const run = code => cell.run(code, signal)
+  const { content } = await run(`
+    for (let i = 0; i < 4; i++) await desktop.observe()
+    try { await desktop.observe() } catch (error) { show(error.message) }
+  `)
+  assert.equal(content.length, 9)
+  assert.equal(content.at(-1).text, 'cell image limit reached')
+  await assert.rejects(run('await desktop.press("Enter")'), /new desktop screenshot/)
+  await run('await desktop.observe(); await desktop.press("Enter")')
 })
 
 test('host cursor setting reaches both capture modes and cannot be overridden by model options', async () => {
@@ -37,7 +51,7 @@ test('host cursor setting reaches both capture modes and cannot be overridden by
     for (const cursorStyle of [undefined, 'hidden', 'system', 'highlight']) {
       const cell = await start({ mode, cursorStyle }, { FIXTURE_CURSOR_STYLE: cursorStyle ?? 'hidden' }).cell
       try {
-        await cell.run(mode === 'desktop' ? 'await desktop.get_screenshot()'
+        await cell.run(mode === 'desktop' ? 'await desktop.observe()'
           : 'var [w]=await computer.windows();await w.observe()', signal)
         if (mode === 'window') {
           await assert.rejects(cell.run('await w.observe({cursorStyle:"highlight"})', signal), /invalid observe option/)
@@ -58,7 +72,7 @@ test('keyboard, text and paste reach the current focus before the first screensh
   const { cell: opening, session } = start({mode:'desktop'})
   const cell = await opening
   t.after(() => cell.close())
-  await cell.run('await desktop.press_key({key:"Win+r"}); await desktop.type_text({text:"mspaint"}); await desktop.paste({text:"文字"})', signal)
+  await cell.run('await desktop.press("Win+r"); await desktop.type("mspaint"); await desktop.paste("文字")', signal)
   assert.deepEqual((await ledger(session)).map(([m,p]) => [m,p.key ?? p.text]), [
     ['desktop_press_key','Win+r'], ['desktop_type_text','mspaint'], ['desktop_paste','文字'],
   ])
@@ -69,22 +83,15 @@ test('desktop inputs reach the helper with screenshot pixels, wheel units and Un
   const cell = await opening
   t.after(() => cell.close())
   const run = code => cell.run(code, signal)
-  const shot = await run(`
-    var [s] = await desktop.get_screenshot()
-    nodeRepl.write(JSON.stringify({path:s.filepath, bytes:Array.from(s.bytes), typed:s.bytes instanceof Uint8Array}))
-  `)
-  const { path, bytes, typed } = JSON.parse(shot.content[0].text)
-  assert.deepEqual(bytes, [97, 98, 99])
-  assert.equal(typed, true)
-  assert.deepEqual(await readFile(path), Buffer.from(bytes))
   await run(`
-    await desktop.press_key({key:'Win+r'}); await desktop.type_text({text:'mspaint'})
-    await desktop.press_key({key:'Enter'}); await desktop.paste({text:'爱心 ♥'})
-    await desktop.move({x:12,y:4}); await desktop.scroll({x:25,y:10,delta_y:-240,delta_x:120})
-    await desktop.drag({path:[{x:10,y:10},{x:14,y:8},{x:18,y:12}]})
-    var pen = desktop.drag_handle(); await pen.start({x:23,y:18})
+    await desktop.observe()
+    await desktop.press('Win+r'); await desktop.type('mspaint')
+    await desktop.press('Enter'); await desktop.paste('爱心 ♥')
+    await desktop.move({x:12,y:4}); await desktop.scroll({x:25,y:10,deltaY:-240,deltaX:120})
+    await desktop.drag([{x:10,y:10},{x:14,y:8},{x:18,y:12}])
+    var pen = desktop.dragHandle(); await pen.start({x:23,y:18})
   `)
-  await run('await desktop.get_screenshot(); await pen.move_to({x:27,y:14}); await pen.end()')
+  await run('await desktop.observe(); await pen.moveTo({x:27,y:14}); await pen.end()')
   assert.deepEqual(await ledger(session), [
     ['desktop_press_key',{key:'Win+r'}], ['desktop_type_text',{text:'mspaint'}], ['desktop_press_key',{key:'Enter'}], ['desktop_paste',{text:'爱心 ♥'}],
     ['desktop_move',{x:12,y:4}], ['desktop_scroll',{x:25,y:10,deltaX:120,deltaY:-240}],
@@ -92,8 +99,7 @@ test('desktop inputs reach the helper with screenshot pixels, wheel units and Un
     ['desktop_mouse_down',{x:23,y:18}], ['desktop_move',{x:27,y:14}], ['desktop_mouse_up',{}],
   ])
   await run('await desktop.close(); await desktop.close()')
-  await assert.rejects(readFile(path), { code: 'ENOENT' })
-  await assert.rejects(run('await desktop.get_screenshot()'), /closed/i)
+  await assert.rejects(run('await desktop.observe()'), /closed/i)
 })
 
 test('both drag APIs complete a 241-point heart in one cell and return its screenshot', async t => {
@@ -106,12 +112,12 @@ test('both drag APIs complete a 241-point heart in one cell and return its scree
     return { x:Math.round(50 + 16*Math.sin(a)**3),
       y:Math.round(25 - 13*Math.cos(a) + 5*Math.cos(2*a) + 2*Math.cos(3*a) + Math.cos(4*a)) }
   })
-  await run('var path=' + JSON.stringify(path) + '; await desktop.get_screenshot()')
-  for (const draw of ['await desktop.drag({path})',
-    'var h=desktop.drag_handle(); await h.start(path[0]); for (const p of path.slice(1)) await h.move_to(p); await h.end()']) {
-    const result = await run(draw + '; await nodeRepl.emitImage((await desktop.get_screenshot())[0].data_url)')
+  await run('var path=' + JSON.stringify(path) + '; await desktop.observe()')
+  for (const draw of ['await desktop.drag(path)',
+    'var h=desktop.dragHandle(); await h.start(path[0]); for (const p of path.slice(1)) await h.moveTo(p); await h.end()']) {
+    const result = await run(draw + '; await desktop.observe()')
     assert.equal(result.content.filter(b => b.type === 'image').length, 1)
-    assert.match(result.content.at(-1).text, /start: sent\ndesktop move_to: sent × 240\ndesktop end: sent/)
+    assert.match(result.content.at(-1).text, /start: sent\ndesktop moveTo: sent × 240\ndesktop end: sent/)
   }
   const stroke = path.map((p,i) => [i ? 'desktop_move' : 'desktop_mouse_down', p])
   stroke.push(['desktop_mouse_up', {}])
@@ -124,8 +130,8 @@ test('a timed-out desktop input cancels once and the same cell session can obser
   const cell = await DesktopCell.start(session, {mode:'desktop'}, 'timeout', signal)
   t.after(() => cell.close())
   const run = code => cell.run(code, signal)
-  await assert.rejects(run('await desktop.get_screenshot(); await desktop.drag({path:[{x:1,y:1},{x:2,y:2}]})'), /timed out/)
-  await run('await desktop.get_screenshot(); await desktop.press_key({key:"Enter"})')
+  await assert.rejects(run('await desktop.observe(); await desktop.drag([{x:1,y:1},{x:2,y:2}])'), /timed out/)
+  await run('await desktop.observe(); await desktop.press("Enter")')
   assert.deepEqual((await ledger(session)).map(([m])=>m), ['desktop_mouse_down','desktop_move','desktop_cancel','desktop_press_key'])
 })
 
@@ -133,9 +139,9 @@ test('an uncertain click cancels held input without locking the keyboard or repl
   const { cell: opening, session } = start({mode:'desktop'}, { FIXTURE_PARTIAL_CLICK:'1' })
   const cell = await opening
   t.after(() => cell.close())
-  const click = 'await desktop.click({x:25,y:10,click_count:2})'
-  await assert.rejects(cell.run('await desktop.get_screenshot(); ' + click, signal), /possibly_sent/)
-  await cell.run('await desktop.press_key({key:"Shift"})', signal)
+  const click = 'await desktop.doubleClick({x:25,y:10})'
+  await assert.rejects(cell.run('await desktop.observe(); ' + click, signal), /possibly_sent/)
+  await cell.run('await desktop.press("Shift")', signal)
   assert.deepEqual((await ledger(session)).map(([method]) => method), ['desktop_cancel','desktop_press_key'])
 })
 
@@ -144,11 +150,11 @@ test('a failed screenshot blocks input until a successful refresh', async t => {
   const cell = await opening
   t.after(() => cell.close())
   const run = code => cell.run(code, signal)
-  await run('await desktop.get_screenshot()')
-  await assert.rejects(run('await desktop.get_screenshot()'), /capture failed/)
-  await assert.rejects(run('await desktop.press_key({key:"Shift"})'), /new desktop screenshot/)
+  await run('await desktop.observe()')
+  await assert.rejects(run('await desktop.observe()'), /capture failed/)
+  await assert.rejects(run('await desktop.press("Shift")'), /new desktop screenshot/)
   await assert.rejects(run('await desktop.move({x:1,y:1})'), /new desktop screenshot/)
-  await run('await desktop.get_screenshot(); await desktop.move({x:1,y:1})')
+  await run('await desktop.observe(); await desktop.move({x:1,y:1})')
   assert.deepEqual((await ledger(session)).map(([m]) => m), ['desktop_move'])
 })
 
@@ -157,9 +163,9 @@ test('a failed drag releases the held pointer and the handle cannot send a later
   const cell = await opening
   t.after(() => cell.close())
   const run = code => cell.run(code, signal)
-  await run('await desktop.get_screenshot(); var pen=desktop.drag_handle(); await pen.start({x:9,y:9})')
-  await assert.rejects(run('await pen.move_to({x:18,y:13})'), /display changed/)
-  await assert.rejects(run('await pen.move_to({x:19,y:13})'))
+  await run('await desktop.observe(); var pen=desktop.dragHandle(); await pen.start({x:9,y:9})')
+  await assert.rejects(run('await pen.moveTo({x:18,y:13})'), /display changed/)
+  await assert.rejects(run('await pen.moveTo({x:19,y:13})'))
   const methods = (await ledger(session)).map(([m]) => m)
   assert.deepEqual(methods.slice(0,2), ['desktop_mouse_down','desktop_move'])
   assert.equal(methods.length, 3)
@@ -171,14 +177,14 @@ test('caught JS errors release their drag, while a rejected second handle leaves
   const cell = await opening
   t.after(() => cell.close())
   await cell.run(`
-    await desktop.get_screenshot()
-    var p = {x:2,y:3}, bad = {x:1n,y:3}, h = desktop.drag_handle()
+    await desktop.observe()
+    var p = {x:2,y:3}, bad = {x:1n,y:3}, h = desktop.dragHandle()
     await h.start(p)
-    try { await desktop.drag_handle().start(p) } catch {}
-    await h.move_to(p)
-    try { await h.move_to(bad) } catch {}
-    try { await desktop.drag({path:[p,bad]}) } catch {}
-    await desktop.press_key({key:'Shift'})
+    try { await desktop.dragHandle().start(p) } catch {}
+    await h.moveTo(p)
+    try { await h.moveTo(bad) } catch {}
+    try { await desktop.drag([p,bad]) } catch {}
+    await desktop.press('Shift')
   `, signal)
   assert.deepEqual((await ledger(session)).map(([m]) => m), [
     'desktop_mouse_down','desktop_move','desktop_cancel','desktop_mouse_down','desktop_cancel','desktop_press_key',
@@ -292,10 +298,10 @@ test('read-only, old helpers, and closed cells cannot dispatch', async t => {
   }
   const desktop = await start({mode:'desktop', enableWrites:false}).cell
   t.after(() => desktop.close())
-  await desktop.run('await desktop.get_screenshot()', signal)
-  for (const code of ['await desktop.press_key({key:"Win+r"})', 'await desktop.type_text({text:"mspaint"})',
-    'await desktop.paste({text:"paint"})', 'await desktop.drag({path:[{x:1,y:1},{x:2,y:2}]})',
-    'await desktop.drag_handle().start({x:1,y:1})']) {
+  await desktop.run('await desktop.observe()', signal)
+  for (const code of ['await desktop.press("Win+r")', 'await desktop.type("mspaint")',
+    'await desktop.paste("paint")', 'await desktop.drag([{x:1,y:1},{x:2,y:2}])',
+    'await desktop.dragHandle().start({x:1,y:1})']) {
     await assert.rejects(desktop.run(code, signal), /writes are disabled/)
   }
   await cell.close()

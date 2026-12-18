@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { resolveHelperPath } from '../locate.js'
 import { ActionFailure, Session } from '../session.js'
-import type { CursorStyle, DispatchEvent, Observation, Receipt } from '../types.js'
+import type { CursorStyle, DispatchEvent, Observation, Receipt, Screenshot } from '../types.js'
 import type { DesktopWindow, ViewOptions, WindowView } from '../window.js'
 import { ComputerKernel, type ComputerMode } from './kernel.js'
 import { DesktopClient } from './desktop-client.js'
@@ -23,7 +23,7 @@ export interface DesktopCellOptions {
   onStop?: (phase: 'expired' | 'interrupted') => void
 }
 
-// Window observations keep their images on the host; desktop screenshots expose data_url.
+// Keep image payloads on the host. Scripts receive only observation metadata.
 function describe({ screenshots, ...observation }: Observation) {
   return { ...observation, screenshots: screenshots?.map(({ data, url, ...meta }) => meta) }
 }
@@ -165,9 +165,11 @@ export class DesktopCell {
       textLeft -= Math.max(1, part.length)
       content.push({ type: 'text', text: part + (part.length < text.length ? '\n[truncated]' : '') })
     }
-    const image = (mediaType: string, data: string) => {
+    const image = ({ mediaType, data, width, height }: Screenshot) => {
+      check()
       const size = Buffer.byteLength(data, 'base64')
       if (!filesLeft || size > imageLeft) throw new Error('cell image limit reached')
+      if (this.desktop) print(`Screenshot: ${width} × ${height} px`)
       filesLeft--
       imageLeft -= size
       content.push({ type: 'image', mediaType, data })
@@ -179,13 +181,8 @@ export class DesktopCell {
         if (method === 'show') { print(ref); return null }
         if (this.desktop) {
           if (method === 'cancelDrag' && typeof ref === 'string') { await this.desktop.cancelOwnedDrag(ref); return null }
-          if (method === 'emitImage') {
-            if (typeof ref !== 'string' || !ref.startsWith('data:image/jpeg;base64,')) throw new Error('emitImage expects a desktop screenshot data_url')
-            image('image/jpeg', ref.slice('data:image/jpeg;base64,'.length))
-            return null
-          }
           if (method === 'desktopClose') { await this.desktop.close(); return null }
-          if (method === 'desktop') return await this.desktop.screenshot(this.cursorStyle, check)
+          if (method === 'desktopObserve') return await this.desktop.observe(this.cursorStyle, image)
           if (method !== 'desktopInput' || typeof ref !== 'string') throw new Error('invalid desktop operation')
           if (!this.writes) throw new Error('desktop writes are disabled')
           inputInFlight = 'desktop ' + ref
@@ -241,7 +238,7 @@ export class DesktopCell {
           }
           const view = await w.observe(viewOptions(arg, this.cursorStyle))
           check()
-          for (const shot of view.observation.screenshots ?? []) image(shot.mediaType, shot.data)
+          for (const shot of view.observation.screenshots ?? []) image(shot)
           for (const [id, old] of this.views) if (old.observation.window.windowId === w.windowId) this.views.delete(id)
           if (this.views.size >= 4) this.views.delete(this.views.keys().next().value!)
           const viewRef = randomUUID()
@@ -265,7 +262,7 @@ export class DesktopCell {
         record(method + ': ' + describeReceipt(receipt))
         return receipt
       } catch (error) {
-        if (method === 'desktop' || (method === 'desktopInput' && owner === undefined)) await this.desktop?.cancelDrag()
+        if (method === 'desktopObserve' || (method === 'desktopInput' && owner === undefined)) await this.desktop?.cancelDrag()
         if (error instanceof ActionFailure) record((inputInFlight ?? method) + ': ' + error.dispatched)
         const data = (error as { data?: { kind?: string } } | null)?.data
         if (data?.kind === 'foreground_changed' || data?.kind === 'keyboard_focus_changed' ||
@@ -299,8 +296,7 @@ export class DesktopCell {
     this.kernel.dispose()
     this.windows.clear()
     this.views.clear()
-    try { await this.session.dispose() }
-    finally { this.desktop?.dispose() }
+    await this.session.dispose()
   }
 }
 
