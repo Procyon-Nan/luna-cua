@@ -6,6 +6,7 @@ import type { CursorStyle, Dispatched, DispatchEvent, Observation, Receipt, Scre
 import type { DesktopWindow, ViewOptions, WindowView } from '../window.js'
 import { ComputerKernel, type ComputerMode } from './kernel.js'
 import { DesktopClient } from './desktop-client.js'
+import { acquire, release, type DesktopHelper } from './desktop-helper.js'
 
 const OBSERVATION_DELAY_MS = 100
 
@@ -18,6 +19,8 @@ export interface DesktopCellOptions {
   mode?: ComputerMode
   /** Share JavaScript bindings across sequential turns of the same agent. */
   environment?: DesktopEnvironment
+  /** Reuse a native process across sequential cells. The helper owns its launch options. */
+  helper?: DesktopHelper
   binaryPath?: string
   requestTimeoutMs?: number
   enableWrites?: boolean
@@ -102,7 +105,7 @@ export class DesktopCell {
   private foreground?: string | null
   private launchedExecutable?: string
 
-  private constructor(private session: Session, private kernel: ComputerKernel,
+  private constructor(private session: Session, private kernel: ComputerKernel, private finish: (discard: boolean) => Promise<void>,
     private writes: boolean, private cursorStyle: CursorStyle, private desktop?: DesktopClient,
     private environment?: DesktopEnvironment) {}
 
@@ -111,8 +114,20 @@ export class DesktopCell {
   }
 
   static async start(session: Session | undefined, config: DesktopCellOptions, turn: string, signal: AbortSignal) {
-    const { environment } = config
+    const { environment, helper } = config
+    if (helper && (session || config.binaryPath || config.requestTimeoutMs !== undefined)) {
+      throw new Error('Configure the native session on DesktopHelper')
+    }
     const cancel = () => { void session?.dispose() }
+    const unsubscribe: (() => void)[] = []
+    const finish = async (discard: boolean) => {
+      try {
+        if (session && helper) await helper[release](discard)
+        else await session?.dispose()
+      } finally {
+        for (const off of unsubscribe) off()
+      }
+    }
     let resume: (() => Promise<ComputerKernel>) | undefined
     let kernel: ComputerKernel | undefined
     try {
@@ -121,17 +136,24 @@ export class DesktopCell {
       if (environment && mode !== environment.mode) throw new Error('Computer environment mode mismatch')
       if (mode !== 'window' && mode !== 'desktop') throw new Error('invalid computer mode: ' + mode)
       resume = environment?.[reserve](signal)
+      const lease = helper && await helper[acquire](signal)
+      if (lease) session = lease.session
       session ??= new Session({ binaryPath: config.binaryPath ?? resolveHelperPath(),
         parentPid: process.pid, requestTimeoutMs: config.requestTimeoutMs })
       signal.addEventListener('abort', cancel, { once: true })
-      if (config.onDispatch) session.onDispatch(config.onDispatch)
-      session.onState(phase => { if (phase === 'expired' || phase === 'interrupted') config.onStop?.(phase) })
+      signal.throwIfAborted()
+      if (config.onDispatch) unsubscribe.push(session.onDispatch(config.onDispatch))
+      const { onStop } = config
+      if (onStop) unsubscribe.push(session.onState(phase => {
+        if (phase === 'expired' || phase === 'interrupted') onStop(phase)
+      }))
       const caps = await session.capabilities()
       if (!caps.desktopLease) throw new Error('script runtime requires desktopLease support')
       const required = mode === 'desktop' ? 'desktopScreenshotPixels' : 'observedActions'
       if (!caps[required]) throw new Error(mode + ' mode requires ' + required + ' support')
       signal.throwIfAborted()
-      await session.start(turn)
+      if (lease?.reused) await session.startTurn(turn, { reloadPolicy: true })
+      else await session.start(turn)
       const { policy } = await session.getPolicy()
       const defaultAccess = policy.defaultAppAccess ?? 'approve'
       const acceptApproval = defaultAccess === 'approve' && config.acceptDefaultApproval === true
@@ -144,11 +166,11 @@ export class DesktopCell {
       if (acceptApproval) await session.setPolicy({ ...policy, defaultAppAccess: 'allow' })
       kernel = await (resume ? resume() : ComputerKernel.create(signal, mode))
       signal.throwIfAborted()
-      return new DesktopCell(session, kernel, config.enableWrites !== false, config.cursorStyle ?? 'hidden',
+      return new DesktopCell(session, kernel, finish, config.enableWrites !== false, config.cursorStyle ?? 'hidden',
         mode === 'desktop' ? new DesktopClient(session, !!environment) : undefined, environment)
     } catch (error) {
       kernel?.dispose()
-      await session?.dispose()
+      await finish(true)
       if (resume) environment?.[detach]()
       throw error
     } finally {
@@ -236,6 +258,8 @@ export class DesktopCell {
       content.push({ type: 'image', mediaType, data })
     }
     const invoke = async (method: string, [ref, arg, owner]: unknown[]) => {
+      // Shutdown already releases held input. Preserve the original failure from the drag.
+      if (method === 'cancelDrag' && !this.session.alive) return null
       if (method === 'desktopObserve' || method === 'observe') await this.waitForObservation(signal)
       check()
       const keyboard = method === 'type' || method === 'press'
@@ -344,8 +368,8 @@ export class DesktopCell {
     try {
       await this.kernel.run(code, invoke, signal)
     } catch (error) {
-      // A failed cell must not leave the user's button held between tool calls.
-      await this.desktop?.cancelDrag()
+      if (this.kernel.isClosed) await this.session.dispose()
+      else await this.desktop?.cancelDrag()
       // Preserve completed dispatch evidence even when a later line of JS fails.
       if (inputInFlight) recordAction('possibly_sent', inputInFlight + ': possibly_sent; observe before further input')
       if (!receipts.length) throw error
@@ -356,15 +380,16 @@ export class DesktopCell {
     return { content }
   }
 
-  close(): Promise<void> {
+  close({ discardHelper = false } = {}): Promise<void> {
     if (this.closing) return this.closing
     const { environment } = this
+    const interrupted = this.kernel.isRunning
     if (environment) this.kernel.endTurn()
     else this.kernel.dispose()
     this.windows.clear()
     this.views.clear()
     this.apps.clear()
-    this.closing = this.session.dispose().then(
+    this.closing = this.finish(discardHelper || interrupted).then(
       () => environment?.[detach](),
       error => { environment?.dispose(); throw error },
     )

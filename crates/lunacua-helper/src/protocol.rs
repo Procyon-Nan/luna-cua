@@ -126,7 +126,9 @@ pub struct Server {
 
 impl Drop for Server {
     fn drop(&mut self) {
-        self.finish_turn();
+        if let Err(e) = self.finish_turn() {
+            eprintln!("lunacua-helper: turn cleanup failed: {}", e.message());
+        }
     }
 }
 
@@ -254,7 +256,7 @@ impl Server {
             other => return Err(Error::UnknownMethod { method: other.to_string() }),
         };
         if !self.turn.touch() {
-            if let Some(event) = self.expire_turn() { self.pending.push(event); }
+            if let Some(event) = self.expire_turn()? { self.pending.push(event); }
             return Err(Error::InvalidParams { detail: "desktop control requires an active turn".into() });
         }
         action(self, params)
@@ -264,6 +266,7 @@ impl Server {
         json!({
             "protocolVersion": VERSION,
             "desktopLease": true,
+            "isolatedTurns": true,
             "observedActions": true,
             "desktopScreenshotPixels": true,
             "foregroundHandoff": true,
@@ -316,7 +319,7 @@ impl Server {
 
     fn session_end(&mut self) -> Result<Value> {
         // 释放跨调用的物理输入状态，并使先前观察失效。
-        self.finish_turn();
+        self.finish_turn()?;
         self.guard.clear_approvals();
         self.session_open = false;
         Ok(json!({ "ok": true }))
@@ -380,8 +383,11 @@ impl Server {
             .get("turnId")
             .and_then(Value::as_str)
             .unwrap_or("turn");
-        if self.turn.is_active() {
-            self.release_turn_state();
+        if params.get("reloadPolicy") == Some(&Value::Bool(true)) {
+            self.finish_turn()?;
+            self.guard = Guard::load()?;
+        } else if self.turn.is_active() {
+            self.release_turn_state()?;
         }
         self.start_lease(id)?;
         Ok(json!({ "turnId": id, "epoch": self.epoch() }))
@@ -389,45 +395,45 @@ impl Server {
 
     /// 结束当前回合。
     fn turn_end(&mut self) -> Result<Value> {
-        Ok(json!({ "ok": true, "wasActive": self.finish_turn() }))
+        Ok(json!({ "ok": true, "wasActive": self.finish_turn()? }))
     }
 
     pub fn idle_remaining(&self) -> Option<std::time::Duration> {
         self.turn.idle_remaining()
     }
 
-    pub fn expire_turn(&mut self) -> Option<Value> {
-        self.finish_turn().then(|| json!({
+    pub fn expire_turn(&mut self) -> Result<Option<Value>> {
+        Ok(self.finish_turn()?.then(|| json!({
             "jsonrpc": "2.0", "method": "event.state", "params": { "phase": "expired" }
-        }))
+        })))
     }
 
-    pub fn finish_turn(&mut self) -> bool {
+    fn finish_turn(&mut self) -> Result<bool> {
         self.challenge = None;
-        if self.turn.is_active() {
-            self.release_turn_state();
-        }
-        if let Some(watch) = self.escape.take() { watch.stop(); }
-        self.turn.end()
+        if !self.turn.is_active() { return Ok(false); }
+        let cleanup = self.release_turn_state();
+        let stopped = self.escape.take().map_or(Ok(()), crate::escape::EscapeWatch::stop);
+        self.turn.end();
+        cleanup?;
+        stopped?;
+        Ok(true)
     }
 
-    /// 释放回合级物理状态。
-    ///
-    /// 三件事必须做，否则下一个回合会接手一个脏桌面：按住未放的鼠标键、
-    /// 覆盖层窗口、被抑制的系统光标。
-    fn release_turn_state(&mut self) {
+    /// 即使键鼠释放失败，也要清空观察、审批和展示资源。
+    fn release_turn_state(&mut self) -> Result<()> {
         self.guard.clear_approvals();
-        action::release_all();
+        let released = input::release_buttons();
         self.registry.clear();
         self.shots.clear();
         self.recorder = None;
         self.overlay = None;
         self.cursor = None;
+        released
     }
 
     fn interrupt(&mut self) -> Result<Value> {
         let _ = input::send_escape();
-        self.finish_turn();
+        self.finish_turn()?;
         Ok(json!({ "ok": true }))
     }
 

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import timers from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
-import { DesktopCell, DesktopEnvironment } from '../lib/runtime/index.js'
+import { DesktopCell, DesktopEnvironment, DesktopHelper } from '../lib/runtime/index.js'
 import { Session } from '../lib/session.js'
 
 const helper = fileURLToPath(new URL('./click-helper.mjs', import.meta.url))
@@ -11,6 +11,69 @@ const start = (config = {}, env) => {
   const session = new Session({ binaryPath: process.execPath, args: [helper], env })
   return { session, cell: DesktopCell.start(session, config, 'fixture', signal) }
 }
+
+function sharedHelper(t, env = {}, idleTimeoutMs = 60_000) {
+  const runtime = new DesktopHelper({ binaryPath: process.execPath, args: [helper], env, idleTimeoutMs, requestTimeoutMs: 500 })
+  t.after(() => runtime.dispose())
+  return runtime
+}
+
+test('one helper serves distinct script heaps, detaches events and expires when idle', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const idle = 30 * 60_000
+  const runtime = sharedHelper(t, {}, idle)
+  const events = []
+  const open = name => DesktopCell.open({
+    helper: runtime, mode: 'desktop', onDispatch: () => events.push(name),
+  }, name, signal)
+  const first = await open('a')
+  t.after(() => first.close())
+  const epoch = runtime.epoch
+  assert.notEqual(epoch, null)
+  await assert.rejects(open('busy'), /desktop_busy/)
+  await first.run('var a=1; await desktop.observe(); await desktop.press("Enter")', signal)
+  await first.close()
+  t.mock.timers.tick(idle - 1)
+  const second = await open('b')
+  t.after(() => second.close())
+  t.mock.timers.tick(idle)
+  assert.equal(runtime.epoch, epoch)
+  await assert.rejects(second.run('await desktop.click({x:1,y:1})', signal), /new desktop screenshot/)
+  const result = await second.run('show(typeof a); await desktop.observe(); await desktop.press("Tab")', signal)
+  assert.equal(result.content[0].text, 'undefined')
+  await second.close()
+  assert.deepEqual(events, ['a', 'b'])
+  t.mock.timers.tick(idle - 1)
+  assert.equal(runtime.epoch, epoch)
+  t.mock.timers.tick(1)
+  assert.equal(runtime.epoch, null)
+})
+
+test('expiry arriving during turn.end confirms cleanup without discarding the helper', async t => {
+  const helper = sharedHelper(t, { FIXTURE_EXPIRE_ON_END: '1' })
+  const stopped = []
+  const first = await DesktopCell.open({ helper, onStop: phase => stopped.push(phase) }, 'a', signal)
+  const epoch = helper.epoch
+  await first.close()
+  const second = await DesktopCell.open({ helper }, 'b', signal)
+  assert.equal(helper.epoch, epoch)
+  await second.close()
+  assert.deepEqual(stopped, ['expired'])
+})
+
+test('failed cleanup, missing policy isolation and timeouts retire the process', async t => {
+  for (const reason of ['FIXTURE_END_FAILS', 'FIXTURE_LEGACY_TURNS', 'FIXTURE_STALL_MOVE']) {
+    const runtime = sharedHelper(t, { [reason]: '1' })
+    const cell = await DesktopCell.open({ helper: runtime, mode: 'desktop' }, reason, signal)
+    if (reason === 'FIXTURE_STALL_MOVE') {
+      await assert.rejects(cell.run('await desktop.observe(); await desktop.drag([{x:1,y:1},{x:5,y:4}])', signal), /timed out[\s\S]*possibly_sent/)
+      assert.ok(cell.isClosed)
+    }
+    if (reason === 'FIXTURE_END_FAILS') await assert.rejects(cell.close(), /cleanup failed/)
+    else await cell.close()
+    assert.equal(runtime.epoch, null)
+  }
+})
 
 test('only bindings survive a desktop turn, with fresh input and drag state', async t => {
   const environment = new DesktopEnvironment('desktop')

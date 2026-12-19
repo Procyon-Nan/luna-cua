@@ -45,7 +45,17 @@ for await (const chunk of process.stdin) {
       continue
     }
     let body
-    if (method === 'click' && params.observationId === 'v') {
+    if (method === 'turn.start') {
+      if (params.reloadPolicy) policy = { defaultAppAccess: 'allow' }
+      body = { result: { turnId: params.turnId, epoch: process.pid } }
+    } else if (method === 'turn.end') {
+      desktopObservation = 0
+      const expired = process.env.FIXTURE_EXPIRE_ON_END === '1'
+      if (expired) write({ method: 'event.state', params: { phase: 'expired' } })
+      body = process.env.FIXTURE_END_FAILS
+        ? { error: { code: -32603, message: 'fixture: cleanup failed' } }
+        : { result: { ok: true, wasActive: !expired } }
+    } else if (method === 'click' && params.observationId === 'v') {
       if (foreground !== observedWindow) {
         body = focusError
       } else if (foreground === 'mail' && isDeepStrictEqual(params, { ...wire.pixel, clickCount:2, expectApp:'Sheet' })) {
@@ -120,7 +130,8 @@ for await (const chunk of process.stdin) {
         body = { result: { dispatched:'sent', route:method === 'desktop_paste' ? 'clipboard' : 'send_input' } }
       }
     } else if (method === 'capabilities') {
-      body = { result: { ...wire.capabilities, ...(process.env.FIXTURE_LEGACY_DESKTOP ? { desktopView:true } : { desktopScreenshotPixels:true }), foregroundHandoff: process.env.FIXTURE_OLD_ACTIONS !== '1', desktopLease: process.env.FIXTURE_NO_LEASE !== '1',
+      body = { result: { ...wire.capabilities, epoch: process.pid, isolatedTurns: !process.env.FIXTURE_LEGACY_TURNS,
+        ...(process.env.FIXTURE_LEGACY_DESKTOP ? { desktopView:true } : { desktopScreenshotPixels:true }), foregroundHandoff: process.env.FIXTURE_OLD_ACTIONS !== '1', desktopLease: process.env.FIXTURE_NO_LEASE !== '1',
         observedActions: process.env.FIXTURE_OLD_ACTIONS !== '1', protocolVersion: Number(process.env.FIXTURE_PROTOCOL ?? wire.capabilities.protocolVersion) } }
     } else if (method === 'policy.get') {
       body = { result: { policy } }
@@ -175,6 +186,7 @@ for await (const chunk of process.stdin) {
       body = { result: {} }
     }
     write({ id, ...body })
+    if (method === 'desktop_press_key') write({ method: 'event.dispatch', params: { kind: method } })
     if (method === 'observe' && process.env.FIXTURE_ESCAPE_AFTER_OBSERVE) process.exit(130)
     if (method === 'observe' && process.env.FIXTURE_EXPIRE_AFTER_OBSERVE) {
       write({ method:'event.state', params:{phase:'expired'} })

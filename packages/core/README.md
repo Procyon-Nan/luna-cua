@@ -28,7 +28,11 @@ Windows x64 的 helper 和覆盖层由同版本的 `@lunacua/win32-x64` 随 npm 
 
 需要跨回合复用变量和函数时，从 `@lunacua/core/runtime` 导入 `DesktopEnvironment`，为每个 Agent 创建独立的 `const environment = new DesktopEnvironment('desktop')` 或使用 `'window'`。每回合将同一个 `environment` 传给 `DesktopCell.open({ environment, ...options }, taskId, signal)`，结束时执行 `await cell.close()`。等待关闭完成后再打开下一个 cell。省略 `environment` 时，关闭 cell 会同时销毁 QuickJS。
 
-`environment.ready` 表示已有可用的脚本环境。跨回合只保留 JavaScript 状态，每回合重新建立本机会话并检查权限。旧应用、窗口、观察和拖动句柄失效。使用共享环境的桌面脚本每回合先调用 `await desktop.observe()` 才能发送输入。宿主负责空闲回收，重置、切换模式或结束 Agent 时调用 `environment.dispose()` 并丢弃该对象。
+`environment.ready` 表示已有可用的脚本环境。每个回合都要重新获取桌面控制权并检查权限。旧应用、窗口、观察和拖动句柄失效。使用共享环境的桌面脚本每回合先调用 `await desktop.observe()` 才能发送输入。宿主负责空闲回收，重置、切换模式或结束 Agent 时调用 `environment.dispose()` 并丢弃该对象。
+
+从 `@lunacua/core/runtime` 导入 `DesktopHelper`，在宿主实例中创建一个 `const helper = new DesktopHelper({ idleTimeoutMs: 30 * 60_000 })`。每次调用 `DesktopCell.open({ helper, environment, ...options }, taskId, signal)` 时传入同一个 helper 和当前 Agent 的 environment。将 `binaryPath`、`requestTimeoutMs` 等进程配置传给 `DesktopHelper`。同一时刻只有一个 cell 可以使用该执行器。
+
+正常执行 `await cell.close()` 时释放桌面，进程从释放完成开始计算空闲时间。后续回合重新读取管理员策略，再应用本次授权。旧执行器未声明 `isolatedTurns` 时按回合启动和退出。调用中断或清理失败时丢弃进程，宿主也可通过 `await cell.close({ discardHelper: true })` 明确要求退出。宿主卸载时调用 `await helper.dispose()`。
 
 在同一个 cell 内，`desktop.observe()` 和 `win.observe()` 会补足最近一次操作后的 100 毫秒刷新间隔。跨 `run()` 调用时只等待剩余时间。尚无输入时可直接观察，连续输入和拖动各点之间也不额外等待。操作结果为 `possibly_sent` 时同样留出刷新时间，`not_sent` 不重置计时。应用仍在加载时，根据返回的画面或控件树决定是否再次观察。
 
@@ -92,7 +96,7 @@ if (target) {
 | 连续或分步拖动 | `await desktop.drag([from, to])` 接受至少两个坐标点。分步拖动时用 `const h = desktop.dragHandle()`，依次执行 `await h.start(from)`、`await h.moveTo(to)`、`await h.end()`。 |
 | 结束 | `await desktop.close()` 关闭客户端并释放输入。宿主关闭 cell 时也会清理。 |
 
-建议先截图确认界面。新客户端可直接向当前焦点发送按键、文本或粘贴；按坐标操作时需要截图。截图按虚拟桌面拼接各显示器，默认使用实际像素；坐标以返回图像的左上角为原点。窗口模式的焦点控件约束仅适用于窗口方法。桌面模式要求应用和 URL 访问均获准；即便只截图，显式拒绝规则也会阻止创建整桌面 cell。
+建议先截图确认界面。独立脚本可以直接向当前焦点发送按键、文本或粘贴，按坐标操作前需要截图。共享脚本环境每回合首次输入前都需要截图。截图按虚拟桌面拼接各显示器，默认使用实际像素；坐标以返回图像的左上角为原点。窗口模式的焦点控件约束仅适用于窗口方法。桌面模式要求应用和 URL 访问均获准；即便只截图，显式拒绝规则也会阻止创建整桌面 cell。
 
 | 配置 | 默认 | 含义 |
 |---|---|---|

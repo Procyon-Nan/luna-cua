@@ -77,11 +77,15 @@ JSON-RPC 2.0 三种：
 {"app": "Microsoft.Paint_8wekyb3d8bbwe!App", "persistent": true}
 
 // turn.start
-{"turnId": "optional"}
+{"turnId": "optional", "reloadPolicy": true}
 
 // turn.end
 {}
 ```
+
+首次 `session.start` 同时开启第一个回合。声明 `capabilities.isolatedTurns` 的执行器支持后续 `turn.start` 设置 `reloadPolicy: true`，在获取桌面控制权前重新加载本机策略并清空审批。省略该选项时沿用会话策略。跨 Agent 复用进程时必须开启此选项。
+
+`turn.end` 完成清理后返回 `{ok: true, wasActive: boolean}`。活动回合空闲 5 分钟后会自动清理并发送 `expired` 事件。键鼠释放或 Escape 监听停止失败时，宿主应销毁执行器。
 
 `policy.get` 返回策略、当前票据（`persistent` / `once`）与回合状态。
 

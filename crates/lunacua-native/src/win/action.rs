@@ -718,11 +718,6 @@ fn finish(
     }
 }
 
-/// 释放本执行器已按下但尚未抬起的鼠标键。
-pub fn release_all() {
-    if let Err(e) = input::release_buttons() { eprintln!("lunacua-helper: input cleanup failed: {e}"); }
-}
-
 #[cfg(test)]
 mod pointer_tests {
     use super::*;

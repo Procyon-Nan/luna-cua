@@ -4,6 +4,7 @@
 
 - pending: 针对 Codex App `26.1215.5372.0` 更新 CUA 分析与 API 文档：`@oai/sky@0.8.8`（macOS 回合结束请求、native pipe 按需启动、`pushIterable.d.ts`）、`@oai/cua@0.2.10`、`@oai/cua-repl@0.1.9`（`windows_desktop` 指令与浏览器文档拆分）、`@oai/browser-desktop@0.1.1`（`captchaGuidance` 能力、`browsingIssue` 与文档更新）、插件 `26.1215.41732` 与 Rust/Swift helper 0.8.8 哈希/布局核对。
 - pending: 新增 Skydive Windows 客户端分析报告，记录 MSIX Application 入口与 `openai-skydive-taskbar.exe` 别名、`--open-skydive` 宿主路由、命名管道设置协议、Swift + WinUI 3 结构、`SkydiveRTC.dll` WebRTC 导出、屏幕/音频/输入管线、命令 DSL、SQLite/DPAPI 持久化与安全权限。
+- pending: 新增 `DesktopHelper`，支持在回合之间复用原生执行器。复用前重新加载本机策略，按回合管理监听器和桌面资源，清理失败、超时或通信异常时丢弃进程。
 - pending: 新增 `DesktopEnvironment` 供宿主在同一 Agent 的多个回合间复用 QuickJS 变量和函数，隔离各回合的本机会话、应用、窗口、观察和拖动句柄。
 - pending: 桌面和窗口脚本在观察前补足最近一次操作后的 100 毫秒刷新间隔，跨调用复用计时，保持连续输入和拖动速度。
 - pending: 桌面脚本改用 `desktop.observe()` 自动输出尺寸和截图，移除 `get_screenshot()`、`nodeRepl.emitImage()`、临时文件和图片跨线程传输。统一点击、滚动、键盘输入及拖动接口，原有脚本需按 SDK 文档迁移。

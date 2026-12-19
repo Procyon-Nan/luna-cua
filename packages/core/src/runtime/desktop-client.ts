@@ -38,7 +38,7 @@ export class DesktopClient {
     this.assertOpen()
     this.needsScreenshot = true
     const shot = await this.session.captureDesktop({ cursorStyle }).catch(async error => {
-      if (error?.code === -32009 && this.session.alive) await this.cancelDrag(true)
+      if (error?.code === -32009) await this.cancelDrag(true)
       throw error
     })
     emit(shot)
@@ -49,6 +49,7 @@ export class DesktopClient {
   async cancelDrag(force = false) {
     if (!force && !this.dragging) return
     this.dragOwner = undefined
+    if (!this.session.alive) return
     try { await this.session.desktopCancel() }
     catch (cause) {
       this.closed = true
@@ -99,7 +100,7 @@ export class DesktopClient {
       const failure = error instanceof ActionFailure ? error : new ActionFailure(error)
       // The helper can still be executing a timed-out write. Cancellation is
       // ordered after it and releases any synthetic button left down.
-      if (failure.dispatched === 'possibly_sent' && this.session.alive) await this.cancelDrag(true)
+      if (failure.dispatched === 'possibly_sent') await this.cancelDrag(true)
       throw failure
     }
   }

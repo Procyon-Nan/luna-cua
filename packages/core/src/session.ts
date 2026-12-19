@@ -78,7 +78,7 @@ export class Session {
   }
 
   get alive(): boolean {
-    return this.transport.alive
+    return !this.closing && this.transport.alive
   }
 
   /**
@@ -110,12 +110,11 @@ export class Session {
     const onClosed = (error: Error, normal?: boolean) => {
       if (!normal) listener(error)
     }
-    const onProtocol = (error: Error) => listener(error)
     this.transport.on('closed', onClosed)
-    this.transport.on('protocolError', onProtocol)
+    this.transport.on('protocolError', listener)
     return () => {
       this.transport.off('closed', onClosed)
-      this.transport.off('protocolError', onProtocol)
+      this.transport.off('protocolError', listener)
     }
   }
 
@@ -278,8 +277,11 @@ export class Session {
   // ---------------------------------------------------------------- turn
 
   /** 开始新回合。旧回合按住未放的键、覆盖层、光标抑制会先释放。 */
-  async startTurn(turnId?: string): Promise<{ turnId: string; epoch: number }> {
-    return this.open('turn.start', turnId ? { turnId } : {})
+  async startTurn(turnId?: string, options?: { reloadPolicy?: boolean }): Promise<{ turnId: string; epoch: number }> {
+    if (options?.reloadPolicy && (await this.capabilities()).isolatedTurns !== true) {
+      throw new Error('helper cannot reload policy between turns')
+    }
+    return this.open('turn.start', { turnId, reloadPolicy: options?.reloadPolicy })
   }
 
   /**

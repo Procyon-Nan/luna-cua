@@ -27,6 +27,8 @@ export class ComputerKernel {
     return this.closed
   }
 
+  get isRunning(): boolean { return !!this.active }
+
   endTurn() {
     if (this.active) this.dispose()
     if (this.closed) return

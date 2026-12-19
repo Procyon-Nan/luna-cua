@@ -110,8 +110,16 @@ fn main() {
             Ok(message) => message,
             Err(Disconnected) => break,
             Err(Timeout) => {
-                if let Some(event) = server.expire_turn() {
-                    if write_value(&mut output, &event).is_err() { break; }
+                match server.expire_turn() {
+                    Ok(Some(event)) => {
+                        if write_value(&mut output, &event).is_err() { break; }
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        eprintln!("lunacua-helper: idle cleanup failed: {}", e.message());
+                        status = 1;
+                        break;
+                    }
                 }
                 continue;
             }

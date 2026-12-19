@@ -109,6 +109,8 @@ export interface Audio {
 export interface Capabilities {
   protocolVersion: number
   desktopLease?: boolean
+  /** turn.start can reload the administrator policy for a different caller. */
+  isolatedTurns?: boolean
   observedActions?: boolean
   foregroundHandoff?: boolean
   /** Declared only by older helpers that implement shell_show. */

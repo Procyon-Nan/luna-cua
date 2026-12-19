@@ -157,6 +157,7 @@ export class Transport extends EventEmitter {
           ) as RpcError
           error.code = -32009
           reject(error)
+          this.emit('protocolError', error)
         }, effective)
       }
       this.pending.set(id, entry)
@@ -168,6 +169,7 @@ export class Transport extends EventEmitter {
           this.pending.delete(id)
           clearTimeout(entry.timer)
           reject(error)
+          this.emit('protocolError', error)
         }
       }
       try {
@@ -253,6 +255,10 @@ export class Transport extends EventEmitter {
         this.emit('protocolError', new Error(`response for unknown request id ${id}`))
         return
       }
+      if (!error && !('result' in message)) {
+        this.fail(new Error('helper response missing result'))
+        return
+      }
       this.pending.delete(id)
       clearTimeout(entry.timer)
 
@@ -261,6 +267,7 @@ export class Transport extends EventEmitter {
         rpcError.code = error.code ?? -32603
         rpcError.data = error.data
         entry.reject(rpcError)
+        if ((error.data as { kind?: string } | undefined)?.kind === 'timeout') this.emit('protocolError', rpcError)
         return
       }
       entry.resolve(message.result)
@@ -272,6 +279,8 @@ export class Transport extends EventEmitter {
       if (method === 'event.state' && (message.params as { phase?: string })?.phase === 'interrupted') this.interrupted = true
       this.emit('event', { method, params: message.params })
       this.emit(method, message.params)
+    } else {
+      this.fail(new Error('invalid helper message'))
     }
   }
 

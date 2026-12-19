@@ -70,9 +70,10 @@ impl EscapeWatch {
         Ok(Self { thread, tid })
     }
 
-    pub fn stop(self) {
-        unsafe { let _ = PostThreadMessageW(self.tid, WM_QUIT, WPARAM(0), LPARAM(0)); }
-        let _ = self.thread.join();
+    pub fn stop(self) -> Result<()> {
+        unsafe { PostThreadMessageW(self.tid, WM_QUIT, WPARAM(0), LPARAM(0)) }
+            .map_err(|e| Error::HResult { call: "stop physical Escape hook", hr: e.code().0 })?;
+        self.thread.join().map_err(|_| Error::Internal { detail: "Escape listener failed".into() })
     }
 }
 

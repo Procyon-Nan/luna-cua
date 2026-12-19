@@ -34,8 +34,12 @@ impl Helper {
     }
 
     fn rpc(&mut self, method: &str) -> Value {
+        self.request(method, json!({}))
+    }
+
+    fn request(&mut self, method: &str, params: Value) -> Value {
         let body = serde_json::to_vec(&json!({
-            "jsonrpc": "2.0", "id": 1, "method": method, "params": {}
+            "jsonrpc": "2.0", "id": 1, "method": method, "params": params
         }))
         .unwrap();
         let stdin = self.child.stdin.as_mut().unwrap();
@@ -90,6 +94,7 @@ fn independent_helpers_transfer_desktop_ownership() {
     let mut b = Helper::spawn();
     let caps = a.ok("capabilities");
     assert_eq!(caps["desktopLease"], true);
+    assert_eq!(caps["isolatedTurns"], true);
     assert_eq!(caps["observedActions"], true);
     a.ok("session.start");
     b.busy("session.start");
@@ -107,13 +112,19 @@ fn independent_helpers_transfer_desktop_ownership() {
             "invalid params: desktop control requires an active turn"
         );
     }
+    let policy = a.ok("policy.get")["policy"].clone();
+    let temporary = !policy["enabled"].as_bool().unwrap();
+    let changed = a.request("policy.set", json!({"policy": {"enabled": temporary}}));
+    assert_eq!(changed["result"]["policy"]["enabled"], temporary);
     a.ok("turn.end");
     b.ok("session.start");
     a.busy("turn.start");
     b.ok("desktop_cancel");
     a.busy("turn.start");
     assert_eq!(b.ok("turn.end")["wasActive"], true);
-    a.ok("turn.start");
+    let resumed = a.request("turn.start", json!({"turnId": "next", "reloadPolicy": true}));
+    assert_eq!(resumed["result"]["epoch"], caps["epoch"]);
+    assert_eq!(a.ok("policy.get")["policy"], policy);
     b.busy("turn.start");
     a.ok("session.end");
     b.ok("turn.start");
