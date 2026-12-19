@@ -1,6 +1,6 @@
 # Swift helper（`codex-computer-use-swift.exe`）与 Windows 3 / Appshot
 
-分析样本：`@oai/sky@0.8.6/bin/windows/swift/x64/codex-computer-use-swift.exe`（`56,674,608` 字节，SHA-256 `c67683f2ef91943aba313afe058307b2b5c921430d723ea51c0a803e44165598`）。同目录携带 `MSVCP140.dll`、`VCRUNTIME140.dll`、`VCRUNTIME140_1.dll`。
+分析样本：`@oai/sky@0.8.8/bin/windows/swift/x64/codex-computer-use-swift.exe`（`56,674,608` 字节，SHA-256 `425f45a12fea3b38c0da5607bcea669e7d34688df882e97e70d58ed611618ab3`）。同目录携带 `MSVCP140.dll`、`VCRUNTIME140.dll`、`VCRUNTIME140_1.dll`。0.8.8 的 `.text`、`.rdata`、`.data`、`.pdata`、`.rsrc` 与各 `.sw5*` 段和 0.8.6 逐字节一致，差异仅在 Authenticode 签名/证书表（CA 03→CA 04）与 PE 校验和/时间戳。
 
 Swift 二进制没有 PDB，但保留了大量 Swift 反射类型名、CodingKeys 字段名、错误文案和源文件名；本文以这些结构证据还原其协议与行为。该 helper 当前未被 Codex App 默认路径启用（宿主未设置 `OAI_SKY_WINDOWS_API=windows_3`，统一 `cua_repl` 也不支持 `windows_3`）。
 
@@ -463,7 +463,7 @@ UI / Cursor / Appshot:
 
 ## 十一、当前状态与接入结论
 
-1. `@oai/sky@0.8.6` 包含完整的 `windows_3` 与全桌面 Swift 实现，同时服务宿主 Appshot 捕获桥；
+1. `@oai/sky@0.8.8` 包含完整的 `windows_3` 与全桌面 Swift 实现，同时服务宿主 Appshot 捕获桥；
 2. 统一 `cua_repl` 当前只接受 `windows`（window2），`tinyskyAlt` 直接拒绝 `windows_3`；
 3. `create_swift_transport` 在 `SKY_CUA_NATIVE_PIPE=1` 的托管 node_repl 环境中拒绝连接，因此 Swift 后端的完整能力（原生 Office 粘贴、`select_text`、`move`、分页 diff、后台输入、Appshot）未进入当前默认模型工具链；
 4. 若未来切换 `OAI_SKY_WINDOWS_API=windows_3`，需要同时放开 `tinyskyAlt` 的版本分支、native pipe 传输与宿主审批/权限探测逻辑。

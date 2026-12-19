@@ -48,6 +48,7 @@ const app = await cua.getApp({ windowId }); // 文档示例写字符串，但实
 - 不使用 `setTimeout` / 显式 sleep，让 runtime 内部等待；
 - 绑定 app 对象只代表某窗口；目标不存在时重新 `listApps`/`listWindows` 或按文档启动应用；
 - 原生 Windows 的 `cua.getApp` 约束和平台限制见 [codex-cua-api.md](codex-cua-api.md)。
+- Windows 全桌面模式（`OAI_SKY_WINDOWS_API=windows_desktop`）使用 `instructions/windows_desktop/computer.md`：首条入口改为 `await cua.desktop.getScreenshot()`，`cua.getState()` 不返回本机应用列表。
 
 ### 3. 浏览器入口
 
@@ -59,6 +60,8 @@ const app = await cua.getApp({ windowId }); // 文档示例写字符串，但实
 4. 需要清单：`await cua.getState()` / `cua.listBrowsers()` / `cua.listTabs()`；
 5. 需要打开内置浏览器：`cua.createBrowserTab("iab", url, {visible})`；
 6. 新建任务窗口：`cua.createBrowserTab(browserId, url, {window:{newWindow:true, windowName:"..."}})`。
+
+0.1.9 的 `codex-app` 模式中，`browser.md` 直接使用 `cua.getState()` 返回的 `browserId`/`tabId`；tab mention、内置 `iab` 与 `dot` 选项集中在 `browser-desktop-options.md`，`training` 模式不追加该文件。
 
 首次选择某浏览器时必须完整阅读其 `documentation()`，模型文档禁止截断/摘要读取。然后：
 
@@ -110,7 +113,8 @@ await tab.ax.write();             // 动作后重新观察
 **浏览器：**
 
 - AX 索引过期：重新 `tab.ax.write()`/`get("state")`；
-- `browsingIssue`：导航/搜索/登录/注册/加购/结账/购买失败、页面空白或提交回到同一表单时，按 `browsingIssue` 文档先读取并上报匹配 issue，再决定是否重试；
+- `browsingIssue`：导航/搜索/登录/注册/加购/结账/购买失败、页面空白或提交回到同一表单时，按 `browsingIssue` 文档先读取并上报匹配 issue，再决定是否重试；HTTP 失败（含重试）每次上报；
+- `captchaGuidance`：遇到 CAPTCHA 时先按浏览器文档检查，再在观察当前树并发出新截图后调用 `check()`（始终询问规则用 `check({requireApproval:true})`）；只有 `status:"allowed"` 才允许一次尝试，`declined`/`unavailable` 或错误时停止；自动授权按站点 24 小时配额计数；
 - `checkout`：进入结账与结账结果必须上报（含 `attempt_id`）；
 - 页面被 JS dialog 阻塞：按 dialog 类型交互（alert/beforeunload 不可 accept；prompt 需文本）；
 - 登录失败/凭证定位失败：按 `browserAuth` 状态机处理，`locator_invalid` 最多同表单重试一次；`declined/cancelled/expired` 不盲目重试；
@@ -216,6 +220,7 @@ await tab.ax.write();             // 动作后重新观察
 - `hosted-passwords` 模板下：网页密码只用 ChatGPT Passwords，不请求/输入密码，`blocked-passwords` 时停止密码登录；
 - SIWC：检测到 Sign in with ChatGPT 且用户未登录时，每个 origin 每任务最多主动提供一次；用户拒绝/取消后仅在其要求时再提；
 - 输入凭证失败：先观察页面确认是否已提交；不因站点报错无限重试（无用户要求最多再试一次）。
+- CAPTCHA：按 `captchaGuidance` capability 文档处理；每次尝试单独授权，自动授权即计为一次尝试且覆盖同站点跨会话/子域 24 小时配额，始终询问规则只接受一次性用户批准，拒绝或不可用即停止。
 
 ### 2. 标签页与活动展示
 

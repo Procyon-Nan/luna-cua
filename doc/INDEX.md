@@ -6,14 +6,15 @@
 
 | 文档 | 内容 |
 |---|---|
-| [codex-cua-architecture.md](01-reference/codex-cua-architecture.md) | 当前 Codex App 通用 CU 包结构、unified `cua_repl` 宿主集成、功能门控、审批桥与源码还原位置 |
+| [codex-cua-architecture.md](01-reference/codex-cua-architecture.md) | 当前 Codex App 通用 CU 包结构、unified `cua_repl` 宿主集成、功能门控、审批桥、源码还原位置与 Windows Skydive 伴生组件 |
 | [codex-cua-api.md](01-reference/codex-cua-api.md) | `@oai/sky`、`@oai/cua`、`@oai/cua-repl` 全量 API、源码还原、平台绑定与文档冲突 |
 | [codex-cua-browser.md](01-reference/codex-cua-browser.md) | `@oai/browser-desktop` 浏览器运行时、Chrome 扩展/IAB/MCP Apps/CDP 后端、AX/Playwright、能力与安全 |
 | [codex-cua-operating-protocol.md](01-reference/codex-cua-operating-protocol.md) | 当前模型操作协议：观察/动作循环、恢复、安全边界、确认政策与浏览器/音频纪律 |
-| [codex-cua-helper-rust.md](01-reference/codex-cua-helper-rust.md) | Rust helper 0.8.6 逆向：依赖、协议、WGC/UIA、树压缩阈值、输入中断、URL 策略、审批与音频；附原工程目录级可读源码重建 |
-| [codex-cua-helper-swift.md](01-reference/codex-cua-helper-swift.md) | Swift helper 0.8.6 逆向：Windows 3 协议、分页 AX、Office 粘贴状态机、后台输入、Appshot；附原工程目录级可读源码重建 |
+| [codex-cua-helper-rust.md](01-reference/codex-cua-helper-rust.md) | Rust helper 0.8.8 逆向：依赖、协议、WGC/UIA、树压缩阈值、输入中断、URL 策略、审批与音频；附原工程目录级可读源码重建 |
+| [codex-cua-helper-swift.md](01-reference/codex-cua-helper-swift.md) | Swift helper 0.8.8 逆向：Windows 3 协议、分页 AX、Office 粘贴状态机、后台输入、Appshot；附原工程目录级可读源码重建 |
 | [codex-cua-overlay.md](01-reference/codex-cua-overlay.md) | Rust/Swift 覆盖层、虚拟光标、系统光标管理器与 Appshot 呈现 |
 | [skydive-macos-analysis.md](01-reference/skydive-macos-analysis.md) | Skydive macOS 客户端拆解：包结构、宿主集成、WebRTC 双工、协议事件、命令 DSL、安全与持久化 |
+| [skydive-windows-analysis.md](01-reference/skydive-windows-analysis.md) | Skydive Windows 客户端拆解：MSIX/任务栏集成、Swift + WinUI 3、SkydiveRTC.dll、命名管道设置、采集/输入/命令 DSL、SQLite + DPAPI |
 | [zcode-design.md](01-reference/zcode-design.md) | 回执三态、多会话光标、Windows 输入三级阶梯、已记录的输入限制 |
 | [cua-driver.md](01-reference/cua-driver.md) | 开源执行器的接口契约与平台约束 |
 

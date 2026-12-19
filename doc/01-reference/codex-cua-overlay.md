@@ -1,6 +1,6 @@
 # Codex CU 覆盖层与光标（Rust / Swift helper）
 
-本文件汇总当前包内 Rust window2 helper 与 Swift helper 的光标、状态条、覆盖层与 Appshot 呈现组件。证据来源：Rust `codex-computer-use.exe` 0.8.6 与 Swift `codex-computer-use-swift.exe` 0.8.6 的字符串/类型元数据。
+本文件汇总当前包内 Rust window2 helper 与 Swift helper 的光标、状态条、覆盖层与 Appshot 呈现组件。证据来源：Rust `codex-computer-use.exe` 0.8.8 与 Swift `codex-computer-use-swift.exe` 0.8.8 的字符串/类型元数据。两个 0.8.8 helper 的行为字符串与 0.8.6 一致；Rust 版有少量函数布局变化，Swift 版代码段逐字节相同，覆盖层行为规格不变。
 
 ## 一、Rust helper 覆盖层
 

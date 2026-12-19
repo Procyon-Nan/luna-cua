@@ -1,5 +1,7 @@
 # Skydive macOS 客户端分析报告
 
+Windows 对应实现见 [skydive-windows-analysis.md](skydive-windows-analysis.md)（Codex App `26.1215.5372.0`）。
+
 调查日期：2026-12-16  
 分析对象：ChatGPT macOS 客户端 `26.1212.32238` 内置的 `Skydive.app`  
 分析方式：官方文档 + 官方 CDN 分发包静态分析 + 第三方公开分析交叉核对  

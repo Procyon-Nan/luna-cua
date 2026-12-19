@@ -1,12 +1,12 @@
 # Codex App CUA API 表面与源码还原
 
-本文件还原 `@oai/sky@0.8.6`、`@oai/cua@0.2.9`、`@oai/cua-repl@0.1.8` 的公开 API、内部封装、校验和文档注入逻辑。浏览器 API 的完整后端细节见 [codex-cua-browser.md](codex-cua-browser.md)。
+本文件还原 `@oai/sky@0.8.8`、`@oai/cua@0.2.10`、`@oai/cua-repl@0.1.9` 的公开 API、内部封装、校验和文档注入逻辑。浏览器 API 的完整后端细节见 [codex-cua-browser.md](codex-cua-browser.md)。
 
 ## 一、`@oai/sky` 包
 
 ```text
 @oai/sky/
-├── package.json           version 0.8.6, exports ".", "./service"
+├── package.json           version 0.8.8, exports ".", "./service"
 ├── bin/windows/
 │   ├── codex-computer-use.exe               Rust helper（window2）
 │   └── swift/x64/codex-computer-use-swift.exe Swift helper（windows_3 / windows_desktop / Appshot）
@@ -19,7 +19,7 @@
     ├── create_client.js   target → client
     ├── targets/{windows,windows_3,windows_desktop,mac,linux}/
     ├── types/             .d.ts 公开类型
-    └── core/              package_bin / env / uint8
+    └── core/              package_bin / env / uint8（0.8.8 新增 pushIterable.d.ts）
 ```
 
 ### 1. `sky.js`
@@ -172,6 +172,16 @@ type WindowState = {
 - 可选 `start_audio_recording` / `stop_audio_recording`
 - `Window` 对象为 app 标识字符串；`get_app_state` 返回带 `element_index` 的可访问性文本 + 截图。
 
+0.8.8 的 macOS 客户端与 native pipe 新增：
+
+- `codexMetadata` 先经 `decodeCodexMetadata` 解码；每个请求附带 `x-codex-turn-metadata` 请求头。
+- 构造时若存在 `nodeRepl.addTurnEndedHandler`，注册回合结束处理器，保存 `activeTurn`；回合结束/切换时通过 `endTurn()` 向 `ComputerUseIPCCodexTurnEndedRequest` 发送结束请求。
+- `MacNativePipeTransport.create(apiVersion, {launchIfMissing?})`：连接 `<Group Containers>/2DC432GLL2.com.openai.sky.CUAService/IPC/computeruse.sock`（可由 `SKY_CUA_SERVICE_NATIVE_PIPE_PATH` 覆盖）。连接失败且 `launchIfMissing` 为真时：
+  1. 若配置了 `NODE_REPL_HOST_SERVICES_PIPE_PATH` 且存在 `nativePipe.createConnection`，创建 host service 连接并发送 JSON-RPC `ensureService({service:"computer-use"})`，等待服务启动；
+  2. 否则调用 `nodeRepl.launchServices.openApplication`，优先使用 `SKY_CUA_SERVICE_PATH`，其次 `<CODEX_HOME>/computer-use/Codex Computer Use.app`，否则 bundle ID `com.openai.sky.CUAService`；
+  3. 随后以 5 秒超时重连 native pipe。
+- 相关错误：`Sky Computer Use requires nodeRepl.launchServices support`、`Sky Computer Use service startup request failed`、`Sky Computer Use native pipe startup failed`、`Sky Computer Use native pipe is unavailable`。
+
 #### 4.5 Linux 全桌面 `full-desktop`（`target: "linux"`）
 
 方法：
@@ -193,7 +203,7 @@ launch_app get_window_state start_audio_recording stop_audio_recording
 
 ## 二、`@oai/cua` 统一 API
 
-`@oai/cua@0.2.9` 的 package exports：
+`@oai/cua@0.2.10` 的 package exports：
 
 | 导出路径 | 入口 | 用途 |
 | --- | --- | --- |
@@ -353,7 +363,7 @@ function bindWindowsApp(sky, initialWindow) {
 
 `createDocumentation` + `createBootstrapEmitter`：
 
-- `read_core(target)` 读取 `tinysky-alt-core-cua-repl-<target>.md`（Windows 为 `windows`），并在 `d==="core-cua-repl"` 时按优先级追加确认政策；
+- `read_core(target)` 读取 `tinysky-alt-core-cua-repl-<target>.md`（Windows 默认 `windows`，全桌面目标为 `windows_desktop`），并在 `d==="core-cua-repl"` 时按优先级追加确认政策；
 - `read("audio")` 文档在 `nodeRepl.emitAudio` 存在时追加；
 - `append_dot_policy` 为 orbit/Dot 追加动态规则；
 - 按 `nodeRepl.write(text, itemId)` 输出文本，`itemId` 分别是 `cua.core`、`cua.browser.<browserId>`、`cua.state`；
@@ -380,14 +390,18 @@ instructions/
 ├── task-completion.md / task-completion-dot.md
 ├── tab-cleanup-cloud.md / tab-cleanup-orbit.md
 ├── windows/{description,computer,browser,browser-cloud,browser-cloud-guidance,output}.md
+├── windows_desktop/computer.md
 ├── macos/... / linux/...
 ```
 
+`load_instructions` 返回 `windows_desktop` 字段；`create_launch_environment` 在 `platform === "win32"` 且 `OAI_SKY_WINDOWS_API === "windows_desktop"` 且启用 `computer` 时，用 `windows_desktop/computer.md` 替换默认 `windows/computer.md`。该指令要求原生 Windows 应用先对整桌面调用 `cua.desktop.getScreenshot()`，并说明全桌面模式下 `cua.getState()` 的应用列表为空。
+
 浏览器 `CUA_REPL_BROWSER_ENV` 对应：
 
-- `codex-app`（默认）：`browser.md` + `browser-desktop-options.md`；
-- `training`：仅 `browser.md`，不含桌面浏览器选项；
+- `codex-app`（默认）：`browser.md` + `browser-desktop-options.md`（含 tab mention、`iab`、`dot` 与桌面浏览器选项）；
+- `training`：仅 `browser.md`，与 `codex-app` 共享各平台的浏览器 ID 和 URL 示例，不包含 tab mention/桌面浏览器选项；
 - `cloud` / `orbit`：偏好说明 + `browser-cloud-guidance.md` + tab cleanup；`orbit` 追加 `task-completion-dot.md` 与 `tab-cleanup-orbit.md`。
+- 平台 `browser.md` 在 0.1.9 中改为强调直接使用 `cua.getState()` 返回的 `browserId`/`tabId`，tab mention、内置浏览器与命名浏览器选项移入 `browser-desktop-options.md`。
 
 ### 8. 音频 API 与工具
 
@@ -409,7 +423,8 @@ instructions/
 - 有专用插件/skill/API/CLI 时优先；
 - 每次新建/重置 `cua_repl` 后，第一条调用必须是 `await cua.getState()`，或文档给出的单一入口调用；不要在同一次调用里混入其他 API；
 - 首次 `getApp`/`getBrowser` 返回的初始 UI state 与文档必须读取；
-- 声明 `windowId` / `browserId` 绑定，跨调用保留。
+- 声明 `windowId` / `browserId` 绑定，跨调用保留；
+- `windows_desktop` 模式的首条入口为 `await cua.desktop.getScreenshot()`，且 `cua.getState()` 不返回本机应用列表。
 
 ### 2. 确认政策要点
 

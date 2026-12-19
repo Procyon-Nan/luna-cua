@@ -1,32 +1,40 @@
 # Codex App 通用 CU 架构与宿主集成
 
-分析对象：Windows 版 `OpenAI.Codex 26.1212.4238.0`（x64）  
-静态样本：MSIX `app/resources/cua_node`、`app/resources/plugins/openai-bundled`、`app.asar`、本机生成的插件缓存与 `config.toml`  
+分析对象：Windows 版 `OpenAI.Codex 26.1215.5372.0`（x64）
+静态样本：MSIX `app/resources/cua_node`、`app/resources/skydive`、`app/resources/plugins/openai-bundled`、`app.asar`、`webview.asar`、本机生成的插件缓存与 `config.toml`
 证据边界：客户端包静态分析；未在桌面执行点击/输入动作。
 
 ## 一、当前组件矩阵
 
 | 组件 | 版本 | 说明 |
 | --- | --- | --- |
-| Codex App（MSIX） | `26.1212.4238.0` | `OpenAI.Codex`，x64 |
+| Codex App（MSIX） | `26.1215.5372.0` | `OpenAI.Codex`，x64 |
 | `cua_node` 运行时 | Node `24.24.0-cua.1` | `node.exe` + `node_repl.exe` + 私有 npm 包 |
-| `@oai/sky` | `0.8.6` | 原生桌面客户端、helper 传输、Windows/macOS/Linux 适配 |
-| `@oai/cua` | `0.2.9` | 面向模型的统一 `cua` API、平台绑定、文档注入 |
-| `@oai/cua-repl` | `0.1.8` | `cua_repl` MCP 启动器、指令包、插件模板 |
+| `@oai/sky` | `0.8.8` | 原生桌面客户端、helper 传输、Windows/macOS/Linux 适配 |
+| `@oai/cua` | `0.2.10` | 面向模型的统一 `cua` API、平台绑定、文档注入 |
+| `@oai/cua-repl` | `0.1.9` | `cua_repl` MCP 启动器、指令包、插件模板 |
 | `@oai/browser-desktop` | `0.1.1` | 浏览器自动化服务与客户端 SDK |
-| 随包插件 | `26.1212.32238` | `computer-use`、`unified-computer-use`、`browser`、`chrome` 等 |
+| 随包插件 | `26.1215.41732` | `computer-use`、`unified-computer-use`、`browser`、`chrome` 等 |
+| Windows Skydive | 随 App 内置 | `app/resources/skydive/`、`Skydive.exe`、`SkydiveRTC.dll`，详见 [skydive-windows-analysis.md](skydive-windows-analysis.md) |
 
-应用版本 `4238` 与 CUA 插件/指令内置版本 `32238` 不一致；CUA 运行时与插件独立打包。
+应用版本 `5372` 与 CUA 插件/指令内置版本 `41732` 不一致；CUA 运行时与插件独立打包。`cua_node` 运行时的 Node 版本仍为 `24.24.0-cua.1`（`manifest.json` 未变），`node_repl.exe` 内嵌的 7 个 JS 脚本内容与上一版一致。
 
 ### 二进制与清单核对
 
 | 文件 | 大小 | SHA-256 |
 | --- | --- | --- |
-| `@oai/sky/bin/windows/codex-computer-use.exe` | `1,588,016` | `c581c4f16a5a4dccb4160f78391d662c611052668e5b250c1303fc4cde0733f4` |
-| `@oai/sky/bin/windows/swift/x64/codex-computer-use-swift.exe` | `56,674,608` | `c67683f2ef91943aba313afe058307b2b5c921430d723ea51c0a803e44165598` |
-| `@oai/cua/bin/windows/codex-computer-use.exe` | `1,588,016` | `184149943fedcfb343747fbdb668e615e654f898532ec9f9439c8dfaeb288298` |
+| `@oai/sky/bin/windows/codex-computer-use.exe` | `1,588,016` | `3636d035ccd09b4d17b30a03553f0ba9a16724161f9b27e8f330b7de536772b6` |
+| `@oai/sky/bin/windows/swift/x64/codex-computer-use-swift.exe` | `56,674,608` | `425f45a12fea3b38c0da5607bcea669e7d34688df882e97e70d58ed611618ab3` |
+| `@oai/cua/bin/windows/codex-computer-use.exe` | `1,588,016` | `889081373b104d0fd12df7435aa6846149485ebe6e2e06f79c4c58f25ec31d37` |
+| `resources/skydive/Skydive.exe` | `13,391,664` | `ab09d43ff8fad9bbf51a88c15612a996553191fd45f7c7cdb2a9dd2d5501cb6b` |
+| `resources/skydive/SkydiveRTC.dll` | `10,467,120` | `253560043cc23a5ce73326c6af060e117e9caa5cbdb5cbf60ada4057870a1ba3` |
+| `cua_node/bin/node_repl.exe` | `29,013,808` | `c0df7d5795b0c5e25aff92c00fbff50a7f47dec9c3ca52205414e25f48de2044` |
 
-`@oai/sky/bin/windows/swift/x64/manifest.json` 记录的 Swift helper 哈希为 `02fa13d3…`、大小为 `56,658,944`，与包内实际文件不一致；三个 VC 运行库的清单大小/哈希也与实际文件不一致。`@oai/cua` 内同名 Rust helper 与 `@oai/sky` 内文件大小相同但哈希不同，是两个独立构建产物。
+`@oai/sky/bin/windows/swift/x64/manifest.json` 记录的 Swift helper 哈希为 `02fa13d3…`、大小为 `56,658,944`，与包内实际文件不一致；三个 VC 运行库的清单大小/哈希也与实际文件不一致。`@oai/cua` 内同名 Rust helper 与 `@oai/sky` 内文件大小相同，PE 各节内容一致，整体 SHA-256 差异来自 Authenticode 签名/证书表。Rust helper 0.8.8 相对 0.8.6 仅有少量函数布局变化（`.pdata` 2905 个函数、`.text` 缩小 `0x80` 字节），可见字符串集合一致（仅证书链从 CA 03 更新到 CA 04）；Swift helper 0.8.8 的 `.text`、`.rdata` 及各 `.sw5*` 段与 0.8.6 完全相同，差异仅限签名/时间戳。
+
+### 新增伴生组件：Windows Skydive
+
+`26.1215.5372.0` 在 MSIX 中新增 `Application Id="Skydive"`（`ChatGPT.exe --open-skydive`）、执行别名 `openai-skydive-taskbar.exe -> app/resources/skydive/Skydive.exe` 与 `com.microsoft.windows.copilotkeyprovider` 扩展；`app.asar` 主进程将 `--open-skydive` 路由到 `openNativeCompanion`，通过 `launchSkydive({alias, pipeId, expectedImage})` 启动 `Skydive.exe`，并用随机命名的命名管道 `\\.\pipe\codex-skydive-<hex>` 与该进程交换设置/launcher 状态。`resources/skydive/` 含 Swift + WinUI 3 主程序、`SkydiveRTC.dll`（libwebrtc 封装，25 个导出）及 XAML/引导资源。完整分析见 [skydive-windows-analysis.md](skydive-windows-analysis.md)。
 
 ## 二、模型侧主入口：unified-computer-use / cua_repl
 
@@ -47,7 +55,7 @@
 
 ### 当前本机生成的配置
 
-`~/.codex/plugins/cache/openai-bundled/unified-computer-use/26.1212.32238/.mcp.json`：
+`~/.codex/plugins/cache/openai-bundled/unified-computer-use/26.1215.41732/.mcp.json`：
 
 - 服务名：`cua_repl`
 - 命令：`cua_node/bin/node_repl.exe`
@@ -242,20 +250,21 @@ app/resources/
 │   └── bin/
 │       ├── node.exe / node_repl.exe
 │       └── node_modules/@oai/
-│           ├── sky/             0.8.6
-│           ├── cua/             0.2.9
-│           ├── cua-repl/        0.1.8
+│           ├── sky/             0.8.8
+│           ├── cua/             0.2.10
+│           ├── cua-repl/        0.1.9
 │           └── browser-desktop/ 0.1.1
 ├── plugins/openai-bundled/plugins/
-│   ├── computer-use/            26.1212.32238
-│   ├── unified-computer-use/    26.1212.32238
-│   ├── browser/                 26.1212.32238
-│   └── chrome/                  26.1212.32238
+│   ├── computer-use/            26.1215.41732
+│   ├── unified-computer-use/    26.1215.41732
+│   ├── browser/                 26.1215.41732
+│   └── chrome/                  26.1215.41732
+├── skydive/                     Windows Skydive（Skydive.exe、SkydiveRTC.dll、XAML/资源）
 ├── app.asar                     宿主主进程代码
 └── webview.asar                 渲染层与设置 UI
 ```
 
-本次分析把 JS 包全部用 Prettier 展开为可读源码，存放在工作区忽略目录 `tmp/codex-cu/reconstructed/`：
+上一版（`26.1212.4238.0` / 0.8.6）的 JS 包全部用 Prettier 展开为可读源码，存放在工作区忽略目录 `tmp/codex-cu/reconstructed/`；本轮 `26.1215.5372.0` 增量取证、展开的宿主 bundle、新包差异与 Skydive 提取物位于 `tmp/codex-cu/update-26.1215/`：
 
 ```text
 tmp/codex-cu/reconstructed/
@@ -279,7 +288,7 @@ tmp/codex-cu/reconstructed/
     └── config.snapshot.toml       本机宿主生成配置快照
 ```
 
-还原方式：复制原始 npm 包后对 `.js/.mjs` 执行 `prettier --write`；模块路径与 `.d.ts` 保持原结构，标识符仍是压缩后的短名。
+还原方式：复制原始 npm 包后对 `.js/.mjs` 执行 `prettier --write`；模块路径与 `.d.ts` 保持原结构，标识符仍是压缩后的短名。本轮新增/变化源码可直接在 `tmp/codex-cu/update-26.1215/app-new/`（`early-bootstrap-134-…js`、`early-bootstrap-928-…js`、`package.json`）和 `tmp/codex-cu/update-26.1215/strings/` 中检索。
 
 Rust/Swift helper 的原工程目录级可读源码重建位于：
 

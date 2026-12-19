@@ -1,6 +1,6 @@
 # Codex App CUA 传输协议（cua_repl / Sky / browser）
 
-本文件描述从模型 MCP 工具一直到 Rust/Swift helper 与浏览器服务的全部本地传输层。样本：Codex App `26.1212.4238.0`，CUA 运行时 `@oai/sky@0.8.6`、`@oai/cua@0.2.9`、`@oai/cua-repl@0.1.8`、`@oai/browser-desktop@0.1.1`。
+本文件描述从模型 MCP 工具一直到 Rust/Swift helper 与浏览器服务的全部本地传输层。样本：Codex App `26.1215.5372.0`，CUA 运行时 `@oai/sky@0.8.8`、`@oai/cua@0.2.10`、`@oai/cua-repl@0.1.9`、`@oai/browser-desktop@0.1.1`。宿主 Skydive 伴生应用的命名管道见 [skydive-windows-analysis.md](../01-reference/skydive-windows-analysis.md)。
 
 ## 一、五层通道总览
 
@@ -15,7 +15,8 @@
 另有两类宿主侧通道：
 
 - 浏览器访问 host 管道：`BROWSER_USE_ACCESS_PIPE_PATH`（Ed25519 签名认证）；
-- 浏览器认证代理管道/socket：`BROWSER_AUTH_BROKER_SOCKET_PATH`。
+- 浏览器认证代理管道/socket：`BROWSER_AUTH_BROKER_SOCKET_PATH`；
+- Skydive 设置管道（Windows）：`\\.\pipe\codex-skydive-<32 hex>`，`ChatGPT.exe` 主进程与 `Skydive.exe` 之间换行分隔 JSON、随机 token 握手，详见 [skydive-windows-analysis.md](../01-reference/skydive-windows-analysis.md)。
 
 ## 二、MCP 与 `cua_repl` 配置
 
@@ -58,6 +59,10 @@
 | `NODE_REPL_NODE_MODULE_DIRS` / `NODE_REPL_NODE_PATH` / `NODE_REPL_TRUSTED_CODE_PATHS` | 自定义 Node/模块/可信路径 |
 | `NODE_REPL_UNTRUSTED_ENV_ALLOWLIST` | 对不可信 JS 暴露的最小环境变量名单；包含 `CUA_REPL_*` 等 |
 | `SKY_CUA_NATIVE_PIPE` / `SKY_CUA_NATIVE_PIPE_DIRECTORY` | 启用并指定 Windows Sky native pipe |
+| `SKY_CUA_SERVICE_NATIVE_PIPE_PATH` | macOS Swift helper socket 路径覆盖（0.8.8） |
+| `NODE_REPL_HOST_SERVICES_PIPE_PATH` | macOS native pipe 缺失时通过 host service `ensureService({service:"computer-use"})` 拉起服务（0.8.8） |
+| `SKY_CUA_SERVICE_PATH` | macOS `launchServices.openApplication` 优先使用的 `Codex Computer Use.app` 路径（0.8.8） |
+| `OAI_SKY_WINDOWS_API` | Windows target 覆盖：`windows|windows_3|windows_desktop`，并影响 `cua-repl` 指令选择 |
 | `SKY_ENABLE_AUDIO` / `NODE_REPL_ENABLE_AUDIO` | 开启音频能力 |
 | `SKY_AUDIO_MODEL_ALLOWLIST` | 允许调用音频的模型 ID 数组 |
 | `BROWSER_USE_AVAILABLE_BACKENDS` | 可用浏览器后端列表 |
@@ -71,7 +76,7 @@
 
 ### 3. `node_repl` 扩展接口与内嵌源码
 
-`node_repl.exe` 内嵌完整 JS 内核与信任 worker 源码，已从二进制字符串提取到 `tmp/codex-cu/reconstructed/node_repl/`：
+`node_repl.exe` 内嵌完整 JS 内核与信任 worker 源码，已从二进制字符串提取到 `tmp/codex-cu/reconstructed/node_repl/`。26.1215.5372.0 的 `node_repl.exe`（SHA-256 `c0df7d57…`，29,013,808 字节）中这 7 个脚本内容保持一致，仅换行格式为 CRLF：
 
 | 文件 | 职责 |
 | --- | --- |
@@ -127,7 +132,7 @@ nodeRepl.privateKeys / gaasBrowserConfig / cloudBrowserAuthRelayVersion / teleme
 - `Interrupt` → `turn_ended({hook_event_name, session_id, turn_id})`
 - `SubagentStop` → `turn_ended({hook_event_name, session_id: agent_id, turn_id})`
 
-`cua_repl` 或 `node_repl` 收到 `turn_ended` 后清理/通知对应服务；浏览器服务注册 `turnEndedTracker` 并清理该 turn 创建的标签页/命令。
+`cua_repl` 或 `node_repl` 收到 `turn_ended` 后清理/通知对应服务；浏览器服务注册 `turnEndedTracker` 并清理该 turn 创建的标签页/命令。`@oai/sky@0.8.8` 的 macOS 客户端还会通过 `nodeRepl.addTurnEndedHandler` 记录 `activeTurn`，在回合结束时向 helper 发送 `ComputerUseIPCCodexTurnEndedRequest`。
 
 ## 三、node_repl 信任服务 RPC
 
@@ -460,6 +465,7 @@ Playwright：playwright_*（locator 操作、等待、下载、文件选择、ev
 | native pipe 客户端收帧 | 64 MiB |
 | 宿主 native pipe 入帧 | 8 MiB |
 | 浏览器 access/broker 帧 | 浏览器 access 管道由宿主管控；broker `pke=128 KiB`，超时 5s |
+| Skydive 设置管道 | 换行分隔 JSON；Windows 使用随机命名的命名管道与 32 字节十六进制 token |
 | 审批超时 | 300s |
 | 默认 helper 请求超时 | 10s（特殊方法 15s） |
 | native pipe `NODE_REPL_NATIVE_PIPE_CONNECT_TIMEOUT_MS` | 默认 1000ms（本机快照） |

@@ -1,8 +1,8 @@
-# Rust helper 行为规格（`codex-computer-use.exe` 0.8.6）
+# Rust helper 行为规格（`codex-computer-use.exe` 0.8.8）
 
-分析样本：`@oai/sky@0.8.6/bin/windows/codex-computer-use.exe`（`1,588,016` 字节，SHA-256 `c581c4f16a5a4dccb4160f78391d662c611052668e5b250c1303fc4cde0733f4`）。
+分析样本：`@oai/sky@0.8.8/bin/windows/codex-computer-use.exe`（`1,588,016` 字节，SHA-256 `3636d035ccd09b4d17b30a03553f0ba9a16724161f9b27e8f330b7de536772b6`）。
 
-方法：PE 段表 / `.pdata` 函数边界 / 导入表 + capstone 定向反汇编 + `.rdata` 长度前缀字符串恢复。本文只把当前二进制可验证或直接推出的内容作为事实；推断与未决单独标注。
+方法：PE 段表 / `.pdata` 函数边界 / 导入表 + capstone 定向反汇编 + `.rdata` 长度前缀字符串恢复。本文只把当前二进制可验证或直接推出的内容作为事实；推断与未决单独标注。相对 0.8.6，0.8.8 的可见字符串集合一致（仅 Authenticode 证书链从 CA 03 更新为 CA 04），`.pdata` 函数数由 2903 变为 2905，`.text` 由 `0x12d840` 变为 `0x12d8c0`；行为规格已在 0.8.8 上复核。
 
 ## 一、二进制与依赖
 
@@ -10,8 +10,8 @@
 | --- | --- |
 | 架构 | PE32+ x86-64，Windows CUI 子系统 |
 | Rust | `rustc 58cf8f9c35b355199727627d07ae34a4e2846d67` |
-| `.text` | `0x12d840` 字节 |
-| 函数边界 | `.pdata` 共 2903 个函数 |
+| `.text` | `0x12d8c0` 字节 |
+| 函数边界 | `.pdata` 共 2905 个函数 |
 | `windows` crate | `0.61.3`（`windows-core 0.61.2`、`windows-strings 0.4.2`） |
 | 其他可见依赖 | `serde_json 1.0.149`、`serde_core 1.0.228`、`base64 0.22.1`、`anyhow 1.0.102`、`indexmap 2.14.0`、`toml 0.8.23`、`toml_edit 0.22.27`、`toml_write 0.1.2`、`winnow 0.7.15`、`hashbrown 0.17.1`、`itoa 1.0.18` 等 |
 | 编译机路径 | `C:\Users\runneradmin\.cargo\registry\src\openai.firewall.socket.dev-09143817edd8987b\...` |
@@ -311,8 +311,8 @@ SHCreateItemFromParsingName
 
 当前二进制中，引用树截断字面量的函数为：
 
-- 遍历器：RVA `0x1c71b`–`0x1e80c`，长度 8425 B；
-- 节点格式化器：RVA `0x1f48c`–`0x1fc99` 附近。
+- 遍历器：RVA `0x1c800`–`0x1e8e9`，长度 8425 B；
+- 节点格式化器：RVA `0x1f571`–`0x1fcf6`，长度 1925 B。
 
 验证到的立即数：
 
@@ -513,7 +513,7 @@ cacheDiagnostics: {
 
 ## 十五、原工程目录级可读源码重建
 
-已按原二进制保留的 `src/.../*.rs` 路径重建 32 个 Rust 源文件（约 4700 行），输出到 `tmp/codex-cu/reconstructed-src/rust-helper/`：
+已按原二进制保留的 `src/.../*.rs` 路径重建 32 个 Rust 源文件（约 4700 行），输出到 `tmp/codex-cu/reconstructed-src/rust-helper/`（行为规格按 0.8.8 复核，源码重建基线为 0.8.6/0.8.8 共有的协议与行为）：
 
 - `README.md`：还原方式、证据等级、目录结构、已还原行为与未决点；
 - `EVIDENCE.md`：关键字对应的字符串 RVA 与引用函数 RVA 表；

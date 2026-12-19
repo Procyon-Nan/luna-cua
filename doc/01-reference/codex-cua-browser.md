@@ -1,6 +1,6 @@
 # Codex App 浏览器 CUA（browser-desktop / browser / chrome）
 
-本文件分析 `@oai/browser-desktop@0.1.1`、浏览器插件 `browser@26.1212.32238`、`chrome@26.1212.32238` 以及宿主注入配置。证据来自展开后的：
+本文件分析 `@oai/browser-desktop@0.1.1`、浏览器插件 `browser@26.1215.41732`、`chrome@26.1215.41732` 以及宿主注入配置。证据来自 `tmp/codex-cu/reconstructed/`（上一版 0.8.6 基线展开源码）与 `tmp/codex-cu/update-26.1215/`（当前包与增量证据）：
 
 ```text
 tmp/codex-cu/reconstructed/
@@ -15,9 +15,9 @@ tmp/codex-cu/reconstructed/
 
 | 文件 | 大小（原始） | 作用 |
 | --- | --- | --- |
-| `browser-client.mjs` | 182,220 B | 注入到 Node REPL 的 `agent`/`cua` 浏览器 API 客户端、Zod schema、文档渲染 |
+| `browser-client.mjs` | 184,322 B | 注入到 Node REPL 的 `agent`/`cua` 浏览器 API 客户端、Zod schema、文档渲染（较上版 +2,102 B） |
 | `browser-service.mjs` | 10,279 B | 信任服务入口；处理 cloud/orbit prefetch，然后转给 core |
-| `browser-service-core.mjs` | 2,535,720 B | 完整运行时：后端发现、CDP/AX、策略、能力、安全、Sentry 等 |
+| `browser-service-core.mjs` | 2,560,669 B | 完整运行时：后端发现、CDP/AX、策略、能力、安全、Sentry 等（较上版 +24,949 B） |
 | `browser-accessibility.wasm.br` | 3,518,837 B | 浏览器可访问性树压缩与呈现 WASM |
 | `zxing_reader.wasm` | 1,065,866 B | 条码/二维码识别（页面资源/图片用途） |
 | `browser-plugin` | 约 4 MB | `browser` 插件：文档、skills、脚本、WASM |
@@ -309,6 +309,7 @@ interface AXAPI {
 | --- | --- | --- |
 | `browserAuth` | tab | 安全登录凭证请求/填充代理；必须在使用前读文档 |
 | `browsingIssue` | tab | 导航、登录、结账、购买失败时诊断/上报问题 |
+| `captchaGuidance` | tab | 当前站点 CAPTCHA 尝试授权（0.2.10/26.1215 起）：每次尝试前 `check()`/`check({requireApproval:true})` |
 | `checkout` | tab | 上报到达结账与结账结果（`begin()` 返回 `end()`） |
 | `cdp` | tab | 原始 CDP 命令/事件（需 full CDP access 配置） |
 | `pageAssets` | tab | 页面资源列表与 bundle 读取 |
@@ -334,7 +335,8 @@ interface AXAPI {
 
 - `siwc`：`detect()` 扫描候选按钮；`inspectOutcome()` 查看最近授权结果；实际登录必须走原生审批流程；
 - `checkout`：`begin()` 只上报 `reached`，给出一次性 `attempt_id`，再用 `end()` 上报结果；
-- `browsingIssue`：失败时按文档上报匹配 issue，不能直接重复重试；
+- `browsingIssue`：失败时按文档上报匹配 issue；HTTP 加载/操作失败（包括重试）每次都要上报，其他障碍每站点上报一次，不能直接重复重试；
+- `captchaGuidance`：先读取当前浏览器文档中的 CAPTCHA 说明，观察当前 AX 树并发出新截图后，每次尝试调用一次 `tab.capabilities.get("captchaGuidance")` → `check()`；始终询问规则使用 `check({requireApproval:true})` 获取一次性批准而不消耗自动配额。只有 `status:"allowed"` 才允许一次尝试，`source` 为 `"automatic"` 或 `"user"`；`declined`/`unavailable`/错误/缺少结果必须停止。自动授权按站点计 24 小时跨会话/子域配额，自动授权即计数；一次性批准仅对当次尝试有效。不得为检查余额而重复调用，也不得另行在聊天中询问或更改设置；
 - `pageAssets`：列出页面资源、bundle 读取；用于提取页面静态资源；
 - `webmcp`：页面提供的工具列表/调用需按确认政策逐项检查，页面不能自行授权。
 
@@ -405,13 +407,13 @@ interface AXAPI {
 - `api.json`：接口清单、类型、支持条件（`unsupportedByDefaultIn` 标记 backend 限制）；
 - `documents.json`：文档目录与条件注入（按 environment、browserTypes、requiredFor 命令）；
 - `capabilities/...`：按能力 ID 提供的详细文档；
-- 各环境专属 `cloud-no-auth.md`、`orbit-auth.md`、`siwc.md`、`checkout.md` 等。
+- 各环境专属 `cloud-no-auth.md`、`orbit-auth.md`、`siwc.md`、`checkout.md` 等；`cloud`/`orbit` 新增顶层 `captcha-guidance.md`，四个环境均新增 `capabilities/tab/captchaGuidance.md`（0.2.10/26.1215 起）。
 
 `createDocumentation` 在注册 OpenAI/浏览器文档时会跳过 `excludedDocumentation`（unified 模式下包含 `confirmations`、`browser-safety`，由 `cua_repl` 核心确认政策统一代替），并通过 `undocumentedApiMembers: ["Tab.ax"]` 保留特定 API 可见性。
 
 ## 十、源码还原要点
 
-- `reconstructed/oai/browser-desktop/scripts/browser-client.mjs` 是 9687 行可读 JS；`browser-service-core.mjs` 是 108102 行可读 JS；原文件为单行压缩，所有模块边界与函数体均保留；
+- `reconstructed/oai/browser-desktop/scripts/browser-client.mjs`（0.8.6 基线）是 9687 行可读 JS；`browser-service-core.mjs` 是 108102 行可读 JS；原文件为单行压缩，所有模块边界与函数体均保留。当前 26.1215.41732 版本新增 `captchaGuidance` capability（命令 `tab_captcha_guidance_check`，输入 `{browser_id, tab_id, require_approval?, client_timeout_ms?}`，结果 `allowed(automatic|user) / declined / unavailable`），并在能力列表中受 `browser_use_captcha_guidance_enabled` 开关控制；
 - 关键 schema（`api.json`、Zod 定义）可直接从展开源码检索；
 - `browser-service-core.mjs` 中包含额外内嵌 SDK/遥测代码（Sentry、Statsig 等）；分析浏览器逻辑应搜索 command 名、`BROWSER_USE_*`、`apiManifest`、`oRe`/`Vte`、`tab_ax_action`、`create_tab`、`tab_screenshot` 等入口；
 - `chrome/extension-host/*.exe` 未展开为源码，仅保留包内可执行文件及调用契约。
