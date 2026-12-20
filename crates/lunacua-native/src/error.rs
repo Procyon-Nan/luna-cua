@@ -33,6 +33,8 @@ pub enum Error {
     IntegrityBlocked { target: String, target_il: u32, self_il: u32 },
     /// 坐标落在目标窗口之外，或落在别的窗口上。
     PointOutsideTarget { x: i32, y: i32, actual: String },
+    /// 原生输入已被用户打断，保留操作的投递状态。
+    UserInput { takeover: bool, dispatched: &'static str },
     /// 观察已失效（窗口在两次观察之间被改动）。
     ObservationInvalidated { reason: &'static str },
     /// 输入已经发出但结果不可知。
@@ -75,6 +77,7 @@ impl Error {
                 | Error::WindowIdentityChanged
                 | Error::ElementStale { .. }
                 | Error::ElementNotObserved { .. }
+                | Error::UserInput { takeover: false, .. }
                 | Error::ObservationInvalidated { .. }
                 | Error::ForegroundChanged
                 | Error::KeyboardFocusChanged
@@ -105,6 +108,7 @@ impl Error {
             Error::UnknownMethod { .. } => -32601,
             Error::DesktopLocked { .. } => -32010,
             Error::DesktopBusy => -32013,
+            Error::UserInput { .. } => -32014,
             Error::PolicyDenied { .. } => -32011,
             Error::ApprovalRequired { .. } => -32012,
             Error::ForegroundChanged | Error::KeyboardFocusChanged | Error::ObservationInvalidated { .. }
@@ -173,6 +177,8 @@ impl Error {
                 "({x}, {y}) is over {actual}, not target window; \
                  activate the target or take a fresh screenshot before retrying"
             ),
+            Error::UserInput { takeover: true, .. } => "User took control of the desktop. Stop this turn and wait for the user to request continuation.".into(),
+            Error::UserInput { takeover: false, .. } => "Pointer moved. Wait until it stops and observe again before acting.".into(),
             Error::ObservationInvalidated { reason } => {
                 format!("observation is no longer valid: {reason}; observe the window again before retrying")
             }

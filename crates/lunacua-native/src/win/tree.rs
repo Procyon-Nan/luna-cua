@@ -647,6 +647,7 @@ impl Session {
                 .map_err(|_| Error::PatternUnavailable {
                     pattern: "InvokePattern",
                 })?;
+            super::action::ensure_input_frame()?;
             pattern.Invoke().map_err(|e| Error::HResult {
                 call: "InvokePattern.Invoke",
                 hr: e.code().0,
@@ -664,6 +665,7 @@ impl Session {
                 .map_err(|_| Error::PatternUnavailable {
                     pattern: "TogglePattern",
                 })?;
+            super::action::ensure_input_frame()?;
             pattern.Toggle().map_err(|e| Error::HResult {
                 call: "TogglePattern.Toggle",
                 hr: e.code().0,
@@ -685,6 +687,7 @@ impl Session {
                     pattern: "ValuePattern (read-only)",
                 });
             }
+            super::action::ensure_input_frame()?;
             pattern
                 .SetValue(&windows::core::BSTR::from(value))
                 .map_err(|e| Error::HResult {
@@ -721,6 +724,7 @@ impl Session {
                 .map_err(|_| Error::PatternUnavailable {
                     pattern: "ExpandCollapsePattern",
                 })?;
+            super::action::ensure_input_frame()?;
             pattern.Expand().map_err(|e| Error::HResult {
                 call: "ExpandCollapsePattern.Expand",
                 hr: e.code().0,
@@ -737,6 +741,7 @@ impl Session {
                 .map_err(|_| Error::PatternUnavailable {
                     pattern: "ExpandCollapsePattern",
                 })?;
+            super::action::ensure_input_frame()?;
             pattern.Collapse().map_err(|e| Error::HResult {
                 call: "ExpandCollapsePattern.Collapse",
                 hr: e.code().0,
@@ -783,6 +788,7 @@ impl Session {
                     ScrollDirection::Left => (ScrollAmount_LargeDecrement, ScrollAmount_NoAmount),
                     ScrollDirection::Right => (ScrollAmount_LargeIncrement, ScrollAmount_NoAmount),
                 };
+                super::action::ensure_input_frame()?;
                 pattern.Scroll(horizontal, vertical).map_err(|e| Error::HResult {
                     call: "ScrollPattern.Scroll",
                     hr: e.code().0,
@@ -810,6 +816,7 @@ impl Session {
                 .map_err(|_| Error::PatternUnavailable {
                     pattern: "ScrollPattern",
                 })?;
+            super::action::ensure_input_frame()?;
             pattern
                 .SetScrollPercent(horizontal, vertical)
                 .map_err(|e| Error::HResult {

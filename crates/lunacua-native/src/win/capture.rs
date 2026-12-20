@@ -228,6 +228,10 @@ pub fn capture_desktop(max_width: u32, cursor_style: CursorStyle) -> Result<Shot
     encode_desktop(&mut canvas, dimensions.0 * 4)
 }
 
+pub fn display_layout() -> Result<Vec<Rect>> {
+    Ok(displays()?.into_iter().map(|(_, bounds)| bounds).collect())
+}
+
 fn displays() -> Result<Vec<(HMONITOR, Rect)>> {
     unsafe extern "system" fn collect(monitor: HMONITOR, _: HDC, area: *mut RECT, arg: LPARAM) -> BOOL {
         let r = unsafe { *area };
@@ -237,11 +241,12 @@ fn displays() -> Result<Vec<(HMONITOR, Rect)>> {
         }));
         BOOL(1)
     }
-    let mut monitors = Vec::new();
+    let mut monitors: Vec<(HMONITOR, Rect)> = Vec::new();
     // With no DC and no clip, the callback rectangles are in virtual-screen coordinates.
     if !unsafe { EnumDisplayMonitors(None, None, Some(collect), LPARAM(&mut monitors as *mut _ as isize)) }.as_bool() {
         return Err(Error::Win32 { call: "EnumDisplayMonitors", code: unsafe { GetLastError().0 } });
     }
+    monitors.sort_by_key(|(_, r)| (r.x, r.y, r.width, r.height));
     Ok(monitors)
 }
 

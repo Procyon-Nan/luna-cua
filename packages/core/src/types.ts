@@ -109,6 +109,7 @@ export interface Audio {
 export interface Capabilities {
   protocolVersion: number
   desktopLease?: boolean
+  inputInterruption?: boolean
   /** turn.start can reload the administrator policy for a different caller. */
   isolatedTurns?: boolean
   observedActions?: boolean
@@ -194,7 +195,7 @@ export interface DispatchEvent {
   point: { x: number; y: number } | null
 }
 
-export type StatePhase = 'observing' | 'acting' | 'idle' | 'interrupted' | 'expired'
+export type StatePhase = 'observing' | 'acting' | 'idle' | 'interrupted' | 'expired' | 'user_takeover'
 
 // ---------------------------------------------------------------- policy
 

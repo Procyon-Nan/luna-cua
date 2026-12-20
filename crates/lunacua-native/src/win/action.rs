@@ -168,19 +168,42 @@ fn ensure_point_belongs(target: &Target, screen_x: i32, screen_y: i32) -> Result
 }
 
 // The reader invalidates earlier frames even while the dispatcher is inside a drag or UIA call.
-static INPUT_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-thread_local! { static FRAME_EPOCH: std::cell::Cell<u64> = const { std::cell::Cell::new(0) }; }
+use std::sync::atomic::{AtomicU64, Ordering};
+static INPUT_EPOCH: AtomicU64 = AtomicU64::new(0);
+static USER_REVISION: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Copy)]
+pub(crate) struct InputFrame { epoch: u64, user: u64 }
+
+thread_local! {
+    static FRAME: std::cell::Cell<InputFrame> = const { std::cell::Cell::new(InputFrame { epoch: 0, user: 0 }) };
+}
+
+pub fn user_revision() -> u64 {
+    USER_REVISION.load(Ordering::Acquire)
+}
+
+pub fn invalidate_observations() {
+    USER_REVISION.fetch_add(1, Ordering::AcqRel);
+}
+
+pub(crate) fn input_frame() -> InputFrame { FRAME.get() }
+pub(crate) fn set_input_frame(frame: InputFrame) { FRAME.set(frame); }
 
 pub fn stop_observed_input() -> u64 {
-    INPUT_EPOCH.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1
+    INPUT_EPOCH.fetch_add(1, Ordering::AcqRel) + 1
 }
 
 pub fn begin_input_frame(epoch: u64) {
-    FRAME_EPOCH.set(epoch);
+    set_input_frame(InputFrame { epoch, user: user_revision() });
 }
 
 pub fn ensure_input_frame() -> Result<()> {
-    if FRAME_EPOCH.get() != INPUT_EPOCH.load(std::sync::atomic::Ordering::Acquire) {
+    let frame = input_frame();
+    if frame.user != user_revision() {
+        return Err(Error::ObservationInvalidated { reason: "user input changed during dispatch" });
+    }
+    if frame.epoch != INPUT_EPOCH.load(Ordering::Acquire) {
         return Err(Error::ObservationInvalidated { reason: "desktop session is closing" });
     }
     Ok(())

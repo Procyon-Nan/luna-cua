@@ -28,7 +28,7 @@ export interface DesktopCellOptions {
   /** The host has authorized this session. Explicit application and URL denials still apply. */
   acceptDefaultApproval?: boolean
   onDispatch?: (event: DispatchEvent) => void
-  onStop?: (phase: 'expired' | 'interrupted') => void
+  onStop?: (phase: 'expired' | 'interrupted' | 'user_takeover') => void
 }
 
 // Keep image payloads on the host. Scripts receive only observation metadata.
@@ -101,6 +101,9 @@ export class DesktopCell {
   private readonly views = new Map<string, WindowView>()
   private apps = new Set<string>()
   private observeAfter = 0
+  private interruption?: 'pointer_moved' | 'user_takeover' | 'observation_invalidated'
+
+  get inputInterruption() { return this.interruption }
   // Only a verified action or the app we just launched can replace the focus baseline.
   private foreground?: string | null
   private launchedExecutable?: string
@@ -144,14 +147,21 @@ export class DesktopCell {
       signal.throwIfAborted()
       if (config.onDispatch) unsubscribe.push(session.onDispatch(config.onDispatch))
       const { onStop } = config
-      if (onStop) unsubscribe.push(session.onState(phase => {
-        if (phase === 'expired' || phase === 'interrupted') onStop(phase)
+      let cell: DesktopCell | undefined
+      let taken = false
+      unsubscribe.push(session.onState(phase => {
+        if (phase === 'user_takeover') {
+          taken = true
+          if (cell) cell.interruption = phase
+        }
+        if (phase === 'expired' || phase === 'interrupted' || phase === 'user_takeover') onStop?.(phase)
       }))
       const caps = await session.capabilities()
       if (!caps.desktopLease) throw new Error('script runtime requires desktopLease support')
       const required = mode === 'desktop' ? 'desktopScreenshotPixels' : 'observedActions'
       if (!caps[required]) throw new Error(mode + ' mode requires ' + required + ' support')
       signal.throwIfAborted()
+      if (!caps.inputInterruption) throw new Error('script runtime requires inputInterruption support')
       if (lease?.reused) await session.startTurn(turn, { reloadPolicy: true })
       else await session.start(turn)
       const { policy } = await session.getPolicy()
@@ -166,8 +176,10 @@ export class DesktopCell {
       if (acceptApproval) await session.setPolicy({ ...policy, defaultAppAccess: 'allow' })
       kernel = await (resume ? resume() : ComputerKernel.create(signal, mode))
       signal.throwIfAborted()
-      return new DesktopCell(session, kernel, finish, config.enableWrites !== false, config.cursorStyle ?? 'hidden',
+      cell = new DesktopCell(session, kernel, finish, config.enableWrites !== false, config.cursorStyle ?? 'hidden',
         mode === 'desktop' ? new DesktopClient(session, !!environment) : undefined, environment)
+      if (taken) cell.interruption = 'user_takeover'
+      return cell
     } catch (error) {
       kernel?.dispose()
       await finish(true)
@@ -226,6 +238,15 @@ export class DesktopCell {
 
   async run(code: string, signal: AbortSignal): Promise<CellResult> {
     if (this.isClosed) throw new Error('desktop cell is closed')
+    const recovering = !!this.interruption
+    let observed = false
+    // This latch outlives guest try/catch. Only a later, read-only cell can recover.
+    let interrupted: Error | undefined
+    const checkInterruption = () => {
+      if (this.interruption === 'user_takeover') throw new Error('User took control. Stop and wait for an explicit request to continue.')
+      if (interrupted) throw interrupted
+    }
+    checkInterruption()
     const content: CellBlock[] = []
     const receipts: string[] = []
     let lastReceipt = '', repetitions = 0
@@ -260,7 +281,12 @@ export class DesktopCell {
     const invoke = async (method: string, [ref, arg, owner]: unknown[]) => {
       // Shutdown already releases held input. Preserve the original failure from the drag.
       if (method === 'cancelDrag' && !this.session.alive) return null
+      checkInterruption()
+      if (recovering && !['desktopObserve', 'windows', 'apps', 'observe', 'show', 'showView', 'cancelDrag'].includes(method)) {
+        throw new Error('This recovery call is read-only. Observe first and inspect the result in a new model response.')
+      }
       if (method === 'desktopObserve' || method === 'observe') await this.waitForObservation(signal)
+      checkInterruption()
       check()
       const keyboard = method === 'type' || method === 'press'
       try {
@@ -268,9 +294,14 @@ export class DesktopCell {
         if (this.desktop) {
           if (method === 'cancelDrag' && typeof ref === 'string') { await this.desktop.cancelOwnedDrag(ref); return null }
           if (method === 'desktopClose') { await this.desktop.close(); return null }
-          if (method === 'desktopObserve') return await this.desktop.observe(this.cursorStyle, image)
+          if (method === 'desktopObserve') {
+            const size = await this.desktop.observe(this.cursorStyle, image)
+            observed = true
+            return size
+          }
           if (method !== 'desktopInput' || typeof ref !== 'string') throw new Error('invalid desktop operation')
           if (!this.writes) throw new Error('desktop writes are disabled')
+          if (this.foreground === null) throw new Error('foreground changed; this turn can only read back')
           inputInFlight = 'desktop ' + ref
           await this.desktop.input(ref, arg, typeof owner === 'string' ? owner : undefined)
           recordAction('sent', inputInFlight + ': sent')
@@ -325,6 +356,8 @@ export class DesktopCell {
           const view = await w.observe(viewOptions(arg, this.cursorStyle))
           check()
           for (const shot of view.observation.screenshots ?? []) image(shot)
+          if (recovering && !view.observation.screenshots?.length) print(view.observation.tree)
+          observed = true
           for (const [id, old] of this.views) if (old.observation.window.windowId === w.windowId) this.views.delete(id)
           if (this.views.size >= 4) this.views.delete(this.views.keys().next().value!)
           const viewRef = randomUUID()
@@ -349,10 +382,20 @@ export class DesktopCell {
         return receipt
       } catch (error) {
         if (method === 'desktopObserve' || (method === 'desktopInput' && owner === undefined)) await this.desktop?.cancelDrag()
+        const data = (error as { data?: { kind?: string; dispatched?: Dispatched } } | null)?.data
         if (error instanceof ActionFailure) {
           recordAction(error.dispatched, (inputInFlight ?? method) + ': ' + error.dispatched)
         }
-        const data = (error as { data?: { kind?: string } } | null)?.data
+        if (data?.kind === 'pointer_moved' || data?.kind === 'user_takeover' || (this.desktop && data?.kind === 'observation_invalidated')) {
+          if (this.interruption !== 'user_takeover') this.interruption = data.kind
+          this.views.clear()
+          if (inputInFlight && !(error instanceof ActionFailure)) {
+            const sent = data.dispatched ?? 'possibly_sent'
+            recordAction(sent, inputInFlight + ': ' + sent)
+          }
+          interrupted = new Error(String(error) + ' Remaining operations skipped. Check prior effects before repeating any action.')
+          throw interrupted
+        }
         if (data?.kind === 'foreground_changed' || data?.kind === 'keyboard_focus_changed' ||
             ((keyboard || method === 'click' || method === 'launch') &&
               error instanceof ActionFailure && error.dispatched === 'possibly_sent')) {
@@ -367,6 +410,8 @@ export class DesktopCell {
     }
     try {
       await this.kernel.run(code, invoke, signal)
+      checkInterruption()
+      if (recovering && observed) this.interruption = undefined
     } catch (error) {
       if (this.kernel.isClosed) await this.session.dispose()
       else await this.desktop?.cancelDrag()

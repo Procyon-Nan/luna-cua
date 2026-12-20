@@ -99,6 +99,29 @@ impl PendingApproval {
     }
 }
 
+struct DesktopContext {
+    foreground: Option<WindowId>,
+    displays: Vec<Rect>,
+}
+
+impl DesktopContext {
+    fn current() -> Result<Self> {
+        Ok(Self {
+            foreground: WindowId::from_hwnd(input::foreground_window()),
+            displays: lunacua_native::win::capture::display_layout()?,
+        })
+    }
+
+    fn validate(&self, dragging: bool) -> Result<()> {
+        let current = Self::current()?;
+        if self.displays != current.displays {
+            return Err(Error::ObservationInvalidated { reason: "display layout changed" });
+        }
+        if !dragging && self.foreground != current.foreground { return Err(Error::ForegroundChanged); }
+        Ok(())
+    }
+}
+
 pub struct Server {
     pub uia: Uia,
     pub registry: Registry,
@@ -112,6 +135,7 @@ pub struct Server {
     overlay: Option<Overlay>,
     /// 桌面截图注册表。桌面级坐标动作必须引用其中的一张。
     shots: Shots,
+    desktop_context: Option<DesktopContext>,
     /// 访问策略与审批票据。
     guard: Guard,
     // Trusted host approval for this one dispatch. Never retained while awaiting the next frame.
@@ -119,7 +143,9 @@ pub struct Server {
     challenge: Option<PendingApproval>,
     /// 当前回合。物理状态的作用域。
     turn: Turn,
-    escape: Option<crate::escape::EscapeWatch>,
+    monitor: Option<crate::monitor::InputMonitor>,
+    notify: std::sync::mpsc::SyncSender<crate::Message>,
+    observed_revision: Option<u64>,
     /// 本次请求里产生的派发事件。分发结束时由调用方取出写回。
     pending: Vec<Value>,
 }
@@ -133,7 +159,7 @@ impl Drop for Server {
 }
 
 impl Server {
-    pub fn new() -> Result<Self> {
+    pub fn new(notify: std::sync::mpsc::SyncSender<crate::Message>) -> Result<Self> {
         // DPI 感知必须在任何窗口查询之前设定，否则返回的坐标是被虚拟化的逻辑
         // 像素，与 `SendInput` 的物理像素单位不一致。
         // 已设置 DPI 策略的进程沿用原设置。
@@ -151,11 +177,14 @@ impl Server {
             cursor: None,
             overlay: None,
             shots: Shots::default(),
+            desktop_context: None,
             guard: Guard::load()?,
             approved_app: None,
             challenge: None,
             turn: Turn::default(),
-            escape: None,
+            monitor: None,
+            notify,
+            observed_revision: None,
             pending: Vec::new(),
         })
     }
@@ -259,7 +288,53 @@ impl Server {
             if let Some(event) = self.expire_turn()? { self.pending.push(event); }
             return Err(Error::InvalidParams { detail: "desktop control requires an active turn".into() });
         }
-        action(self, params)
+        // Cleanup must remain available after losing input ownership.
+        if matches!(method, "interrupt" | "desktop_cancel" | "desktop_close" | "stop_audio_recording"
+            | "restore_system_cursor" | "stop_overlay" | "overlay_cursor" | "overlay_pill") {
+            return action(self, params);
+        }
+        self.guarded(method, |server| action(server, params))
+    }
+
+    fn guarded(&mut self, method: &str, run: impl FnOnce(&mut Self) -> Result<Value>) -> Result<Value> {
+        let revision = action::user_revision();
+        let observing = matches!(method, "capture_desktop" | "observe");
+        if crate::monitor::taken() || crate::monitor::moving()
+            || self.observed_revision.map_or(!observing, |previous| previous != revision) {
+            return self.interrupted("not_sent");
+        }
+        if method.starts_with("desktop_") && method != "desktop_mouse_up" {
+            if let Some(context) = &self.desktop_context {
+                // Dragging between applications may change focus but never the display layout.
+                if let Err(error) = context.validate(method == "desktop_move" && input::dragging()) {
+                    input::release_buttons()?;
+                    return Err(error);
+                }
+            }
+        }
+        let result = run(self);
+        if revision != action::user_revision() || crate::monitor::taken() {
+            // The operation may already have dispatched a prefix before the hook fired.
+            let dispatched = match &result {
+                _ if observing => "not_sent",
+                Ok(value) if value["dispatched"] == "sent" => "sent",
+                _ => "possibly_sent",
+            };
+            return self.interrupted(dispatched);
+        }
+        if observing && result.is_ok() { self.observed_revision = Some(revision); }
+        result
+    }
+
+    fn interrupted(&mut self, dispatched: &'static str) -> Result<Value> {
+        self.observed_revision = None;
+        self.registry.clear();
+        self.shots.clear();
+        self.desktop_context = None;
+        self.challenge = None;
+        self.overlay = None;
+        input::release_buttons()?;
+        Err(Error::UserInput { takeover: crate::monitor::taken(), dispatched })
     }
 
     fn capabilities(&self) -> Value {
@@ -267,6 +342,7 @@ impl Server {
             "protocolVersion": VERSION,
             "desktopLease": true,
             "isolatedTurns": true,
+            "inputInterruption": true,
             "observedActions": true,
             "desktopScreenshotPixels": true,
             "foregroundHandoff": true,
@@ -295,11 +371,10 @@ impl Server {
 
     fn start_lease(&mut self, id: &str) -> Result<()> {
         self.turn.start(id)?;
-        if self.escape.is_none() {
-            match crate::escape::EscapeWatch::start() {
-                Ok(watch) => self.escape = Some(watch),
-                Err(error) => { self.turn.end(); return Err(error); }
-            }
+        self.observed_revision = Some(action::user_revision());
+        match crate::monitor::InputMonitor::start(self.notify.clone()) {
+            Ok(monitor) => self.monitor = Some(monitor),
+            Err(error) => { self.turn.end(); return Err(error); }
         }
         Ok(())
     }
@@ -388,6 +463,7 @@ impl Server {
             self.guard = Guard::load()?;
         } else if self.turn.is_active() {
             self.release_turn_state()?;
+            if let Some(monitor) = self.monitor.take() { monitor.stop()?; }
         }
         self.start_lease(id)?;
         Ok(json!({ "turnId": id, "epoch": self.epoch() }))
@@ -412,7 +488,7 @@ impl Server {
         self.challenge = None;
         if !self.turn.is_active() { return Ok(false); }
         let cleanup = self.release_turn_state();
-        let stopped = self.escape.take().map_or(Ok(()), crate::escape::EscapeWatch::stop);
+        let stopped = self.monitor.take().map_or(Ok(()), crate::monitor::InputMonitor::stop);
         self.turn.end();
         cleanup?;
         stopped?;
@@ -425,6 +501,7 @@ impl Server {
         let released = input::release_buttons();
         self.registry.clear();
         self.shots.clear();
+        self.desktop_context = None;
         self.recorder = None;
         self.overlay = None;
         self.cursor = None;
@@ -625,6 +702,7 @@ impl Server {
         input::ensure_input_allowed(id.pid)?;
         Self::check_expected_foreground(params)?;
         self.registry.clear();
+        action::ensure_input_frame()?;
         window::restore(hwnd)?;
         window::resolve(id)?;
         input::activate(hwnd)?;
@@ -1271,6 +1349,7 @@ impl Server {
     fn desktop_close(&mut self) -> Result<Value> {
         input::release_buttons()?;
         self.shots.clear();
+        self.desktop_context = None;
         Ok(json!({ "ok": true, "stopped": false }))
     }
 
@@ -1377,6 +1456,7 @@ impl Server {
     /// Capture the physical virtual desktop at native resolution unless a width is requested.
     fn capture_desktop(&mut self, params: &Value) -> Result<Value> {
         let options = capture_options(params)?;
+        let context = DesktopContext::current()?;
         let shot = lunacua_native::win::capture::capture_desktop(
             options.max_width.unwrap_or(0), options.cursor_style,
         )?;
@@ -1385,6 +1465,11 @@ impl Server {
         if 4 * shot.jpeg.len().div_ceil(3) > crate::framing::MAX_WRITE_FRAME - 1024 {
             return Err(Error::Unsupported { feature: "desktop screenshot exceeds transport size; request maxWidth" });
         }
+        context.validate(false)?;
+        if self.desktop_context.as_ref().is_some_and(|old| old.displays != context.displays) {
+            self.shots.clear();
+        }
+        self.desktop_context = Some(context);
         let id = self.shots.record(Rect {
             x: shot.origin_x,
             y: shot.origin_y,
@@ -1751,6 +1836,36 @@ pub fn base64(bytes: &[u8]) -> String {
         });
     }
     out
+}
+
+#[cfg(test)]
+mod interruption_tests {
+    use super::*;
+
+    #[test]
+    fn stale_frames_and_interrupted_observations_never_restore_control() {
+        let mut server = Server::new(std::sync::mpsc::sync_channel(0).0).unwrap();
+        let observe = |_: &mut Server| Ok(json!({}));
+        server.guarded("capture_desktop", observe).unwrap();
+        action::invalidate_observations();
+        let stale = server.guarded("desktop_press_key", |_| panic!("stale input"));
+        assert!(matches!(stale, Err(Error::UserInput { takeover: false, dispatched: "not_sent" })));
+        let mixed = server.guarded("observe", |s| {
+            action::invalidate_observations();
+            observe(s)
+        });
+        assert!(matches!(mixed, Err(Error::UserInput { .. })));
+        assert!(server.guarded("activate_window", |_| panic!("missed interruption")).is_err());
+        server.guarded("observe", observe).unwrap();
+        action::begin_input_frame(0);
+        let typing = server.guarded("view_type", |_| {
+            action::ensure_input_frame()?;
+            action::invalidate_observations();
+            action::ensure_input_frame()?;
+            panic!("next character must be fenced")
+        });
+        assert!(matches!(typing, Err(Error::UserInput { dispatched: "possibly_sent", .. })));
+    }
 }
 
 #[cfg(test)]

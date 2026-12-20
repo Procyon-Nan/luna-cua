@@ -97,7 +97,7 @@ pub struct Observed {
 
 /// 主线程持有的 worker 句柄。
 pub struct Uia {
-    tx: Sender<Command>,
+    tx: Sender<(super::action::InputFrame, Command)>,
     /// worker 是否仍然可信。超时后置为 false，下次调用重建。
     healthy: bool,
     epoch: u64,
@@ -267,14 +267,14 @@ impl Uia {
         mut build: impl FnMut(Sender<Result<T>>) -> Command,
     ) -> Result<T> {
         let (reply_tx, reply_rx) = channel();
-        if self.healthy && self.tx.send(build(reply_tx)).is_ok() {
+        if self.healthy && self.tx.send((super::action::input_frame(), build(reply_tx))).is_ok() {
             return wait(reply_rx, timeout_ms, self);
         }
         // worker 已退出或不可信。重建一次，仍失败则如实报错。
         self.respawn()?;
         let (reply_tx, reply_rx) = channel();
         self.tx
-            .send(build(reply_tx))
+            .send((super::action::input_frame(), build(reply_tx)))
             .map_err(|_| Error::Unsupported {
                 feature: "accessibility worker is unavailable",
             })?;
@@ -311,7 +311,7 @@ fn wait<T>(rx: Receiver<Result<T>>, timeout_ms: u64, owner: &mut Uia) -> Result<
     }
 }
 
-fn spawn_worker(rx: Receiver<Command>) -> Result<()> {
+fn spawn_worker(rx: Receiver<(super::action::InputFrame, Command)>) -> Result<()> {
     let (ready_tx, ready_rx) = channel::<Result<()>>();
     std::thread::Builder::new()
         .name("lunacua-uia".into())
@@ -326,7 +326,8 @@ fn spawn_worker(rx: Receiver<Command>) -> Result<()> {
                     return;
                 }
             };
-            while let Ok(command) = rx.recv() {
+            while let Ok((frame, command)) = rx.recv() {
+                super::action::set_input_frame(frame);
                 run(&session, command);
             }
         })

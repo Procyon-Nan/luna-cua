@@ -105,6 +105,8 @@ JSON-RPC 2.0 三种：
 
 `session.start` 打开首个回合并取得桌面租约。同一 Windows 登录会话的另一个 helper 争用时立即返回 `-32013`（`data.kind: "desktop_busy"`）。回合结束或切换时，清理执行器按住的鼠标键、覆盖层、光标抑制，以及已登记的观察。观察不能跨回合复用。
 
+支持 `inputInterruption` 的 Windows helper 在自主操作租约内区分物理输入和注入事件。用户介入引起的 RPC 错误码为 `-32014`，`data.kind` 为 `pointer_moved` 或 `user_takeover`，`data.dispatched` 保留 `not_sent`、`sent` 或 `possibly_sent`。前者要求指针停止后重新调用 `capture_desktop` 或 `observe`，后者禁止本回合继续控制。清理和结束回合仍可用。空闲时的用户接管通过 `event.state` 通知宿主。Escape 继续使用退出码 130。
+
 原生回合空闲五分钟到期后，helper 清理回合、释放租约，并发送 `event.state`（`phase: "expired"`）。ChatLuna 收到通知即关闭对应 JS 环境；新回合需重新枚举与观察。
 
 ### 会话
@@ -432,7 +434,7 @@ ChatLuna 使用 `tool:computer_run` 作为唯一的用户授权入口。工具�
 还有状态事件：
 
 ```jsonc
-{"jsonrpc": "2.0", "method": "event.state", "params": {"phase": "observing" | "acting" | "idle" | "interrupted" | "expired"}}
+{"jsonrpc": "2.0", "method": "event.state", "params": {"phase": "observing" | "acting" | "idle" | "interrupted" | "expired" | "user_takeover"}}
 ```
 
 派发通知记录输入投递；状态通知报告会话阶段。

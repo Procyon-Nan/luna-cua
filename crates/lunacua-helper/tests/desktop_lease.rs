@@ -95,6 +95,7 @@ fn independent_helpers_transfer_desktop_ownership() {
     let caps = a.ok("capabilities");
     assert_eq!(caps["desktopLease"], true);
     assert_eq!(caps["isolatedTurns"], true);
+    assert_eq!(caps["inputInterruption"], true);
     assert_eq!(caps["observedActions"], true);
     a.ok("session.start");
     b.busy("session.start");

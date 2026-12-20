@@ -39,6 +39,12 @@ for await (const chunk of process.stdin) {
     if (buffered.length < 4 + size) break
     const { id, method, params } = JSON.parse(buffered.subarray(4, 4 + size))
     buffered = buffered.subarray(4 + size)
+    if (method === process.env.FIXTURE_INTERRUPT_METHOD) {
+      delete process.env.FIXTURE_INTERRUPT_METHOD
+      const kind = process.env.FIXTURE_INTERRUPT_KIND
+      write({ id, error: { code: -32014, message: kind, data: { kind, dispatched: 'possibly_sent' } } })
+      continue
+    }
     if (process.env.FIXTURE_CURSOR_STYLE && (method === 'capture_desktop' || method === 'observe') &&
         (params.cursorStyle !== process.env.FIXTURE_CURSOR_STYLE || (method === 'observe' && params.maxWidth !== 0))) {
       write({ id, error: { code: -32602, message: 'unexpected cursor style or screenshot resolution' } })
@@ -130,7 +136,7 @@ for await (const chunk of process.stdin) {
         body = { result: { dispatched:'sent', route:method === 'desktop_paste' ? 'clipboard' : 'send_input' } }
       }
     } else if (method === 'capabilities') {
-      body = { result: { ...wire.capabilities, epoch: process.pid, isolatedTurns: !process.env.FIXTURE_LEGACY_TURNS,
+      body = { result: { ...wire.capabilities, inputInterruption: true, epoch: process.pid, isolatedTurns: !process.env.FIXTURE_LEGACY_TURNS,
         ...(process.env.FIXTURE_LEGACY_DESKTOP ? { desktopView:true } : { desktopScreenshotPixels:true }), foregroundHandoff: process.env.FIXTURE_OLD_ACTIONS !== '1', desktopLease: process.env.FIXTURE_NO_LEASE !== '1',
         observedActions: process.env.FIXTURE_OLD_ACTIONS !== '1', protocolVersion: Number(process.env.FIXTURE_PROTOCOL ?? wire.capabilities.protocolVersion) } }
     } else if (method === 'policy.get') {

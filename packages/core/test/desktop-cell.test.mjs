@@ -512,3 +512,34 @@ test('a new cell preserves the helper approval policy by default', async t => {
   assert.equal((await session.getPolicy()).policy.defaultAppAccess, 'approve')
   await assert.rejects(cell.run('var [,mail]=await computer.windows(); await mail.activate()', signal), /approval/i)
 })
+
+test('pointer interruption survives guest catch and requires a separate successful observation', async t => {
+  const cell = await start({ mode: 'desktop' }, {
+    FIXTURE_INTERRUPT_METHOD: 'desktop_type_text', FIXTURE_INTERRUPT_KIND: 'pointer_moved',
+  }).cell
+  t.after(() => cell.close())
+  const run = code => cell.run(code, signal)
+  await assert.rejects(run(`
+    await desktop.observe()
+    await desktop.press('Tab')
+    try { await desktop.type('abc') } catch {}
+    try { await desktop.observe(); await desktop.press('Enter') } catch {}
+  `), /pointer_moved[\s\S]*press: sent[\s\S]*type: possibly_sent/)
+  assert.equal(cell.inputInterruption, 'pointer_moved')
+  await assert.rejects(run("await desktop.observe(); await desktop.press('Enter')"), /read-only/)
+  assert.equal(cell.inputInterruption, 'pointer_moved')
+  const result = await run('await desktop.observe()')
+  assert.equal(result.content.at(-1).type, 'image')
+  assert.equal(cell.inputInterruption, undefined)
+  await run("await desktop.press('Tab')")
+})
+
+test('user takeover during window observation blocks all further calls on this cell', async t => {
+  const cell = await start({}, {
+    FIXTURE_INTERRUPT_METHOD: 'observe', FIXTURE_INTERRUPT_KIND: 'user_takeover',
+  }).cell
+  t.after(() => cell.close())
+  await assert.rejects(cell.run('var [w] = await computer.windows(); try { await w.observe() } catch {}', signal), /User took control/)
+  assert.equal(cell.inputInterruption, 'user_takeover')
+  await assert.rejects(cell.run('await w.activate()', signal), /User took control/)
+})

@@ -69,7 +69,10 @@ export class Session {
 
   constructor(options: SessionOptions) {
     this.transport = new Transport(options)
-    this.onState(phase => { if (phase === 'expired' || phase === 'interrupted') this.generation++ })
+    this.onState(phase => {
+      if (phase === 'expired' || phase === 'interrupted') this.generation++
+      if (phase === 'user_takeover') this.inputRevision++
+    })
   }
 
   /** helper 的进程世代。每次重启都变。 */

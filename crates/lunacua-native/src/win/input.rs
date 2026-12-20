@@ -90,6 +90,7 @@ pub fn activate(hwnd: HWND) -> Result<()> {
         }
 
         // 1. 直接尝试。返回值不可靠，以 GetForegroundWindow 为准。
+        super::action::ensure_input_frame()?;
         let _ = SetForegroundWindow(hwnd);
         if GetForegroundWindow() == hwnd {
             return Ok(());
@@ -107,8 +108,10 @@ pub fn activate(hwnd: HWND) -> Result<()> {
             && foreground_thread != self_thread
             && AttachThreadInput(self_thread, foreground_thread, true).as_bool();
 
-        let _ = SetForegroundWindow(hwnd);
-        let _ = BringWindowToTop(hwnd);
+        if super::action::ensure_input_frame().is_ok() {
+            let _ = SetForegroundWindow(hwnd);
+            if super::action::ensure_input_frame().is_ok() { let _ = BringWindowToTop(hwnd); }
+        }
         let confirmed = GetForegroundWindow() == hwnd;
 
         if attached {
@@ -120,6 +123,7 @@ pub fn activate(hwnd: HWND) -> Result<()> {
 
         // 3. 提到 Z 序顶端再试一次。SWP_NOACTIVATE 保持用户当前的焦点不被
         //    我们抢走，只改变叠放次序；随后仍以 GetForegroundWindow 判定。
+        super::action::ensure_input_frame()?;
         let _ = SetWindowPos(
             hwnd,
             Some(HWND_TOP),
@@ -129,6 +133,7 @@ pub fn activate(hwnd: HWND) -> Result<()> {
             0,
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
         );
+        super::action::ensure_input_frame()?;
         let _ = SetForegroundWindow(hwnd);
         if GetForegroundWindow() == hwnd {
             return Ok(());
@@ -163,6 +168,11 @@ fn send(inputs: &[INPUT]) -> Result<()> {
 
 // Only the prefix accepted by Windows may contribute a mouse button that cleanup has to lift.
 static HELD_BUTTONS: std::sync::Mutex<u8> = std::sync::Mutex::new(0);
+/// A hook cannot wait on a dispatch that is itself waiting for the hook.
+pub fn dragging() -> bool {
+    HELD_BUTTONS.try_lock().map_or(true, |held| *held != 0)
+}
+
 const BUTTONS: [MouseButton; 3] = [MouseButton::Left, MouseButton::Right, MouseButton::Middle];
 
 fn record_buttons(held: &mut u8, accepted: &[INPUT]) {
@@ -240,8 +250,8 @@ fn release_keys(held: &mut Vec<HeldKey>) -> Result<()> {
 }
 
 fn send_keys(events: &[INPUT]) -> Result<()> {
-    super::action::ensure_input_frame()?;
     let mut held = HELD_KEYS.lock().unwrap();
+    super::action::ensure_input_frame()?;
     if !held.is_empty() { return Err(Error::InputOutcomeUnknown { detail: "keyboard cleanup is pending".into() }); }
     let sent = unsafe { SendInput(events, std::mem::size_of::<INPUT>() as i32) } as usize;
     if sent == events.len() { return Ok(()); }
@@ -589,7 +599,7 @@ pub fn set_clipboard_text(text: &str) -> Result<()> {
         let owner = CreateWindowExW(Default::default(), w!("STATIC"), None, Default::default(),
             0, 0, 0, 0, Some(HWND_MESSAGE), None, None, None).map_err(clipboard_error("CreateWindowExW(clipboard)"))?;
         let result = OpenClipboard(Some(owner)).map_err(clipboard_error("OpenClipboard")).and_then(|()| {
-            let write = EmptyClipboard().map_err(clipboard_error("EmptyClipboard")).and_then(|()| {
+            let write = super::action::ensure_input_frame().and_then(|()| EmptyClipboard().map_err(clipboard_error("EmptyClipboard"))).and_then(|()| {
                 SetClipboardData(13, Some(windows::Win32::Foundation::HANDLE(handle.0)))
                     .map_err(clipboard_error("SetClipboardData"))
             });

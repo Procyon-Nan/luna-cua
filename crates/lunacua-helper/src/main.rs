@@ -13,7 +13,7 @@
 //! - UIA 线程：由 `Uia` 内部管理，主线程只做 `recv_timeout`。
 //! - 父进程监视线程：通知主线程停止接收动作并释放租约。
 
-mod escape;
+mod monitor;
 mod framing;
 mod protocol;
 mod window_protocol;
@@ -61,7 +61,7 @@ fn main() {
         watch_parent(pid, tx.clone());
     }
 
-    let mut server = match Server::new() {
+    let mut server = match Server::new(tx.clone()) {
         Ok(server) => server,
         Err(e) => {
             // 启动失败要在第一条响应之前让调用方看到原因，否则它只会等超时。
@@ -125,6 +125,12 @@ fn main() {
             }
         };
         let request = match message {
+            Message::Takeover => {
+                if write_value(&mut output, &json!({
+                    "jsonrpc": "2.0", "method": "event.state", "params": { "phase": "user_takeover" }
+                })).is_err() { break; }
+                continue;
+            }
             Message::ParentExited => {
                 status = 1;
                 break;
@@ -166,6 +172,9 @@ fn main() {
                             lunacua_native::Error::HResult { call: "ActivateApplication", .. } => "possibly_sent",
                         _ => "not_sent",
                     });
+                }
+                if let lunacua_native::Error::UserInput { dispatched, .. } = &e {
+                    data["dispatched"] = json!(dispatched);
                 }
                 // 审批请求必须进 `data`：客户端要拿它显示「哪个应用、什么风险、
                 // 能否一直允许」，并在 `policy.approve` 里回填 `app`。塞进
@@ -228,6 +237,7 @@ enum Message {
     Request(u64, serde_json::Result<Value>),
     End(lunacua_native::Result<()>),
     ParentExited,
+    Takeover,
 }
 
 fn write_value<W: Write>(writer: &mut W, value: &Value) -> Result<(), lunacua_native::error::Error> {
@@ -265,6 +275,8 @@ fn error_kind(error: &lunacua_native::error::Error) -> &'static str {
         Error::PatternUnavailable { .. } => "pattern_unavailable",
         Error::IntegrityBlocked { .. } => "integrity_blocked",
         Error::PointOutsideTarget { .. } => "point_outside_target",
+        Error::UserInput { takeover: true, .. } => "user_takeover",
+        Error::UserInput { takeover: false, .. } => "pointer_moved",
         Error::ObservationInvalidated { .. } => "observation_invalidated",
         Error::InputOutcomeUnknown { .. } => "input_outcome_unknown",
         Error::Win32 { .. } => "win32",
