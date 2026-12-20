@@ -115,6 +115,9 @@ for await (const chunk of process.stdin) {
       }
       body = { result: { id: String(++desktopObservation), width: 100, height: 50, originX: -200, originY: 20,
         sourceWidth: 200, sourceHeight: 100, mediaType:'image/jpeg', data:'YWJj', bytes:3 } }
+      if (params.display === 2 && params.overview) {
+        Object.assign(body.result, { display: 2, displayCount: 3, dragReleased: true, overview: { mediaType: 'image/jpeg', data: 'ZGVm', bytes: 3 } })
+      }
     } else if (!desktopObservation && ['desktop_click','desktop_move','desktop_scroll','desktop_mouse_down'].includes(method)) {
       body = { error: { code:-32602, message:'Take a new desktop screenshot before sending input', data:{ dispatched:'not_sent' } } }
     } else if (method === 'desktop_click') {

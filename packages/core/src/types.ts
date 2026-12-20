@@ -117,6 +117,7 @@ export interface Capabilities {
   /** Declared only by older helpers that implement shell_show. */
   desktopView?: boolean
   desktopScreenshotPixels?: boolean
+  displaySelection?: boolean
   epoch: number
   platform: string
   screenshot: boolean
@@ -354,7 +355,21 @@ export interface AudioParams {
   maxDurationMs?: number
 }
 
-export interface DesktopCaptureParams {
+export interface DisplayOptions {
+  /** One-based display number. Omit to keep the current display. */
+  display?: number | 'all'
+  /** Numbered thumbnails of other displays, included on the first capture by default. */
+  overview?: boolean
+}
+
+export interface DesktopScreenshot extends Screenshot {
+  dragReleased?: boolean
+  display?: number | 'all'
+  displayCount?: number
+  overview?: Pick<Screenshot, 'mediaType' | 'bytes' | 'data'>
+}
+
+export interface DesktopCaptureParams extends DisplayOptions {
   cursorStyle?: CursorStyle
   /** 截图的最大宽度，0 表示保持原尺寸。 */
   maxWidth?: number

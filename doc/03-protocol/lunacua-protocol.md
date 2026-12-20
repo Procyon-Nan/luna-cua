@@ -254,8 +254,8 @@ JSON-RPC 2.0 三种：
 // drag
 {"observationId": "obs_7f3a", "from": {"x":200,"y":300}, "to": {"x":400,"y":300}, "durationMs": 500}
 
-// capture_desktop：整桌面截图，不需要窗口。省略 maxWidth 时按原始像素截图。
-{"maxWidth": 1600, "cursorStyle": "system"}
+// capture_desktop 省略 maxWidth 时保留原始像素。
+{"display": 2, "overview": true, "maxWidth": 1600, "cursorStyle": "system"}
 
 // start_audio_recording / stop_audio_recording：WASAPI loopback
 {"maxDurationMs": 60000}      // 默认 60000，上限 300000
@@ -281,11 +281,15 @@ JSON-RPC 2.0 三种：
 
 ### 桌面级输入
 
-全桌面操作以最新截图左上角为原点。点击、移动、滚动和按下鼠标直接传截图上的像素 `x, y`。
+支持 `displaySelection` 的执行器每回合首次默认选择指针所在屏幕，后续沿用选择。`display` 接受从 1 开始的编号或 `"all"`。编号按显示器物理原点的 X、Y 升序排列。多屏主图返回 `display` 与 `displayCount`。首次默认附加其他屏幕的编号概览，可用 `overview: true` 再次请求。概览只有 `mediaType`、`bytes`、`data`，不登记为操作截图。
+
+切换屏幕或布局改变会作废旧截图，若执行器因此释放拖动，结果包含 `dragReleased: true`。观察不会移动指针或转移键盘焦点。
+
+桌面操作以最新截图左上角为原点。点击、移动、滚动和按下鼠标直接传截图上的像素 `x, y`。
 
 | 方法 | 作用 |
 |---|---|
-| `capture_desktop` | 拼接显示器，默认原始像素，返回 `desktop-<n>`、物理原点、编码和源尺寸及 JPEG 数据 |
+| `capture_desktop` | 采集指定范围，默认原始像素，返回 `desktop-<n>`、物理原点、编码和源尺寸及 JPEG 数据 |
 | `desktop_click` / `desktop_move` / `desktop_scroll` | 坐标动作 |
 | `desktop_mouse_down` / `desktop_mouse_up` | 按下 / 抬起，供拖拽句柄使用 |
 | `desktop_drag` | 按 `path` 依次拖过一串点 |

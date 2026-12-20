@@ -184,9 +184,23 @@ impl Capturer {
 
 /// Capture every visible monitor into one image in virtual-screen pixel coordinates.
 pub fn capture_desktop(max_width: u32, cursor_style: CursorStyle) -> Result<Shot> {
+    capture_monitors(displays()?, max_width, cursor_style)
+}
+
+/// Display numbers are one-based and follow display_layout's physical ordering.
+pub fn capture_display(index: usize, overview: bool, max_width: u32, style: CursorStyle) -> Result<(Shot, Option<Vec<u8>>)> {
+    let mut monitors = displays()?;
+    if !(1..=monitors.len()).contains(&index) {
+        return Err(Error::InvalidParams { detail: format!("unknown display {index}") });
+    }
+    let selected = monitors.remove(index - 1);
+    let sheet = if overview && !monitors.is_empty() { Some(contact_sheet(monitors, index)?) } else { None };
+    Ok((capture_monitors(vec![selected], max_width, style)?, sheet))
+}
+
+fn capture_monitors(monitors: Vec<(HMONITOR, Rect)>, max_width: u32, cursor_style: CursorStyle) -> Result<Shot> {
     let include_cursor = cursor_style == CursorStyle::System;
     let before = cursor_style.position()?;
-    let monitors = displays()?;
     let bounds = monitors.iter().map(|(_, rect)| *rect).reduce(union)
         .ok_or(Error::Unsupported { feature: "desktop capture without visible displays" })?;
     let full = Rect { x: 0, y: 0, width: bounds.width, height: bounds.height };
@@ -248,6 +262,65 @@ fn displays() -> Result<Vec<(HMONITOR, Rect)>> {
     }
     monitors.sort_by_key(|(_, r)| (r.x, r.y, r.width, r.height));
     Ok(monitors)
+}
+
+pub fn pointer_display(layout: &[Rect]) -> Result<usize> {
+    let mut p = windows::Win32::Foundation::POINT::default();
+    unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut p) }
+        .map_err(|e| Error::Win32 { call: "GetCursorPos", code: e.code().0 as u32 })?;
+    layout.iter().position(|r| r.contains(p.x, p.y)).map(|i| i + 1)
+        .ok_or(Error::ObservationInvalidated { reason: "pointer outside display layout" })
+}
+
+// Sample directly from each mapped BGRA frame. Only the small sheet is held in memory.
+fn contact_sheet(monitors: Vec<(HMONITOR, Rect)>, selected: usize) -> Result<Vec<u8>> {
+    const TILE: (usize, usize) = (320, 200);
+    let cols = monitors.len().min(3);
+    let w = TILE.0 * cols;
+    let h = TILE.1 * monitors.len().div_ceil(cols);
+    let mut sheet = vec![24u8; w * h * 4];
+    for (i, (monitor, _)) in monitors.into_iter().enumerate() {
+        let mut session = CaptureSession::new(monitor, false)?;
+        let frame = session.grab()?;
+        let (sw, sh) = (frame.width as usize, frame.height as usize);
+        let scale = (312.0 / sw as f32).min(192.0 / sh as f32);
+        let (tw, th) = ((sw as f32 * scale) as usize, (sh as f32 * scale) as usize);
+        let left = i % cols * TILE.0 + (TILE.0 - tw) / 2;
+        let top = i / cols * TILE.1 + (TILE.1 - th) / 2;
+        session.with_pixels(&frame, |pixels, pitch| {
+            for y in 0..th {
+                for x in 0..tw {
+                    let src = y * sh / th * pitch as usize + x * sw / tw * 4;
+                    let dst = ((top + y) * w + left + x) * 4;
+                    sheet[dst..dst + 4].copy_from_slice(&pixels[src..src + 4]);
+                }
+            }
+            Ok(())
+        })?;
+        let number = if i + 1 < selected { i + 1 } else { i + 2 };
+        draw_number(&mut sheet[(top * w + left) * 4..], w, number);
+    }
+    let rect = Rect { x: 0, y: 0, width: w as i32, height: h as i32 };
+    let (jpeg, _, _) = unsafe { encode(&mut sheet, w as u32 * 4, (w as u32, h as u32), rect, 0, None) }?;
+    Ok(jpeg)
+}
+
+fn draw_number(pixels: &mut [u8], stride: usize, number: usize) {
+    // 3×5 digits, four pixels per cell, with a solid margin for contrast.
+    const DIGITS: [[u8; 5]; 10] = [
+        [7,5,5,5,7], [2,6,2,2,7], [7,1,7,4,7], [7,1,7,1,7], [5,5,7,1,1],
+        [7,4,7,1,7], [7,4,7,5,7], [7,1,1,1,1], [7,5,7,5,7], [7,5,7,1,7],
+    ];
+    for (i, digit) in number.to_string().bytes().enumerate() {
+        let rows = DIGITS[(digit - b'0') as usize];
+        for y in 0..28 {
+            for x in 0..20 {
+                let offset = (y * stride + i * 20 + x) * 4;
+                let lit = (4..24).contains(&y) && (4..16).contains(&x) && rows[y / 4 - 1] & (8 >> (x / 4)) != 0;
+                pixels[offset..offset+4].copy_from_slice(if lit { &[255; 4] } else { &[180, 65, 20, 255] });
+            }
+        }
+    }
 }
 
 fn union(a: Rect, b: Rect) -> Rect {

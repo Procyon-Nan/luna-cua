@@ -163,6 +163,21 @@ test('observations wait only for the remaining interval after the latest input, 
   assert.deepEqual(waits, [65, 100, 100])
 })
 
+test('switching releases the drag and separates previews', async t => {
+  const cell = await start({ mode: 'desktop' }).cell
+  t.after(() => cell.close())
+  const result = await cell.run(`
+    await desktop.observe()
+    var drag = desktop.dragHandle()
+    await drag.start({x:1,y:2})
+    await desktop.observe({display:2,overview:true})
+  `, signal)
+  assert.match(result.content[2].text, /display 2 of 3/)
+  assert.match(result.content[4].text, /preview only/)
+  assert.equal(result.content[5].data, 'ZGVm')
+  await assert.rejects(cell.run('await drag.end()', signal), /no longer active/)
+})
+
 test('a rejected observation emits no partial caption and blocks input until the next observation', async t => {
   const cell = await start({ mode: 'desktop' }).cell
   t.after(() => cell.close())

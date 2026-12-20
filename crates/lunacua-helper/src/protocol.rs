@@ -40,6 +40,7 @@ const DEFAULT_CAPTURE_WIDTH: u32 = 1280;
 #[serde(rename_all = "camelCase")]
 struct CaptureOptions {
     max_width: Option<u32>,
+    overview: Option<bool>,
     #[serde(default)]
     cursor_style: CursorStyle,
 }
@@ -100,6 +101,7 @@ impl PendingApproval {
 }
 
 struct DesktopContext {
+    display: Option<usize>,
     foreground: Option<WindowId>,
     displays: Vec<Rect>,
 }
@@ -107,6 +109,7 @@ struct DesktopContext {
 impl DesktopContext {
     fn current() -> Result<Self> {
         Ok(Self {
+            display: None,
             foreground: WindowId::from_hwnd(input::foreground_window()),
             displays: lunacua_native::win::capture::display_layout()?,
         })
@@ -345,6 +348,7 @@ impl Server {
             "inputInterruption": true,
             "observedActions": true,
             "desktopScreenshotPixels": true,
+            "displaySelection": true,
             "foregroundHandoff": true,
             "epoch": self.epoch(),
             "platform": "windows",
@@ -1453,22 +1457,42 @@ impl Server {
 
     // ---------------------------------------------------------------- desktop
 
-    /// Capture the physical virtual desktop at native resolution unless a width is requested.
     fn capture_desktop(&mut self, params: &Value) -> Result<Value> {
+        use lunacua_native::win::capture;
         let options = capture_options(params)?;
-        let context = DesktopContext::current()?;
-        let shot = lunacua_native::win::capture::capture_desktop(
-            options.max_width.unwrap_or(0), options.cursor_style,
-        )?;
+        let mut context = DesktopContext::current()?;
+        let previous = self.desktop_context.as_ref().filter(|old| old.displays == context.displays);
+        context.display = match params.get("display") {
+            Some(value) if value == "all" => None,
+            Some(value) => Some(value.as_u64().filter(|&n| n > 0 && n <= context.displays.len() as u64)
+                .ok_or_else(|| Error::InvalidParams { detail: "expected a display number or all".into() })? as usize),
+            None => match previous {
+                Some(old) => old.display,
+                None => Some(capture::pointer_display(&context.displays)?),
+            },
+        };
+        let overview = options.overview.unwrap_or(previous.is_none());
+        let switching = self.desktop_context.is_some() && previous.is_none_or(|old| old.display != context.display);
+        let drag_released = switching && input::dragging();
+        if switching {
+            input::release_buttons()?;
+            self.overlay = None;
+            self.shots.clear();
+            self.desktop_context = None;
+        }
+        let width = options.max_width.unwrap_or(0);
+        let (shot, sheet) = match context.display {
+            Some(index) => capture::capture_display(index, overview, width, options.cursor_style)?,
+            None => (capture::capture_desktop(width, options.cursor_style)?, None),
+        };
         // The JSON-RPC envelope and geometry need less than 1 KiB. Report an
         // oversized image as an RPC error rather than breaking the transport.
-        if 4 * shot.jpeg.len().div_ceil(3) > crate::framing::MAX_WRITE_FRAME - 1024 {
+        if 4 * (shot.jpeg.len().div_ceil(3) + sheet.as_ref().map_or(0, |s| s.len().div_ceil(3))) > crate::framing::MAX_WRITE_FRAME - 1024 {
             return Err(Error::Unsupported { feature: "desktop screenshot exceeds transport size; request maxWidth" });
         }
         context.validate(false)?;
-        if self.desktop_context.as_ref().is_some_and(|old| old.displays != context.displays) {
-            self.shots.clear();
-        }
+        let display = context.display.map_or(json!("all"), |number| json!(number));
+        let count = context.displays.len();
         self.desktop_context = Some(context);
         let id = self.shots.record(Rect {
             x: shot.origin_x,
@@ -1476,7 +1500,7 @@ impl Server {
             width: shot.source_width as i32,
             height: shot.source_height as i32,
         }, shot.width, shot.height);
-        Ok(json!({
+        let mut result = json!({
             "id": id,
             "mediaType": "image/jpeg",
             "bytes": shot.jpeg.len(),
@@ -1487,7 +1511,16 @@ impl Server {
             "width": shot.width,
             "height": shot.height,
             "data": base64(&shot.jpeg),
-        }))
+        });
+        if drag_released { result["dragReleased"] = json!(true); }
+        if count > 1 {
+            result["display"] = display;
+            result["displayCount"] = json!(count);
+        }
+        if let Some(sheet) = sheet {
+            result["overview"] = json!({ "mediaType": "image/jpeg", "bytes": sheet.len(), "data": base64(&sheet) });
+        }
+        Ok(result)
     }
 
     // ---------------------------------------------------------------- helpers

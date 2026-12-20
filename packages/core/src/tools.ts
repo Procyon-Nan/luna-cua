@@ -678,6 +678,7 @@ function desktopTool(service: ComputerUseService): ToolDefinition {
         return runDesktopAction(service, action, args)
       }
       const shot = await service.captureDesktop({
+        display: 'all',
         maxWidth: typeof args.maxWidth === 'number' ? args.maxWidth : 1600,
       })
       const geometry =

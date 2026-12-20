@@ -2,6 +2,7 @@
 
 ## 2026-12-20 version:0.2.1
 
+- pending: 首次观察默认选择指针所在屏幕，附带其他屏幕的编号概览，支持按编号切屏和查看完整虚拟桌面。
 - pending: 桌面输入复用目标进程权限及焦点检查，逐字输入时核对原生焦点，独立移动和拖动后核对指针位置。
 - pending: Windows 执行器按租约监控用户键鼠介入，校验观察版本、显示器布局及前台窗口，保留中断回执。运行时要求指针移动后独立观察，用户接管后停止当前回合。
 - pending: 针对 Codex App `26.1215.5372.0` 更新 CUA 分析与 API 文档：`@oai/sky@0.8.8`（macOS 回合结束请求、native pipe 按需启动、`pushIterable.d.ts`）、`@oai/cua@0.2.10`、`@oai/cua-repl@0.1.9`（`windows_desktop` 指令与浏览器文档拆分）、`@oai/browser-desktop@0.1.1`（`captchaGuidance` 能力、`browsingIssue` 与文档更新）、插件 `26.1215.41732` 与 Rust/Swift helper 0.8.8 哈希/布局核对。

@@ -15,6 +15,7 @@ import type {
   Bounds,
   AudioParams,
   DesktopCaptureParams,
+  DesktopScreenshot,
   DesktopDragParams,
   DesktopPointerParams,
   DesktopReceipt,
@@ -381,10 +382,10 @@ export class Session {
   // ---------------------------------------------------------------- desktop
 
   /**
-   * 整桌面截图。`windows_desktop` 会话的入口，不做窗口裁剪。
+   * 按显示器截图，首次默认选择鼠标所在屏幕。
    */
-  async captureDesktop(params: DesktopCaptureParams = {}): Promise<Screenshot> {
-    return this.request<Screenshot>('capture_desktop', params)
+  async captureDesktop(params: DesktopCaptureParams = {}): Promise<DesktopScreenshot> {
+    return this.request<DesktopScreenshot>('capture_desktop', params)
   }
 
   // ---------------------------------------------------------------- desktop input

@@ -175,7 +175,7 @@ try {
   assert(scrollReceipt.dispatched !== 'not_sent', 'scroll must report dispatched input')
 
   // --- 整桌面截图 ---
-  const desktop = await session.captureDesktop({ maxWidth: 1024 })
+  const desktop = await session.captureDesktop({ display: 'all', maxWidth: 1024 })
   line('desktop', `${desktop.width}x${desktop.height} ${desktop.bytes} bytes`)
   assert(desktop.mediaType === 'image/jpeg', 'desktop screenshot must be JPEG')
   assert(desktop.width !== undefined && desktop.width <= 1024, 'desktop must respect maxWidth')

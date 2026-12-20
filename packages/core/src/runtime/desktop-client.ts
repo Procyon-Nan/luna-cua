@@ -1,5 +1,5 @@
 import { ActionFailure, type Session } from '../session.js'
-import type { CursorStyle, DesktopReceipt, MouseButton, Screenshot } from '../types.js'
+import type { CursorStyle, DesktopReceipt, DesktopScreenshot, DisplayOptions, MouseButton } from '../types.js'
 
 function args(value: unknown, method: string, allowed: string[]): Record<string, unknown> {
   if (!value || typeof value !== 'object' || Array.isArray(value) ||
@@ -34,16 +34,19 @@ export class DesktopClient {
     if (this.dragOwner === id) return this.cancelDrag()
   }
 
-  async observe(cursorStyle: CursorStyle, emit: (shot: Screenshot) => void) {
+  async observe(cursorStyle: CursorStyle, emit: (shot: DesktopScreenshot) => void, options: unknown = {}) {
     this.assertOpen()
     this.needsScreenshot = true
-    const shot = await this.session.captureDesktop({ cursorStyle }).catch(async error => {
+    const selection = args(options, 'observe', ['display', 'overview']) as DisplayOptions
+    const shot = await this.session.captureDesktop({ ...selection, cursorStyle }).catch(async error => {
       if (error?.code === -32009) await this.cancelDrag(true)
       throw error
     })
+    if (shot.dragReleased) this.dragOwner = undefined
     emit(shot)
     this.needsScreenshot = false
-    return { width: shot.width, height: shot.height }
+    const { width, height, display, displayCount } = shot
+    return { width, height, display, displayCount }
   }
 
   async cancelDrag(force = false) {

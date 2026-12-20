@@ -46,7 +46,7 @@ import { DesktopCell } from '@lunacua/core/runtime'
 const signal = AbortSignal.timeout(30_000)
 const cell = await DesktopCell.open({ mode: 'desktop', enableWrites: false, acceptDefaultApproval: true }, randomUUID(), signal)
 try {
-  const result = await cell.run('await desktop.observe()', signal)
+  const result = await cell.run('await desktop.observe({ display: "all" })', signal)
   for (const block of result.content) {
     if (block.type === 'image') await writeFile('desktop.jpg', Buffer.from(block.data, 'base64'))
     else console.log(block.text)
@@ -86,7 +86,15 @@ if (target) {
 
 宿主在 `DesktopCell.open` 中指定 `mode: 'desktop'` 后，脚本通过 `await desktop.observe()` 观察桌面。运行时将尺寸和图片直接加入当次工具结果，脚本收到 `{ width, height }`。宿主需要自行处理原始图片时，可调用 SDK 的 `session.captureDesktop()`。
 
-全桌面客户端提供以下操作：
+首次观察默认选择指针所在屏幕。多屏时，主图后还会附一张带编号的其他屏幕概览，返回值增加 `display` 和 `displayCount`。概览只用于认屏，操作坐标取自主图。普通观察沿用当前屏幕，每个新回合重新选择。
+
+| 观察范围 | 调用 |
+|---|---|
+| 指定屏幕 | `await desktop.observe({ display: 2 })`，编号按物理位置从左到右、同列从上到下 |
+| 所有屏幕 | `await desktop.observe({ display: 'all' })` |
+| 刷新其他屏幕概览 | `await desktop.observe({ overview: true })` |
+
+切换屏幕会释放拖动、作废旧截图，保留鼠标位置和键盘焦点。显示器布局变化后重新观察。SDK 的 `session.captureDesktop()` 接受相同选项，缩略图数据位于 `overview`，没有截图 ID。
 
 | 操作 | 调用 |
 |---|---|
@@ -96,7 +104,7 @@ if (target) {
 | 连续或分步拖动 | `await desktop.drag([from, to])` 接受至少两个坐标点。分步拖动时用 `const h = desktop.dragHandle()`，依次执行 `await h.start(from)`、`await h.moveTo(to)`、`await h.end()`。 |
 | 结束 | `await desktop.close()` 关闭客户端并释放输入。宿主关闭 cell 时也会清理。 |
 
-建议先截图确认界面。独立脚本可以直接向当前焦点发送按键、文本或粘贴，按坐标操作前需要截图。共享脚本环境每回合首次输入前都需要截图。截图按虚拟桌面拼接各显示器，默认使用实际像素；坐标以返回图像的左上角为原点。桌面输入会检查目标进程权限和冲突修饰键。逐字输入与粘贴会核对 Windows 焦点，独立移动和拖动会核对指针落点。桌面模式要求应用和 URL 访问均获准；即便只截图，显式拒绝规则也会阻止创建整桌面 cell。
+建议先截图确认界面。独立脚本可以直接向当前焦点发送按键、文本或粘贴，按坐标操作前需要截图。共享脚本环境每回合首次输入前都需要截图。截图默认使用实际像素，坐标以返回图像的左上角为原点。桌面输入会检查目标进程权限和冲突修饰键。逐字输入与粘贴会核对 Windows 焦点，独立移动和拖动会核对指针落点。桌面模式要求应用和 URL 访问均获准；即便只截图，显式拒绝规则也会阻止创建整桌面 cell。
 
 | 配置 | 默认 | 含义 |
 |---|---|---|

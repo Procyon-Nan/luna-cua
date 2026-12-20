@@ -32,6 +32,10 @@ try {
 
 **从 0.1.x 迁移：** 直接使用协议 SDK 的宿主继续从 `@lunacua/core` 导入。原有 ChatLuna 工具适配由 LivingFairy 提供；0.2.0 起核心包只提供协议 SDK 和通用脚本运行时。
 
+## 多屏观察
+
+`desktop.observe()` 首次返回鼠标所在屏幕的截图，多屏时还会附上其他屏幕的编号概览。`desktop.observe({ display: 2 })` 切换观察对象，`desktop.observe({ display: "all" })` 查看完整虚拟桌面。坐标始终取自最新主图。
+
 ## 自主操作时的用户介入与重新观察
 
 脚本运行时要求 Windows helper 声明 `inputInterruption`。键鼠监控随桌面租约开启和关闭。指针从基准点沿任一轴移动至少 6 个物理像素后，当前观察失效。指针停止移动 300 毫秒后，单独执行一次只读观察，让模型核对画面再决定下一步。脚本捕获异常也无法继续本次操作。

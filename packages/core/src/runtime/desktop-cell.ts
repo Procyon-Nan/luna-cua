@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import timers from 'node:timers/promises'
 import { resolveHelperPath } from '../locate.js'
 import { ActionFailure, Session } from '../session.js'
-import type { CursorStyle, Dispatched, DispatchEvent, Observation, Receipt, Screenshot } from '../types.js'
+import type { CursorStyle, DesktopScreenshot, Dispatched, DispatchEvent, Observation, Receipt } from '../types.js'
 import type { DesktopWindow, ViewOptions, WindowView } from '../window.js'
 import { ComputerKernel, type ComputerMode } from './kernel.js'
 import { DesktopClient } from './desktop-client.js'
@@ -55,6 +55,28 @@ function applyViewAction(view: WindowView, method: string, arg: unknown): Promis
     case 'click': case 'type': case 'press': case 'scroll': case 'drag':
       return Reflect.apply(view[method], view, [arg])
     default: throw new Error('unknown view action')
+  }
+}
+
+function imageWriter(content: CellBlock[]) {
+  let imageLeft = 8 * 1024 * 1024, filesLeft = 4
+  return (shot: DesktopScreenshot, desktop = false) => {
+    // Reserve the whole observation before adding any captions or images.
+    const { mediaType, data, width, height, display, displayCount, overview } = shot
+    const size = Buffer.byteLength(data, 'base64') + (overview ? Buffer.byteLength(overview.data, 'base64') : 0)
+    const count = overview ? 2 : 1
+    if (filesLeft < count || size > imageLeft) throw new Error('cell image limit reached')
+    filesLeft -= count
+    imageLeft -= size
+    if (desktop) {
+      const screen = display ? ' (display ' + display + ' of ' + displayCount + ')' : ''
+      content.push({ type: 'text', text: `Screenshot: ${width} × ${height} px${screen}` })
+    }
+    content.push({ type: 'image', mediaType, data })
+    if (overview) {
+      content.push({ type: 'text', text: 'Other displays (numbered preview only). Observe a display before using its coordinates.' })
+      content.push({ type: 'image', mediaType: overview.mediaType, data: overview.data })
+    }
   }
 }
 
@@ -256,7 +278,7 @@ export class DesktopCell {
       if (lastReceipt === message) receipts[receipts.length - 1] = message + ' × ' + ++repetitions
       else { receipts.push(message); lastReceipt = message; repetitions = 1 }
     }
-    let textLeft = 32_768, imageLeft = 8 * 1024 * 1024, filesLeft = 4
+    let textLeft = 32_768
     let inputInFlight: string | undefined
     const check = () => {
       signal.throwIfAborted()
@@ -269,15 +291,7 @@ export class DesktopCell {
       textLeft -= Math.max(1, part.length)
       content.push({ type: 'text', text: part + (part.length < text.length ? '\n[truncated]' : '') })
     }
-    const image = ({ mediaType, data, width, height }: Screenshot) => {
-      check()
-      const size = Buffer.byteLength(data, 'base64')
-      if (!filesLeft || size > imageLeft) throw new Error('cell image limit reached')
-      if (this.desktop) print(`Screenshot: ${width} × ${height} px`)
-      filesLeft--
-      imageLeft -= size
-      content.push({ type: 'image', mediaType, data })
-    }
+    const image = imageWriter(content)
     const invoke = async (method: string, [ref, arg, owner]: unknown[]) => {
       // Shutdown already releases held input. Preserve the original failure from the drag.
       if (method === 'cancelDrag' && !this.session.alive) return null
@@ -296,7 +310,10 @@ export class DesktopCell {
           if (method === 'cancelDrag' && typeof ref === 'string') { await this.desktop.cancelOwnedDrag(ref); return null }
           if (method === 'desktopClose') { await this.desktop.close(); return null }
           if (method === 'desktopObserve') {
-            const size = await this.desktop.observe(this.cursorStyle, image)
+            const size = await this.desktop.observe(this.cursorStyle, shot => {
+              check()
+              image(shot, true)
+            }, ref)
             observed = true
             return size
           }

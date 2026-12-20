@@ -116,7 +116,7 @@ const setup = `
   }
   defineProperty(globalThis, 'desktop', { value: freeze({
     target: 'windows_desktop',
-    observe: async () => call('desktopObserve', null, []),
+    observe: async (options = {}) => call('desktopObserve', null, [options]),
     click: input('click'), doubleClick: input('doubleClick'), move: input('move'), scroll: input('scroll'),
     async drag(path) {
       if (!Array.isArray(path) || path.length < 2) throw new hostError('drag requires at least two points')
