@@ -1176,14 +1176,9 @@ impl Server {
     fn start_audio_recording(&mut self, params: &Value) -> Result<Value> {
         require_audio_enabled()?;
         let max_duration = params.get("maxDurationMs").and_then(Value::as_u64);
-        // 先停掉旧的：同一时刻只允许一路录音，否则两路写同一台设备。
-        if let Some(previous) = self.recorder.take() {
-            let _ = previous.stop();
-        }
+        self.recorder = None;
         let recorder = audio::Recorder::start(max_duration)?;
-        let cap = max_duration
-            .unwrap_or(audio::DEFAULT_MAX_DURATION_MS)
-            .clamp(1, audio::MAX_DURATION_MS);
+        let cap = recorder.max_duration_ms();
         self.recorder = Some(recorder);
         Ok(json!({ "recording": true, "maxDurationMs": cap }))
     }

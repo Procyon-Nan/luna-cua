@@ -514,7 +514,7 @@ lunacua-helper [--parent-pid <pid>]
 - `--parent-pid`：监视父进程，消失即退出
 - stdin EOF → 优雅退出，退出码 0
 - 被物理 Escape 打断 → 退出码 **130**
-- 确认清理失败 → 非 0
+- 帧读写失败或回合清理失败 → 将原因写入 stderr，退出码 1
 
 开发机可设置 `LUNA_HELPER_BIN` 指定 helper 路径。未指定时，SDK 从当前平台包解析二进制。
 
@@ -523,6 +523,8 @@ lunacua-helper [--parent-pid <pid>]
 宿主写入的请求帧上限为 8 MiB，helper 返回的响应帧上限为 64 MiB。长度按载荷字节数计算，超限时传输层拒绝该帧。具体检查见 [Rust 帧读写](../../crates/lunacua-helper/src/framing.rs)和 [TypeScript 传输层](../../packages/core/src/transport.ts)。
 
 窗口截图和系统音频的 RPC 响应只传一份 Base64 `data`。直接使用 `Transport` 或标准输入输出协议时，按 `mediaType` 和 `data` 拼接 Data URL。SDK 的 `Session.observe()` 和 `Session.stopAudioRecording()` 分别补全 `screenshots[].url` 和 `dataUrl`。桌面截图沿用原有的 `data` 字段。
+
+系统回放录音输出 24 kHz、16 位双声道 PCM WAV。静音包按实际帧数计入录音，采样余数跨包保留。录制时长默认 60 秒，最多 300 秒，达到上限的最后一包只保留剩余帧。
 
 ## 【未决】
 

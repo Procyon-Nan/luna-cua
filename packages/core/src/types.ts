@@ -96,7 +96,7 @@ export interface Audio {
   mediaType: 'audio/wav'
   bytes: number
   elapsedMs: number
-  /** 整段录制都没有声音（端点没有播任何东西）。 */
+  /** 录制期间未收到音频帧。端点发送的静音包计入录音时长。 */
   silent: boolean
   /** base64，不含 `data:` 前缀。 */
   data: string

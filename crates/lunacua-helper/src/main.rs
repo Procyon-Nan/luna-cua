@@ -3,7 +3,7 @@
 //! 进程契约见 `doc/03-protocol/lunacua-protocol.md`：
 //!
 //! - stdin 逐帧读 JSON-RPC 2.0，stdout 逐帧写响应
-//! - stdin EOF → 优雅退出，退出码 0
+//! - stdin EOF → 优雅退出，退出码 0；读写帧失败 → 退出码 1
 //! - `--parent-pid` 指定的父进程消失 → 立即退出（防止孤儿进程持有输入）
 //! - `interrupt` 方法 → 物理 Escape + 退出码 130
 //!
@@ -57,21 +57,34 @@ fn main() {
         }
     }
 
+    let status = match serve(parent_pid) {
+        Ok(status) => status,
+        Err(e) => {
+            eprintln!("lunacua-helper: {}", e.message());
+            1
+        }
+    };
+    std::process::exit(status);
+}
+
+fn serve(parent_pid: Option<u32>) -> lunacua_native::Result<i32> {
     let (tx, frames) = std::sync::mpsc::sync_channel(0);
     if let Some(pid) = parent_pid {
         watch_parent(pid, tx.clone());
     }
 
+    let mut output = std::io::stdout().lock();
     let mut server = match Server::new(tx.clone()) {
         Ok(server) => server,
         Err(e) => {
             // 启动失败要在第一条响应之前让调用方看到原因，否则它只会等超时。
             emit_error(
+                &mut output,
                 Value::Null,
                 -32603,
                 &format!("lunacua-helper failed to start: {e}"),
-            );
-            std::process::exit(1);
+            )?;
+            return Err(e);
         }
     };
 
@@ -98,10 +111,7 @@ fn main() {
             if tx.send(Message::Request(epoch, request)).is_err() { break; }
         }
     });
-    let stdout = std::io::stdout();
-    let mut output = stdout.lock();
 
-    let mut status = 0;
     loop {
         use std::sync::mpsc::RecvTimeoutError::{Disconnected, Timeout};
         let next = match server.idle_remaining() {
@@ -111,58 +121,46 @@ fn main() {
         };
         let message = match next {
             Ok(message) => message,
-            Err(Disconnected) => break,
+            Err(Disconnected) => return Ok(0),
             Err(Timeout) => {
-                match server.expire_turn() {
-                    Ok(Some(event)) => {
-                        if write_value(&mut output, &event).is_err() { break; }
-                    }
-                    Ok(None) => {}
-                    Err(e) => {
-                        eprintln!("lunacua-helper: idle cleanup failed: {}", e.message());
-                        status = 1;
-                        break;
-                    }
+                if let Some(event) = server.expire_turn()? {
+                    write_value(&mut output, &event)?;
                 }
                 continue;
             }
         };
         let request = match message {
             Message::Takeover => {
-                if write_value(&mut output, &json!({
+                write_value(&mut output, &json!({
                     "jsonrpc": "2.0", "method": "event.state", "params": { "phase": "user_takeover" }
-                })).is_err() { break; }
+                }))?;
                 continue;
             }
-            Message::ParentExited => {
-                status = 1;
-                break;
-            }
-            Message::End(end) => {
-                if let Err(e) = end { emit_error(Value::Null, -32700, &e.message()); }
-                break;
+            Message::ParentExited => return Ok(1),
+            Message::End(Ok(())) => return Ok(0),
+            Message::End(Err(e)) => {
+                emit_error(&mut output, Value::Null, -32700, &e.message())?;
+                return Err(e);
             }
             Message::Request(epoch, Ok(request)) => {
                 lunacua_native::win::action::begin_input_frame(epoch);
                 request
             }
             Message::Request(_, Err(e)) => {
-                emit_error(Value::Null, -32700, &format!("invalid JSON: {e}"));
+                emit_error(&mut output, Value::Null, -32700, &format!("invalid JSON: {e}"))?;
                 continue;
             }
         };
 
         let id = request.get("id").cloned().unwrap_or(Value::Null);
         let method = match request.get("method").and_then(Value::as_str) {
-            Some(method) => method.to_string(),
+            Some(method) => method,
             None => {
-                emit_error(id, -32600, "request is missing a method");
+                emit_error(&mut output, id, -32600, "request is missing a method")?;
                 continue;
             }
         };
-        let params = request.get("params").cloned().unwrap_or(Value::Null);
-
-        let response = match server.dispatch(&method, &params) {
+        let response = match server.dispatch(method, &request["params"]) {
             Ok(result) => {
                 // 直接移入结果，避免 json! 再复制整段截图或录音。
                 let mut response = json!({ "jsonrpc": "2.0", "id": id });
@@ -172,7 +170,7 @@ fn main() {
             Err(e) => {
                 let mut data = json!({ "kind": error_kind(&e) });
                 // 观察绑定动作的投递后错误必须保留不确定状态。
-                if matches!(method.as_str(), "launch_app" | "click" | "view_type" | "view_press" | "view_scroll" | "view_drag" | "desktop_click" | "desktop_move" | "desktop_scroll" | "desktop_drag"
+                if matches!(method, "launch_app" | "click" | "view_type" | "view_press" | "view_scroll" | "view_drag" | "desktop_click" | "desktop_move" | "desktop_scroll" | "desktop_drag"
                     | "desktop_mouse_down" | "desktop_mouse_up" | "desktop_type_text" | "desktop_press_key" | "desktop_paste") {
                     data["dispatched"] = json!(match e {
                         lunacua_native::Error::InputOutcomeUnknown { .. } => "possibly_sent",
@@ -205,40 +203,24 @@ fn main() {
             }
         };
 
-        if let Err(e) = write_value(&mut output, &response) {
-            eprintln!("lunacua-helper: write failed: {}", e.message());
-            break;
-        }
+        write_value(&mut output, &response)?;
 
         // 派发事件在响应之后发送。顺序有讲究：调用方先拿到回执，再看到事件，
         // 才能把「这次动作」和「它的展示」对应起来而不需要额外的关联字段。
         for event in server.take_pending() {
-            if let Err(e) = write_value(&mut output, &event) {
-                eprintln!("lunacua-helper: event write failed: {}", e.message());
-                break;
-            }
+            write_value(&mut output, &event)?;
         }
 
-        // shutdown 与 interrupt 都要求进程立即结束：前者是协议的收尾，
-        // 后者是「用户按了 Escape，别再动了」。
         if method == "shutdown" {
-            break;
+            return Ok(0);
         }
         if method == "interrupt" && response.get("result").is_some() {
-            let _ = write_value(
-                &mut output,
-                &json!({
-                    "jsonrpc": "2.0",
-                    "method": "event.state",
-                    "params": { "phase": "interrupted" }
-                }),
-            );
-            status = 130;
-            break;
+            write_value(&mut output, &json!({
+                "jsonrpc": "2.0", "method": "event.state", "params": { "phase": "interrupted" }
+            }))?;
+            return Ok(130);
         }
     }
-    drop(server);
-    std::process::exit(status);
 }
 
 enum Message {
@@ -248,21 +230,24 @@ enum Message {
     Takeover,
 }
 
-fn write_value<W: Write>(writer: &mut W, value: &Value) -> Result<(), lunacua_native::error::Error> {
+fn write_value(writer: &mut impl Write, value: &Value) -> lunacua_native::Result<()> {
     let text = value.to_string();
     framing::write_frame(writer, text.as_bytes())
 }
 
 /// 在还没有请求上下文时写一条错误帧（启动失败、JSON 解析失败）。
-fn emit_error(id: Value, code: i32, message: &str) {
+fn emit_error(
+    writer: &mut impl Write,
+    id: Value,
+    code: i32,
+    message: &str,
+) -> lunacua_native::Result<()> {
     let frame = json!({
         "jsonrpc": "2.0",
         "id": id,
         "error": { "code": code, "message": message }
     });
-    let stdout = std::io::stdout();
-    let mut out = stdout.lock();
-    let _ = write_value(&mut out, &frame);
+    write_value(writer, &frame)
 }
 
 fn error_kind(error: &lunacua_native::error::Error) -> &'static str {

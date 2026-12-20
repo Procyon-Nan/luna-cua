@@ -10,7 +10,7 @@
 //! 输出统一为 24 kHz、16 位、双声道 PCM WAV。
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -47,8 +47,7 @@ const POLL_INTERVAL: Duration = Duration::from_millis(10);
 /// 正在进行的录制。
 pub struct Recorder {
     stop: Arc<AtomicBool>,
-    samples: Arc<Mutex<Vec<i16>>>,
-    handle: Option<JoinHandle<()>>,
+    handle: Option<JoinHandle<Vec<i16>>>,
     started: Instant,
     max_duration_ms: u64,
 }
@@ -60,23 +59,21 @@ impl Recorder {
             .unwrap_or(DEFAULT_MAX_DURATION_MS)
             .clamp(1, MAX_DURATION_MS);
         let stop = Arc::new(AtomicBool::new(false));
-        let samples = Arc::new(Mutex::new(Vec::new()));
-        let (stop_c, samples_c) = (stop.clone(), samples.clone());
-        let limit = max_duration_ms;
+        let stop_signal = stop.clone();
         let handle = thread::Builder::new()
             .name("lunacua-audio".into())
             .spawn(move || {
-                // 失败时保留已录到的数据：录到的部分比什么都没有有用。
-                if let Err(e) = capture_loop(&stop_c, &samples_c, limit) {
+                let mut samples = Vec::new();
+                if let Err(e) = capture_loop(&stop_signal, &mut samples, max_duration_ms) {
                     eprintln!("[lunacua-audio] {e}");
                 }
+                samples
             })
             .map_err(|_| Error::Unsupported {
                 feature: "spawn audio capture thread",
             })?;
         Ok(Recorder {
             stop,
-            samples,
             handle: Some(handle),
             started: Instant::now(),
             max_duration_ms,
@@ -87,6 +84,10 @@ impl Recorder {
         self.started.elapsed()
     }
 
+    pub fn max_duration_ms(&self) -> u64 {
+        self.max_duration_ms
+    }
+
     /// 是否已达录制上限。
     pub fn exhausted(&self) -> bool {
         self.elapsed() >= Duration::from_millis(self.max_duration_ms)
@@ -94,16 +95,13 @@ impl Recorder {
 
     /// 停止并返回 24 kHz / 16 位 / 双声道 WAV 字节。
     pub fn stop(mut self) -> Vec<u8> {
-        self.finish();
-        let samples = self.samples.lock().map(|s| s.clone()).unwrap_or_default();
-        encode_wav(&samples)
+        encode_wav(&self.finish())
     }
 
-    fn finish(&mut self) {
+    fn finish(&mut self) -> Vec<i16> {
+        let Some(handle) = self.handle.take() else { return Vec::new() };
         self.stop.store(true, Ordering::Relaxed);
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
-        }
+        handle.join().expect("audio capture thread panicked")
     }
 }
 
@@ -114,7 +112,7 @@ impl Drop for Recorder {
 }
 
 /// 录制线程主体。
-fn capture_loop(stop: &AtomicBool, out: &Mutex<Vec<i16>>, max_ms: u64) -> Result<()> {
+fn capture_loop(stop: &AtomicBool, out: &mut Vec<i16>, max_ms: u64) -> Result<()> {
     // SAFETY: 本线程自己初始化并反初始化 COM；所有 COM 对象在本函数内释放。
     unsafe {
         let init = CoInitializeEx(None, COINIT_MULTITHREADED);
@@ -126,6 +124,17 @@ fn capture_loop(stop: &AtomicBool, out: &Mutex<Vec<i16>>, max_ms: u64) -> Result
             });
         }
 
+        let result = capture_stream(stop, out, max_ms);
+        if init.is_ok() {
+            CoUninitialize();
+        }
+        result
+    }
+}
+
+fn capture_stream(stop: &AtomicBool, out: &mut Vec<i16>, max_ms: u64) -> Result<()> {
+    // SAFETY: 在录音线程已初始化的 COM 公寓中，按 GetBuffer / ReleaseBuffer 配对读包。
+    unsafe {
         let enumerator: IMMDeviceEnumerator =
             CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).map_err(|e| Error::HResult {
                 call: "CoCreateInstance(MMDeviceEnumerator)",
@@ -161,13 +170,11 @@ fn capture_loop(stop: &AtomicBool, out: &Mutex<Vec<i16>>, max_ms: u64) -> Result
             mix,
             None,
         );
-        if let Err(e) = init {
-            CoTaskMemFree(Some(mix as *const _));
-            return Err(Error::HResult {
-                call: "IAudioClient.Initialize(loopback)",
-                hr: e.code().0,
-            });
-        }
+        CoTaskMemFree(Some(mix.cast()));
+        init.map_err(|e| Error::HResult {
+            call: "IAudioClient.Initialize(loopback)",
+            hr: e.code().0,
+        })?;
         let capture: IAudioCaptureClient = client.GetService().map_err(|e| Error::HResult {
             call: "IAudioClient.GetService(IAudioCaptureClient)",
             hr: e.code().0,
@@ -181,8 +188,6 @@ fn capture_loop(stop: &AtomicBool, out: &Mutex<Vec<i16>>, max_ms: u64) -> Result
         let started = Instant::now();
         let limit_samples =
             (OUT_RATE as u64 * OUT_CHANNELS as u64 * max_ms / 1000) as usize;
-        let mut chunk: Vec<i16> = Vec::new();
-        let mut written = 0usize;
         while !stop.load(Ordering::Relaxed) && started.elapsed().as_millis() < max_ms as u128 {
             let packet = match capture.GetNextPacketSize() {
                 Ok(p) => p,
@@ -203,28 +208,20 @@ fn capture_loop(stop: &AtomicBool, out: &Mutex<Vec<i16>>, max_ms: u64) -> Result
             {
                 break;
             }
-            if frames > 0 {
-                // AUDCLNT_BUFFERFLAGS_SILENT：数据无效，按静音推进时间轴。
-                if flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 || data.is_null() {
-                    resampler.push_silence(frames, &mut chunk);
-                } else {
-                    resampler.push(data, frames, &mut chunk);
-                }
-                written += chunk.len();
-                if let Ok(mut sink) = out.lock() {
-                    sink.extend_from_slice(&chunk);
-                }
+            // 静音包只提供帧数，不读取其缓冲区。
+            if flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0 {
+                data = std::ptr::null_mut();
             }
+            resampler.push(data, frames, out);
             let _ = capture.ReleaseBuffer(frames);
 
-            if written >= limit_samples {
+            if out.len() >= limit_samples {
+                out.truncate(limit_samples);
                 break;
             }
         }
 
         let _ = client.Stop();
-        CoTaskMemFree(Some(mix as *const _));
-        CoUninitialize();
         Ok(())
     }
 }
@@ -274,22 +271,15 @@ fn sample_bytes(bits: u16) -> usize {
     }
 }
 
-/// 线性插值重采样 + 位深转换。
-///
-/// 捕获端点是 48 kHz float 双声道（绝大多数机器），输出是 24 kHz int16
-/// 双声道。线性插值避免 48→24 隔点取样造成的高频折叠；对语音和界面音效够用。
+/// 线性插值重采样，单声道复制到左右声道，多声道取前两个声道。
 struct Resampler {
     in_rate: u32,
     in_channels: u16,
     sample_bytes: usize,
     float: bool,
-    /// 上一个输入包的最后一帧，按声道展开的 f32。
-    prev: Vec<f32>,
-    /// 跨包保留的输入时间轴小数位置。
-    phase: f64,
-    /// 上一包已产出的最后一个输出点对应的时间轴位置。跨包插值需要它
-    /// 所在的帧，否则包边界会把最后一段输入丢掉。
-    last_pos: f64,
+    prev: [f32; 2],
+    /// 每个输入帧推进 OUT_RATE，累计到 in_rate 时输出一帧。跨包保留余数。
+    phase: u64,
 }
 
 impl Resampler {
@@ -299,9 +289,8 @@ impl Resampler {
             in_channels: in_channels.max(1),
             sample_bytes: sample_bytes(bits).max(2),
             float,
-            prev: vec![0.0; in_channels.max(1) as usize],
-            phase: 0.0,
-            last_pos: -1.0,
+            prev: [0.0; 2],
+            phase: 0,
         }
     }
 
@@ -322,56 +311,27 @@ impl Resampler {
         }
     }
 
-    /// 推一段输入帧，产出重采样、混成双声道的 int16。
-    ///
-    /// 输入时间轴从「上一包最后一帧」开始，因此插值在包边界上是连续的。
+    /// 将一包输入追加到录音。空指针和等长的全零 PCM 共用同一条时间轴。
     unsafe fn push(&mut self, data: *const u8, frames: u32, out: &mut Vec<i16>) {
-        out.clear();
-        if frames == 0 {
-            return;
-        }
-        let step = self.in_rate as f64 / OUT_RATE as f64;
-        let in_ch = self.in_channels as usize;
-        let last = frames as usize - 1;
-
-        // 时间轴以「本包第 0 帧」为原点，`prev` 是第 -1 帧。所以可插值的
-        // 区间是 [-1, frames-1]，超出 frames-1 的点必须留给下一包：它的
-        // 右端点在下一包里。
-        let mut pos = self.phase;
-        while pos < last as f64 {
-            let i = pos.floor() as usize;
-            let t = (pos - i as f64) as f32;
-            for ch in 0..OUT_CHANNELS as usize {
-                let src = ch.min(in_ch - 1);
-                let a = if i == 0 {
-                    self.prev[src]
-                } else {
-                    self.read(data, i - 1, src)
-                };
-                let b = self.read(data, i, src);
-                let v = a + (b - a) * t;
-                out.push((v.clamp(-1.0, 1.0) * 32767.0) as i16);
+        let rate = u64::from(self.in_rate);
+        let right = usize::from(self.in_channels > 1);
+        for frame in 0..frames as usize {
+            let current = if data.is_null() {
+                [0.0; 2]
+            } else {
+                [self.read(data, frame, 0), self.read(data, frame, right)]
+            };
+            self.phase += u64::from(OUT_RATE);
+            while self.phase >= rate {
+                self.phase -= rate;
+                let t = 1.0 - self.phase as f32 / OUT_RATE as f32;
+                for (a, b) in self.prev.into_iter().zip(current) {
+                    let sample = a + (b - a) * t;
+                    out.push((sample.clamp(-1.0, 1.0) * 32767.0) as i16);
+                }
             }
-            self.last_pos = pos;
-            pos += step;
+            self.prev = current;
         }
-        // 下一包的时间轴原点在本包第 `frames` 帧，所以相位要减去 frames。
-        self.phase = pos - frames as f64;
-
-        self.prev.clear();
-        for ch in 0..in_ch {
-            self.prev.push(self.read(data, last, ch));
-        }
-    }
-
-    /// 静音包：按同样的时间轴推进，产出零。
-    fn push_silence(&mut self, frames: u32, out: &mut Vec<i16>) {
-        let produced = (frames as f64 / (self.in_rate as f64 / OUT_RATE as f64)) as usize;
-        out.clear();
-        out.resize(produced * OUT_CHANNELS as usize, 0);
-        self.prev.iter_mut().for_each(|v| *v = 0.0);
-        self.phase -= frames as f64;
-        self.last_pos = frames as f64 - 1.0;
     }
 }
 
@@ -417,41 +377,34 @@ mod tests {
     }
 
     #[test]
-    fn resampler_halves_the_rate() {
-        // 48 kHz 双声道 float 输入 480 帧。单包会留下一个待插值点给下一包，
-        // 所以产出 239 帧；再推一个包凑齐累计比例。
-        let frames = 480usize;
-        let mut data = vec![0f32; frames * 2];
-        for f in 0..frames {
-            data[f * 2] = 0.5;
-            data[f * 2 + 1] = 0.5;
+    fn silent_packets_match_zero_pcm_across_packet_boundaries() {
+        for rate in [44_100, 48_000] {
+            let frames = rate / 5;
+            let edge = rate / 20 + 1;
+            let mut data = vec![0.5f32; frames as usize];
+            data[edge as usize..(frames - edge) as usize].fill(0.0);
+            let mut split = Resampler::new(rate, 1, 32, true);
+            let mut out = Vec::new();
+            let mut expected = Vec::new();
+            unsafe {
+                let pcm = data.as_ptr().cast();
+                split.push(pcm, edge, &mut out);
+                split.push(std::ptr::null(), frames - edge * 2, &mut out);
+                split.push(pcm, edge, &mut out);
+                Resampler::new(rate, 1, 32, true).push(pcm, frames, &mut expected);
+            }
+            assert_eq!(out.len(), 4800 * 2);
+            assert_eq!([out[0], out[4800], out[9599]], [16383, 0, 16383]);
+            assert_eq!(out, expected);
         }
-        let mut r = Resampler::new(48_000, 2, 32, true);
-        let mut out = Vec::new();
-        unsafe { r.push(data.as_ptr() as *const u8, frames as u32, &mut out) };
-        let first = out.len() / 2;
-        unsafe { r.push(data.as_ptr() as *const u8, frames as u32, &mut out) };
-        let total = first + out.len() / 2;
-        // 两包共 960 帧输入，应产出 480 帧（误差不超过 1 帧）。
-        assert!((total as i64 - 480).abs() <= 1, "produced {total} frames");
-        assert!(out.iter().all(|s| (*s - 16383).abs() <= 1));
     }
 
     #[test]
     fn resampler_passes_through_at_same_rate() {
-        let frames = 100usize;
-        let mut data = vec![0f32; frames * 2];
-        for f in 0..frames {
-            data[f * 2] = -1.0;
-            data[f * 2 + 1] = 1.0;
-        }
         let mut r = Resampler::new(OUT_RATE, 2, 32, true);
         let mut out = Vec::new();
-        unsafe { r.push(data.as_ptr() as *const u8, frames as u32, &mut out) };
-        // 时间轴第一个点在 prev(=0) 与第 0 帧之间，所以首帧是插值结果。
-        assert_eq!(out.len(), 99 * 2);
-        assert_eq!(out[0], 0);
-        assert_eq!(out[2], -32767);
-        assert_eq!(out[3], 32767);
+        let data = [-1.0f32, 1.0, 0.5, 0.0];
+        unsafe { r.push(data.as_ptr().cast(), 2, &mut out) };
+        assert_eq!(out, [-32767, 32767, 16383, 0]);
     }
 }
