@@ -372,6 +372,25 @@ JSON-RPC 2.0 三种：
 的置顶窗口上。它带 `WDA_EXCLUDEFROMCAPTURE`，所以模型截图里看不到自己的
 光标。设备丢失时覆盖层自己重建并向 helper 发 `recreated` 事件。
 
+### 标注和用户引导
+
+声明 `guide` 的执行器支持下列请求。桌面标注使用最新主图像素，窗口标注另传前台窗口的 `observationId` 与 `screenshotId`。同组最多 12 个标注，`label` 最多 120 个字符，`step` 为可选编号。
+
+```jsonc
+// annotate 在自主操作和引导中均可使用
+{"annotations":[{"type":"rect","x":60,"y":80,"width":100,"height":36,"label":"保存","step":1}]}
+// clear_annotations
+{}
+// guide_start 释放模型持有的键鼠，清除之前的观察
+{}
+// 先执行 capture_desktop 或 observe，查看截图后再调用 guide_step
+{"annotations":[{"type":"circle","x":110,"y":98,"radius":18,"label":"点击保存"}],"waitFor":"click"}
+```
+
+支持 `rect`、`circle`、`arrow`（`from` 和 `to` 各含 `x,y`）、`label`（`x,y,label`）。覆盖层提交绘制并收到 `presented` 回执后开始等待。`click` 等待首个目标内左击，`drag` 等待从目标开始的拖动，`scroll` 等待滚动，`input` 等待键盘活动停止 700 毫秒，`confirm` 等待 F8。仅保留本步需要的事件种类、位置和时间。
+
+`guide_step` 清除标注后返回 `{"status":"observed"}` 或 `{"status":"timeout"}`。`timeoutMs` 默认和上限为 120000。收到交互后宿主等待刷新，重新获取截图并检查操作效果。引导租约禁止输入、激活、启动应用、改写策略或直接切换回自主操作。结束此回合后才可获取新的控制租约。Escape 仍立即中断。
+
 ### 稳定性
 
 ```jsonc
@@ -408,7 +427,7 @@ JSON-RPC 2.0 三种：
 }
 ```
 
-ChatLuna 使用 `tool:computer_run` 作为唯一的用户授权入口。工具获准后，适配器将专属 helper 内存策略中的默认 `approve` 改为 `allow`，其余字段原样保留。不写策略文件，也不影响其他宿主。管理员显式拒绝的目标直接返回错误。
+LivingFairy 为自主操作和重置请求 `tool:computer_run` 授权，为只读引导单独请求 `tool:computer_guide` 授权。工具获准后，适配器将专属 helper 内存策略中的默认 `approve` 改为 `allow`，其余字段原样保留。不写策略文件，也不影响其他宿主。管理员显式拒绝的目标直接返回错误。
 
 独立 SDK 宿主保留原生审批协议。宿主批准后追加 `approvalId` 恢复同一请求；helper 校验方法、参数及应用身份，重新核对观察与前台。票据在使用、下一条请求或回合结束时失效。
 

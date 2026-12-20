@@ -63,6 +63,12 @@ const setup = `
     error.dispatched = reply.dispatched
     throw error
   }
+  const annotations = ref => ({
+    highlight: async mark => call('annotate', ref, [[{ type: 'rect', ...mark }]]),
+    arrow: async mark => call('annotate', ref, [[{ ...mark, type: 'arrow' }]]),
+    annotate: async marks => call('annotate', ref, [marks]),
+    clearAnnotations: async () => call('clearAnnotations', null, [])
+  })
   const write = text => call('show', null, [text])
   defineProperty(globalThis, 'nodeRepl', { value: freeze({ write }) })
   ${mode === 'window' ? `
@@ -70,7 +76,7 @@ const setup = `
   const setView = views.set.bind(views), getView = views.get.bind(views)
   function view({ ref, ...info }) {
     const action = name => arg => call(name, ref, [arg])
-    const result = freeze({ ...info, click: action('click'), type: action('type'),
+    const result = freeze({ ...info, ...annotations(ref), click: action('click'), type: action('type'),
       press: action('press'), scroll: action('scroll'), drag: action('drag') })
     setView(result, ref)
     return result
@@ -115,7 +121,7 @@ const setup = `
     }
   }
   defineProperty(globalThis, 'desktop', { value: freeze({
-    target: 'windows_desktop',
+    target: 'windows_desktop', ...annotations(null),
     observe: async (options = {}) => call('desktopObserve', null, [options]),
     click: input('click'), doubleClick: input('doubleClick'), move: input('move'), scroll: input('scroll'),
     async drag(path) {

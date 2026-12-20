@@ -118,6 +118,8 @@ for await (const chunk of process.stdin) {
       if (params.display === 2 && params.overview) {
         Object.assign(body.result, { display: 2, displayCount: 3, dragReleased: true, overview: { mediaType: 'image/jpeg', data: 'ZGVm', bytes: 3 } })
       }
+    } else if (method === 'guide_step') {
+      body = { result: { status: params.waitFor === 'confirm' ? 'timeout' : 'observed' } }
     } else if (!desktopObservation && ['desktop_click','desktop_move','desktop_scroll','desktop_mouse_down'].includes(method)) {
       body = { error: { code:-32602, message:'Take a new desktop screenshot before sending input', data:{ dispatched:'not_sent' } } }
     } else if (method === 'desktop_click') {

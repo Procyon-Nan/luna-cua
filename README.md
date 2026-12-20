@@ -32,9 +32,11 @@ try {
 
 **从 0.1.x 迁移：** 直接使用协议 SDK 的宿主继续从 `@lunacua/core` 导入。原有 ChatLuna 工具适配由 LivingFairy 提供；0.2.0 起核心包只提供协议 SDK 和通用脚本运行时。
 
-## 多屏观察
+## 多屏观察与引导
 
 `desktop.observe()` 首次返回鼠标所在屏幕的截图，多屏时还会附上其他屏幕的编号概览。`desktop.observe({ display: 2 })` 切换观察对象，`desktop.observe({ display: "all" })` 查看完整虚拟桌面。坐标始终取自最新主图。
+
+脚本可用 `desktop.highlight()` 或 `view.highlight()` 标注目标。需要用户亲自操作时，宿主调用 `cell.guide({}, signal)` 进入只读引导。每步显示说明，等待用户交互，随后清除标注并重新截图。详细参数见 [脚本与引导接口](packages/core/README.md#桌面标注与用户引导)。
 
 ## 自主操作时的用户介入与重新观察
 

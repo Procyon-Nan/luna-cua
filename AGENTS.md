@@ -37,7 +37,7 @@ luna-cua/
 │   │   ├── src/win/             # Win32 后端；overlay/ 包含渲染、客户端和消息协议
 │   │   └── examples/            # 各项 Windows 原生能力的独立探针
 │   ├── lunacua-helper/          # 通过标准输入输出处理 SDK 请求的进程
-│   │   ├── src/                 # 帧编解码、协议分派、窗口请求和中断处理
+│   │   ├── src/                 # 帧编解码、协议分派、窗口请求、输入监控与用户引导
 │   │   └── tests/               # 桌面租约集成测试
 │   └── lunacua-overlay/         # 独立覆盖层进程入口
 ├── packages/                    # npm 工作区

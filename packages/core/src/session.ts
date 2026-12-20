@@ -9,6 +9,9 @@ import { ActionFailure, ClickFailure } from './click-failure.js'
 export { ActionFailure, ClickFailure } from './click-failure.js'
 import { bindWindow, type DesktopWindow, type ObservedInput } from './window.js'
 import type {
+  Annotation,
+  AnnotationSource,
+  GuideWait,
   AppSummary,
   ApprovalRequest,
   Audio,
@@ -132,7 +135,7 @@ export class Session {
     })
   }
 
-  private async request<T>(method: string, params: unknown = {}): Promise<T> {
+  private async request<T>(method: string, params: unknown = {}, timeoutMs?: number): Promise<T> {
     if (this.closing) throw new RequestNotWritten('session is closing')
     if (!this.helper) {
       const generation = this.generation
@@ -147,7 +150,7 @@ export class Session {
     const generation = this.generation
     const revision = this.inputRevision
     try {
-      return await this.transport.request<T>(method, params)
+      return await this.transport.request<T>(method, params, timeoutMs)
     } catch (error) {
       const failure = error as { code?: number; data?: { kind?: string; dispatched?: string; approvalId?: string; approvalRequest?: ApprovalRequest } }
       const request = failure.data?.approvalRequest
@@ -165,7 +168,7 @@ export class Session {
       }
       // A single retry of the refused RPC with the original IDs and foreground preconditions.
       // The helper rechecks the app identity and never stores this grant for another request.
-      return this.transport.request<T>(method, { ...params, approvalId: failure.data.approvalId })
+      return this.transport.request<T>(method, { ...params, approvalId: failure.data.approvalId }, timeoutMs)
     }
   }
 
@@ -386,6 +389,23 @@ export class Session {
    */
   async captureDesktop(params: DesktopCaptureParams = {}): Promise<DesktopScreenshot> {
     return this.request<DesktopScreenshot>('capture_desktop', params)
+  }
+
+  annotate(annotations: Annotation[], source: AnnotationSource = {}) {
+    return this.request<{ presented: true }>('annotate', { ...source, annotations }, 15_000)
+  }
+
+  clearAnnotations() {
+    return this.request<{ cleared: true }>('clear_annotations')
+  }
+
+  startGuide() {
+    return this.request<{ mode: 'guide' }>('guide_start')
+  }
+
+  guideStep(params: AnnotationSource & { annotations: Annotation[]; waitFor: GuideWait; timeoutMs?: number }) {
+    // Includes the independent native user wait and cold overlay startup.
+    return this.request<{ status: 'observed' | 'timeout' }>('guide_step', params, 140_000)
   }
 
   // ---------------------------------------------------------------- desktop input

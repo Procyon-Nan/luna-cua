@@ -5,6 +5,7 @@
 
 use serde::Deserialize;
 use serde_json::{json, Value};
+use crate::guide;
 use crate::window_protocol::{ClickTarget, VERSION};
 use windows::Win32::Foundation::HWND;
 
@@ -17,7 +18,7 @@ use lunacua_native::win::cursor_manager::CursorManager;
 use lunacua_native::win::desktop::{self, Shots};
 use lunacua_native::win::input;
 use lunacua_native::win::overlay::client::Overlay;
-use lunacua_native::win::overlay::protocol::Pulse;
+use lunacua_native::win::overlay::protocol::{Mark, Pulse};
 use lunacua_native::win::registry::{ObservationId, RecordedScreenshot, Registry};
 use lunacua_native::win::policy::{self, Target};
 use lunacua_native::win::url_policy;
@@ -236,6 +237,14 @@ impl Server {
     pub fn approval_id(&self) -> Option<&str> { self.challenge.as_ref().map(|pending| pending.id.as_str()) }
 
     fn dispatch_inner(&mut self, method: &str, params: &Value) -> Result<Value> {
+        // A guide lease can only be closed, never upgraded in place.
+        if guide::active() && !matches!(method,
+            "capabilities" | "policy.get" | "list_windows" | "list_apps" | "get_window" |
+            "observe" | "capture_desktop" | "wait_for_stable" | "guide_start" | "guide_step" |
+            "annotate" | "clear_annotations" | "desktop_cancel" | "desktop_close" |
+            "interrupt" | "turn.end" | "session.end" | "shutdown") {
+            return Err(Error::PolicyDenied { reason: "guide mode only permits observation and annotations".into() });
+        }
         let action: fn(&mut Self, &Value) -> Result<Value> = match method {
             "capabilities" => return Ok(self.capabilities()),
             "session.start" => return self.session_start(params),
@@ -262,6 +271,10 @@ impl Server {
             "start_audio_recording" => Self::start_audio_recording,
             "stop_audio_recording" => |s, _| s.stop_audio_recording(),
             "suppress_system_cursor" => |s, _| s.suppress_system_cursor(),
+            "guide_start" => Self::guide_start,
+            "guide_step" => Self::guide_step,
+            "annotate" => Self::annotate,
+            "clear_annotations" => |s, _| s.clear_annotations(),
             "start_overlay" => Self::start_overlay,
             "stop_overlay" => |s, _| s.stop_overlay(),
             "overlay_cursor" => Self::overlay_cursor,
@@ -292,7 +305,7 @@ impl Server {
             return Err(Error::InvalidParams { detail: "desktop control requires an active turn".into() });
         }
         // Cleanup must remain available after losing input ownership.
-        if matches!(method, "interrupt" | "desktop_cancel" | "desktop_close" | "stop_audio_recording"
+        if matches!(method, "guide_start" | "clear_annotations" | "interrupt" | "desktop_cancel" | "desktop_close" | "stop_audio_recording"
             | "restore_system_cursor" | "stop_overlay" | "overlay_cursor" | "overlay_pill") {
             return action(self, params);
         }
@@ -302,7 +315,11 @@ impl Server {
     fn guarded(&mut self, method: &str, run: impl FnOnce(&mut Self) -> Result<Value>) -> Result<Value> {
         let revision = action::user_revision();
         let observing = matches!(method, "capture_desktop" | "observe");
-        if crate::monitor::taken() || crate::monitor::moving()
+        if guide::active() {
+            if !observing && self.observed_revision != Some(revision) {
+                return Err(Error::ObservationInvalidated { reason: "user acted since the last guide observation" });
+            }
+        } else if crate::monitor::taken() || crate::monitor::moving()
             || self.observed_revision.map_or(!observing, |previous| previous != revision) {
             return self.interrupted("not_sent");
         }
@@ -316,7 +333,7 @@ impl Server {
             }
         }
         let result = run(self);
-        if revision != action::user_revision() || crate::monitor::taken() {
+        if !guide::active() && (revision != action::user_revision() || crate::monitor::taken()) {
             // The operation may already have dispatched a prefix before the hook fired.
             let dispatched = match &result {
                 _ if observing => "not_sent",
@@ -349,6 +366,7 @@ impl Server {
             "observedActions": true,
             "desktopScreenshotPixels": true,
             "displaySelection": true,
+            "guide": true,
             "foregroundHandoff": true,
             "epoch": self.epoch(),
             "platform": "windows",
@@ -494,6 +512,7 @@ impl Server {
         let cleanup = self.release_turn_state();
         let stopped = self.monitor.take().map_or(Ok(()), crate::monitor::InputMonitor::stop);
         self.turn.end();
+        guide::set_active(false);
         cleanup?;
         stopped?;
         Ok(true)
@@ -513,7 +532,7 @@ impl Server {
     }
 
     fn interrupt(&mut self) -> Result<Value> {
-        let _ = input::send_escape();
+        if !guide::active() { let _ = input::send_escape(); }
         self.finish_turn()?;
         Ok(json!({ "ok": true }))
     }
@@ -1391,17 +1410,89 @@ impl Server {
 
     // ---------------------------------------------------------------- overlay
 
-    /// 拉起覆盖层进程并按当前虚拟桌面尺寸铺满。
+    fn guide_start(&mut self, _: &Value) -> Result<Value> {
+        if !guide::active() {
+            if crate::monitor::taken() { return self.interrupted("not_sent"); }
+            self.release_turn_state()?;
+            guide::set_active(true);
+            self.observed_revision = None;
+            if crate::monitor::taken() { return self.interrupted("not_sent"); }
+        }
+        Ok(json!({ "mode": "guide" }))
+    }
+
+    fn marks(&mut self, params: &Value) -> Result<Vec<Mark>> {
+        let annotations = Vec::<guide::Annotation>::deserialize(&params["annotations"])
+            .map_err(|e| Error::InvalidParams { detail: format!("invalid annotations: {e}") })?;
+        if !(1..=12).contains(&annotations.len()) {
+            return Err(Error::InvalidParams { detail: "expected 1 to 12 annotations".into() });
+        }
+        let shot = if params.get("observationId").is_some() {
+            let target = self.prepare_target(params)?;
+            action::ensure_foreground(target.hwnd)?;
+            self.view_screenshot(&target, params)?
+        } else {
+            let shot = self.shots.require(None)?;
+            if let Some(context) = &self.desktop_context { context.validate(false)?; }
+            shot
+        };
+        annotations.into_iter().map(|a| a.resolve(shot)).collect()
+    }
+
+    fn present(&mut self, marks: Vec<Mark>) -> Result<()> {
+        if self.overlay.is_none() { self.open_overlay(false)?; }
+        let overlay = self.overlay.as_mut().unwrap();
+        if let Err(detail) = overlay.annotate(marks) {
+            self.overlay = None;
+            return Err(Error::Internal { detail });
+        }
+        Ok(())
+    }
+
+    fn annotate(&mut self, params: &Value) -> Result<Value> {
+        let marks = self.marks(params)?;
+        self.present(marks)?;
+        Ok(json!({ "presented": true }))
+    }
+
+    fn clear_annotations(&mut self) -> Result<Value> {
+        if self.overlay.is_some() { self.present(Vec::new())?; }
+        Ok(json!({ "cleared": true }))
+    }
+
+    fn guide_step(&mut self, params: &Value) -> Result<Value> {
+        if !guide::active() {
+            return Err(Error::InvalidParams { detail: "enter guide mode before waiting for user input".into() });
+        }
+        let kind = guide::WaitFor::deserialize(&params["waitFor"])
+            .map_err(|e| Error::InvalidParams { detail: format!("invalid waitFor: {e}") })?;
+        let timeout = params["timeoutMs"].as_u64().unwrap_or(120_000).min(120_000);
+        let mut marks = self.marks(params)?;
+        if kind == guide::WaitFor::Confirm { marks[0].label.push_str("  ·  F8 确认"); }
+        let target = marks[0].clone();
+        self.present(marks)?;
+        let result = guide::wait(kind, target, std::time::Duration::from_millis(timeout));
+        self.clear_annotations()?;
+        self.observed_revision = None;
+        Ok(json!({ "status": if result? { "observed" } else { "timeout" } }))
+    }
+
     fn start_overlay(&mut self, _params: &Value) -> Result<Value> {
+        self.open_overlay(true)
+    }
+
+    fn open_overlay(&mut self, follow_input: bool) -> Result<Value> {
         self.overlay = None;
         let mut overlay = Overlay::spawn(None).map_err(|e| Error::Internal { detail: e })?;
         let (origin_x, origin_y, width, height) = virtual_desktop()?;
         overlay
             .resize(origin_x, origin_y, width, height)
             .map_err(|e| Error::Internal { detail: e })?;
-        overlay
-            .pill(Some("Luna is using your computer · Esc to cancel"))
-            .map_err(|e| Error::Internal { detail: e })?;
+        overlay.follow_input = follow_input;
+        if follow_input {
+            overlay.pill(Some("Luna is using your computer · Esc to cancel"))
+                .map_err(|detail| Error::Internal { detail })?;
+        }
         let pid = overlay.pid();
         self.overlay = Some(overlay);
         Ok(json!({
@@ -1450,7 +1541,7 @@ impl Server {
 
     /// 覆盖层内部用：把光标移到派发点。失败不影响动作本身。
     fn move_overlay_cursor(&mut self, x: i32, y: i32, pressed: bool) {
-        if let Some(overlay) = self.overlay.as_mut() {
+        if let Some(overlay) = self.overlay.as_mut().filter(|o| o.follow_input) {
             let _ = overlay.cursor(x, y, pressed, None);
         }
     }

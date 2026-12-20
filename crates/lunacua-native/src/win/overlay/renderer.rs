@@ -43,11 +43,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, SetWindowDisplayAffinity,
     SetWindowPos, ShowWindow, HWND_TOPMOST, SWP_NOACTIVATE, SW_SHOWNOACTIVATE,
     WDA_EXCLUDEFROMCAPTURE, WINDOW_EX_STYLE, WINDOW_STYLE, WM_DESTROY, WNDCLASSW,
-    WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows_numerics::Vector2;
 
-use super::protocol::{Event, Pulse};
+use super::protocol::{Event, Mark, Pulse, Shape};
 
 /// 箭头光标轮廓，以热点 (0,0) 为原点。
 const CURSOR_SHAPE: &[(f32, f32)] = &[
@@ -93,6 +93,8 @@ const PILL_TEXT: D2D1_COLOR_F = D2D1_COLOR_F {
 /// 覆盖层状态：位置、按压、波纹、状态条文本。
 #[derive(Default)]
 pub struct State {
+    pub marks: Vec<Mark>,
+    pub cursor: bool,
     pub x: i32,
     pub y: i32,
     pub pressed: bool,
@@ -277,13 +279,18 @@ impl Renderer {
                 a: 0.0,
             };
             dc.Clear(Some(&transparent));
-            // 光标位置换算到 surface 局部坐标。
-            let local_x = (state.x - self.origin_x) as f32 - offset.x as f32;
-            let local_y = (state.y - self.origin_y) as f32 - offset.y as f32;
-            draw_cursor(&dc, &self.factory, local_x, local_y, state.pressed)?;
-            if let Some(pulse) = state.pulse {
-                draw_pulse(&dc, local_x, local_y, pulse)?;
+            dc.SetTransform(&windows_numerics::Matrix3x2::translation(
+                (offset.x - self.origin_x) as f32, (offset.y - self.origin_y) as f32));
+            for mark in &state.marks {
+                draw_mark(&dc, &self.text_format, mark).map_err(|e| format!("draw annotation: {e}"))?;
             }
+            if state.cursor && state.marks.is_empty() {
+                draw_cursor(&dc, &self.factory, state.x as f32, state.y as f32, state.pressed)?;
+                if let Some(pulse) = state.pulse {
+                    draw_pulse(&dc, state.x as f32, state.y as f32, pulse)?;
+                }
+            }
+            dc.SetTransform(&windows_numerics::Matrix3x2::translation(offset.x as f32, offset.y as f32));
             if let Some(text) = state.pill.as_deref() {
                 draw_pill(&dc, &self.text_format, self.width, self.height, text)?;
             }
@@ -294,7 +301,8 @@ impl Renderer {
                 .map_err(|e| format!("surface EndDraw failed: {e}"))?;
             // 每次绘制后等合成完成：否则连续两个动作的视觉会合并成一帧，
             // 用户看不到中间状态。
-            let _ = DwmFlush();
+            self.dcomp.Commit().map_err(|e| format!("composition commit failed: {e}"))?;
+            DwmFlush().map_err(|e| format!("DwmFlush failed: {e}"))?;
         }
         Ok(())
     }
@@ -338,15 +346,11 @@ fn create_overlay_window() -> Result<HWND, String> {
         // 类已注册时返回 0，不影响后续创建。
         RegisterClassW(&class);
 
-        // 不能抢焦点、不显示在任务栏/Alt-Tab、不接受鼠标、不占重定向位图。
-        //
-        // **不能用 `WS_EX_LAYERED`**：分层窗口不能作为 DirectComposition 目标，
-        // `Commit` 会返回 `DCOMPOSITION_ERROR_WINDOW_ALREADY_COMMITTED`
-        // (0x88990001)。`WS_EX_NOREDIRECTIONBITMAP` 已经让窗口没有重定向位图，
-        // 透明度由 surface 的 alpha 通道决定。
+        // Layered + transparent lets pointer events reach windows in other processes.
         let ex_style = WINDOW_EX_STYLE(
             WS_EX_NOACTIVATE.0
                 | WS_EX_TOOLWINDOW.0
+                | WS_EX_LAYERED.0
                 | WS_EX_TRANSPARENT.0
                 | WS_EX_NOREDIRECTIONBITMAP.0,
         );
@@ -488,6 +492,47 @@ fn draw_pulse(dc: &ID2D1DeviceContext, x: f32, y: f32, pulse: Pulse) -> Result<(
             radiusY: radius,
         };
         dc.FillEllipse(&ellipse, &brush);
+    }
+    Ok(())
+}
+
+fn draw_mark(dc: &ID2D1DeviceContext, format: &IDWriteTextFormat, mark: &Mark) -> windows::core::Result<()> {
+    let a = Vector2 { X: mark.start.0 as f32, Y: mark.start.1 as f32 };
+    let b = Vector2 { X: mark.end.0 as f32, Y: mark.end.1 as f32 };
+    let center = (a + b) * 0.5;
+    let rect = D2D_RECT_F { left: a.X, top: a.Y, right: b.X, bottom: b.Y };
+    unsafe {
+        let blue = dc.CreateSolidColorBrush(&CURSOR_FILL, None)?;
+        let white = dc.CreateSolidColorBrush(&CURSOR_OUTLINE, None)?;
+        for (brush, stroke) in [(&white, 7.0), (&blue, 3.5)] {
+            match mark.shape {
+                Shape::Rect => dc.DrawRectangle(&rect, brush, stroke, None),
+                Shape::Circle => dc.DrawEllipse(&D2D1_ELLIPSE { point: center,
+                    radiusX: center.X - a.X, radiusY: center.Y - a.Y }, brush, stroke, None),
+                Shape::Arrow => {
+                    dc.DrawLine(a, b, brush, stroke, None);
+                    let angle = (a.Y - b.Y).atan2(a.X - b.X);
+                    for t in [angle - 0.5, angle + 0.5] {
+                        let tip = b + Vector2 { X: t.cos(), Y: t.sin() } * 16.0;
+                        dc.DrawLine(tip, b, brush, stroke, None);
+                    }
+                }
+                Shape::Label => {}
+            }
+        }
+        if mark.label.is_empty() { return Ok(()); }
+        let Some(area) = crate::win::dpi::monitor_work_area_at(mark.start.0, mark.start.1) else { return Ok(()) };
+        let width = (mark.label.chars().count() as f32 * 15.0 + 28.0)
+            .min(460.0).min((area.right - area.left) as f32);
+        let height = 16.0 + 21.0 * (mark.label.chars().count() as f32 / 28.0).ceil();
+        let left = (center.X - width / 2.0).clamp(area.left as f32, area.right as f32 - width);
+        let top = if a.Y - height - 8.0 >= area.top as f32 { a.Y - height - 8.0 }
+            else { (b.Y + 8.0).min(area.bottom as f32 - height) };
+        let rect = D2D_RECT_F { left, top, right: left + width, bottom: top + height };
+        let fill = dc.CreateSolidColorBrush(&D2D1_COLOR_F { a: 0.96, ..PILL_FILL }, None)?;
+        dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect, radiusX: 9.0, radiusY: 9.0 }, &fill);
+        dc.DrawText(&mark.label.encode_utf16().collect::<Vec<_>>(), format, &rect, &white,
+            Default::default(), DWRITE_MEASURING_MODE_NATURAL);
     }
     Ok(())
 }

@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import timers from 'node:timers/promises'
 import { resolveHelperPath } from '../locate.js'
 import { ActionFailure, Session } from '../session.js'
-import type { CursorStyle, DesktopScreenshot, Dispatched, DispatchEvent, Observation, Receipt } from '../types.js'
+import type { Annotation, AnnotationSource, GuideRequest, CursorStyle, DesktopScreenshot, Dispatched, DispatchEvent, Observation, Receipt } from '../types.js'
 import type { DesktopWindow, ViewOptions, WindowView } from '../window.js'
 import { ComputerKernel, type ComputerMode } from './kernel.js'
 import { DesktopClient } from './desktop-client.js'
@@ -78,6 +78,30 @@ function imageWriter(content: CellBlock[]) {
       content.push({ type: 'image', mediaType: overview.mediaType, data: overview.data })
     }
   }
+}
+
+function guideMarks({ target, annotations = [], text, step, waitFor }: GuideRequest): Annotation[] {
+  const marks = annotations.map(mark => ({ ...mark }))
+  if (target) {
+    const { x, y, width, height } = target
+    if ((width === undefined) !== (height === undefined)) throw new Error('Specify both width and height or neither')
+    marks.unshift(width !== undefined && height !== undefined
+      ? { type: 'rect', x, y, width, height }
+      : { type: 'circle', x, y, radius: 16 })
+  }
+  if (marks[0]) {
+    if (text) marks[0].label = text
+    if (step !== undefined) marks[0].step = step
+  } else if (text || waitFor || step !== undefined) {
+    throw new Error('Specify a target for the guide step')
+  }
+  return marks
+}
+
+function windowSource(observation: Observation) {
+  const screenshotId = observation.screenshots?.[0]?.id
+  if (!screenshotId) throw new Error('Observe the window with a screenshot before annotating')
+  return { observationId: observation.observationId, screenshotId }
 }
 
 const reserve = Symbol('reserve')
@@ -258,7 +282,66 @@ export class DesktopCell {
     else if (receipt.dispatched === 'sent' && receipt.handoffWindowId) this.foreground = receipt.handoffWindowId
   }
 
+  private guiding = false
+  private guideSource?: AnnotationSource
+
+  /** Guide steps run on the host, outside the script execution deadline. */
+  async guide(request: GuideRequest, signal: AbortSignal): Promise<CellResult> {
+    signal.throwIfAborted()
+    if (this.isClosed) throw new Error('desktop cell is closed')
+    if (this.interruption === 'user_takeover') throw new Error('User took control. Stop this turn.')
+    if (!this.guiding) {
+      await this.session.startGuide()
+      this.guiding = true
+      this.interruption = undefined
+    }
+    const { waitFor = 'click', display, overview, timeoutMs } = request
+    const annotations = guideMarks(request)
+    const content: CellBlock[] = []
+    const print = (text: string) => content.push({ type: 'text', text })
+    const image = imageWriter(content)
+    if (annotations.length) {
+      if (display !== undefined || overview !== undefined) throw new Error('Observe a display separately before annotating it')
+      if (!this.guideSource) throw new Error('Observe with an empty guide request and inspect the screenshot before guiding')
+      const source = this.guideSource
+      this.guideSource = undefined
+      const cancel = () => { void this.session.dispose() }
+      signal.throwIfAborted()
+      signal.addEventListener('abort', cancel, { once: true })
+      try {
+        const { status } = await this.session.guideStep({ ...source, waitFor, annotations, timeoutMs })
+        if (status === 'timeout') {
+          print('Guide timed out. Annotations cleared. Stop and wait for the user to request another step.')
+          return { content }
+        }
+        print('User interaction observed (' + waitFor + '). Inspect the new screenshot to verify the result.')
+        this.observeAfter = performance.now() + OBSERVATION_DELAY_MS
+      } finally {
+        signal.removeEventListener('abort', cancel)
+      }
+    }
+    this.guideSource = undefined
+    await this.waitForObservation(signal)
+    signal.throwIfAborted()
+    if (this.desktop) {
+      const shot = await this.session.captureDesktop({ display, overview, cursorStyle: this.cursorStyle })
+      image(shot, true)
+      this.guideSource = {}
+    } else {
+      if (display !== undefined || overview !== undefined) throw new Error('Display selection requires desktop mode')
+      const { windows, foregroundId } = await this.session.windowSnapshot()
+      const window = windows.find(w => w.windowId === foregroundId)
+      if (!window) throw new Error('Ask the user to bring the target window to the foreground')
+      const { observation } = await window.observe({ tree: false, screenshot: true, maxWidth: 0, cursorStyle: this.cursorStyle })
+      const source = windowSource(observation)
+      for (const shot of observation.screenshots ?? []) image(shot)
+      this.guideSource = source
+    }
+    return { content }
+  }
+
   async run(code: string, signal: AbortSignal): Promise<CellResult> {
+    if (this.guiding) throw new Error('Guide mode is read-only for the rest of this turn')
     if (this.isClosed) throw new Error('desktop cell is closed')
     const recovering = !!this.interruption
     let observed = false
@@ -306,6 +389,16 @@ export class DesktopCell {
         (method === 'desktopInput' && (ref === 'type' || ref === 'paste' || ref === 'press'))
       try {
         if (method === 'show') { print(ref); return null }
+        if (method === 'clearAnnotations') return this.session.clearAnnotations()
+        if (method === 'annotate') {
+          if (this.desktop) {
+            this.desktop.requireScreenshot()
+            return await this.session.annotate(ref as Annotation[])
+          }
+          const view = this.views.get(String(ref))
+          if (!view) throw new Error('view expired; observe the window again')
+          return await this.session.annotate(arg as Annotation[], windowSource(view.observation))
+        }
         if (this.desktop) {
           if (method === 'cancelDrag' && typeof ref === 'string') { await this.desktop.cancelOwnedDrag(ref); return null }
           if (method === 'desktopClose') { await this.desktop.close(); return null }

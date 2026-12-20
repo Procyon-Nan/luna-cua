@@ -98,6 +98,8 @@ fn selftest() {
             total_ms: 320,
         }),
         pill: Some("Luna is using your computer".to_string()),
+        cursor: true,
+        ..State::default()
     };
     for frame in 0..3 {
         match renderer.draw(&state) {
@@ -143,15 +145,13 @@ fn run(renderer: &mut Renderer, commands: &Receiver<Vec<u8>>, wake: HANDLE) -> R
         let reason = unsafe { MsgWaitForMultipleObjects(Some(&waits), false, timeout, QS_ALLINPUT) };
 
         let code = reason.0 as usize;
-        if code == WAIT_OBJECT_0.0 as usize {
-            drain_commands(renderer, commands, &mut state, &mut pulse_started)?;
-        } else if code == WAIT_OBJECT_0.0 as usize + 1 {
+        if code == WAIT_OBJECT_0.0 as usize + 1 {
             pump();
-            drain_commands(renderer, commands, &mut state, &mut pulse_started)?;
-        } else if reason != WAIT_TIMEOUT {
+        } else if reason != WAIT_OBJECT_0 && reason != WAIT_TIMEOUT {
             return Err(format!("MsgWaitForMultipleObjects failed: {}", reason.0));
         }
 
+        let present = drain_commands(renderer, commands, &mut state, &mut pulse_started)?;
         if DESTROYED.with(|flag| flag.load(std::sync::atomic::Ordering::Relaxed)) {
             return Ok(());
         }
@@ -175,6 +175,7 @@ fn run(renderer: &mut Renderer, commands: &Receiver<Vec<u8>>, wake: HANDLE) -> R
             renderer.draw(&state)?;
             emit(&Event::Recreated { reason: e });
         }
+        if present { emit(&Event::Presented); }
     }
 }
 
@@ -183,7 +184,8 @@ fn drain_commands(
     commands: &Receiver<Vec<u8>>,
     state: &mut State,
     pulse_started: &mut Option<Instant>,
-) -> Result<(), String> {
+) -> Result<bool, String> {
+    let mut present = false;
     while let Ok(frame) = commands.try_recv() {
         let command: Command =
             serde_json::from_slice(&frame).map_err(|e| format!("invalid command: {e}"))?;
@@ -200,6 +202,7 @@ fn drain_commands(
                 pressed,
                 pulse,
             } => {
+                state.cursor = true;
                 state.x = x;
                 state.y = y;
                 state.pressed = pressed;
@@ -207,13 +210,17 @@ fn drain_commands(
                 *pulse_started = pulse.map(|_| Instant::now());
             }
             Command::Pill { text } => state.pill = text,
+            Command::Annotations { marks } => {
+                state.marks = marks;
+                present = true;
+            }
             // 与窗口关闭一样，在绘制前正常退出。
             Command::Shutdown => {
                 DESTROYED.with(|flag| flag.store(true, std::sync::atomic::Ordering::Relaxed));
             }
         }
     }
-    Ok(())
+    Ok(present)
 }
 
 fn pump() {

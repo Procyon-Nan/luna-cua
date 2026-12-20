@@ -5,20 +5,20 @@
 
 use std::io::{BufReader, Read, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use super::protocol::{Command as OverlayCommand, Event, Pulse};
+use super::protocol::{Command as OverlayCommand, Event, Mark, Pulse};
 
 /// 等 `ready` 的超时。首次要建 D3D 设备，冷启动比后续慢。
 const READY_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// 覆盖层控制端。`None` 状态表示覆盖层不可用；所有方法都退化为空操作。
 pub struct Overlay {
+    pub follow_input: bool,
     stdin: ChildStdin,
-    ready: Arc<AtomicBool>,
     child: Child,
+    acknowledgements: mpsc::Receiver<()>,
 }
 
 impl Overlay {
@@ -40,31 +40,16 @@ impl Overlay {
         let stdin = child.stdin.take().ok_or("overlay stdin unavailable")?;
         let stdout = child.stdout.take().ok_or("overlay stdout unavailable")?;
 
-        let ready = Arc::new(AtomicBool::new(false));
-        start_event_reader(stdout, ready.clone());
-
-        let overlay = Overlay {
-            stdin,
-            ready: ready.clone(),
-            child,
-        };
-
-        let started = Instant::now();
-        while started.elapsed() < READY_TIMEOUT {
-            if ready.load(Ordering::Relaxed) {
-                return Ok(overlay);
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        Err(format!("overlay {pid} did not become ready in {READY_TIMEOUT:?}"))
+        let (tx, acknowledgements) = mpsc::channel();
+        start_event_reader(stdout, tx);
+        let overlay = Overlay { stdin, child, acknowledgements, follow_input: false };
+        overlay.acknowledgements.recv_timeout(READY_TIMEOUT)
+            .map_err(|e| format!("overlay {pid} did not become ready: {e}"))?;
+        Ok(overlay)
     }
 
     pub fn pid(&self) -> u32 {
         self.child.id()
-    }
-
-    pub fn is_ready(&self) -> bool {
-        self.ready.load(Ordering::Relaxed)
     }
 
     /// 按虚拟桌面尺寸重建。窗口尺寸变化时必须重新下发。
@@ -92,6 +77,13 @@ impl Overlay {
         self.send(&OverlayCommand::Pill {
             text: text.map(str::to_string),
         })
+    }
+
+    /// The helper serializes requests and drops the overlay after a failed acknowledgement.
+    pub fn annotate(&mut self, marks: Vec<Mark>) -> Result<(), String> {
+        self.send(&OverlayCommand::Annotations { marks })?;
+        self.acknowledgements.recv_timeout(Duration::from_secs(3))
+            .map_err(|e| format!("overlay did not present annotations: {e}"))
     }
 
     fn send(&mut self, command: &OverlayCommand) -> Result<(), String> {
@@ -125,10 +117,10 @@ impl Drop for Overlay {
     }
 }
 
-/// 读线程更新就绪状态，记录重建和故障通知。
+/// 将就绪和绘制完成回执转发给串行请求线程。
 fn start_event_reader(
     stdout: std::process::ChildStdout,
-    ready: Arc<AtomicBool>,
+    ack: mpsc::Sender<()>,
 ) {
     std::thread::spawn(move || {
         let mut reader = BufReader::new(stdout);
@@ -146,7 +138,9 @@ fn start_event_reader(
                 break;
             }
             match serde_json::from_slice::<Event>(&payload) {
-                Ok(Event::Ready { .. }) => ready.store(true, Ordering::Relaxed),
+                Ok(Event::Ready { .. } | Event::Presented) => {
+                    if ack.send(()).is_err() { break; }
+                }
                 Ok(Event::Recreated { reason }) => {
                     eprintln!("lunacua-helper: overlay recreated after: {reason}");
                 }
@@ -159,7 +153,6 @@ fn start_event_reader(
                 }
             }
         }
-        ready.store(false, Ordering::Relaxed);
     });
 }
 

@@ -8,6 +8,19 @@
 
 use serde::{Deserialize, Serialize};
 
+/// Physical screen coordinates. For arrows the endpoints preserve direction.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Mark {
+    pub shape: Shape,
+    pub start: (i32, i32),
+    pub end: (i32, i32),
+    pub label: String,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Shape { Rect, Circle, Arrow, Label }
+
 /// 下行指令：helper → 覆盖层。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "camelCase", rename_all_fields = "camelCase")]
@@ -36,6 +49,7 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         text: Option<String>,
     },
+    Annotations { marks: Vec<Mark> },
     /// 退出。
     Shutdown,
 }
@@ -59,6 +73,7 @@ pub enum Event {
         width: u32,
         height: u32,
     },
+    Presented,
     /// 覆盖层已重建渲染资源并重绘当前状态。
     Recreated { reason: String },
     /// 不可恢复的错误。进程随即退出。

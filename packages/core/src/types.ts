@@ -118,6 +118,7 @@ export interface Capabilities {
   desktopView?: boolean
   desktopScreenshotPixels?: boolean
   displaySelection?: boolean
+  guide?: boolean
   epoch: number
   platform: string
   screenshot: boolean
@@ -353,6 +354,28 @@ export interface PasteParams {
 export interface AudioParams {
   /** 默认 60000，上限 300000。 */
   maxDurationMs?: number
+}
+
+export type Annotation = { label?: string; step?: number } & (
+  | ({ type: 'rect'; width: number; height: number } & Point)
+  | ({ type: 'circle'; radius: number } & Point)
+  | { type: 'arrow'; from: Point; to: Point }
+  | ({ type: 'label'; label: string } & Point)
+)
+
+export type GuideWait = 'click' | 'scroll' | 'input' | 'drag' | 'confirm'
+export interface GuideRequest extends DisplayOptions {
+  target?: Point & { width?: number; height?: number }
+  text?: string
+  step?: number
+  waitFor?: GuideWait
+  annotations?: Annotation[]
+  timeoutMs?: number
+}
+
+export interface AnnotationSource {
+  observationId?: string
+  screenshotId?: string
 }
 
 export interface DisplayOptions {

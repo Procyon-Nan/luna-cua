@@ -49,6 +49,11 @@ export class DesktopClient {
     return { width, height, display, displayCount }
   }
 
+  requireScreenshot() {
+    this.assertOpen()
+    if (this.needsScreenshot) throw new Error('Take a new desktop screenshot before using coordinates')
+  }
+
   async cancelDrag(force = false) {
     if (!force && !this.dragging) return
     this.dragOwner = undefined

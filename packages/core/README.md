@@ -118,6 +118,37 @@ if (target) {
 
 Windows helper 启动时读取 `%LOCALAPPDATA%/luna-cua/policy.json`。默认保留应用审批策略。宿主已经取得用户授权后，可在创建 cell 时设置 `acceptDefaultApproval: true`，使当前会话接受默认的应用审批要求。显式拒绝的应用、URL 规则和只读配置仍然生效。`onDispatch` 可接收原生输入派发事件。
 
+### 桌面标注与用户引导
+
+QuickJS 中可以用 `desktop` 或已有截图的前台窗口 `view` 绘制标注。每次绘制替换上一组标注，可用 `clearAnnotations()` 清除。标注按截图像素定位，回合结束自动清理。
+
+```js
+await desktop.highlight({ x: 180, y: 110, width: 120, height: 36, label: '保存' })
+await desktop.arrow({ from: { x: 80, y: 90 }, to: { x: 180, y: 110 } })
+await desktop.annotate([
+  { type: 'circle', x: 200, y: 110, radius: 16, step: 1, label: '打开菜单' },
+  { type: 'rect', x: 180, y: 160, width: 110, height: 36, step: 2, label: '选择导出' },
+  { type: 'label', x: 270, y: 240, label: '导出设置' },
+])
+await desktop.clearAnnotations()
+```
+
+分步引导由宿主直接调用，独立于 QuickJS 执行时限。第一次调用 `await cell.guide({}, signal)` 获取截图，桌面模式也可以单独传 `display` 或 `overview`。窗口模式仅观察当前前台窗口。进入引导会释放已按下的键鼠，本回合禁止 `cell.run()` 和原生输入。
+
+```js
+// 根据上一步的截图选取目标，每次只指导一步。
+const result = await cell.guide({
+  target: { x: 180, y: 110, width: 120, height: 36 },
+  step: 1,
+  text: '点击保存',
+  waitFor: 'click',
+}, signal)
+```
+
+`target` 可以只给圆心 `x, y`，或加上 `width, height` 表示矩形。附加标注通过 `annotations` 传入。省略 `target` 时使用首个标注作为目标。`waitFor` 可取 `click`（默认，目标内左击）、`drag`（从目标拖动）、`scroll`（滚轮）、`input`（键盘活动后停顿 700 毫秒）、`confirm`（按 F8）。执行器只记录输入活动，不读取用户键入的内容。
+
+标注确认绘制后开始计时。交互结束后清除标注，等待界面刷新并返回新截图。宿主应让模型查看画面再决定下一步。`timeoutMs` 默认为 120000，可缩短等待时间。超时只返回提示，按 Escape 立即中断执行器。引导步骤的 RPC 超时为 140 秒，包含原生绘制与清理时间。
+
 ## 只使用协议层
 
 ```ts

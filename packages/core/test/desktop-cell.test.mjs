@@ -163,7 +163,7 @@ test('observations wait only for the remaining interval after the latest input, 
   assert.deepEqual(waits, [65, 100, 100])
 })
 
-test('switching releases the drag and separates previews', async t => {
+test('switching releases the drag, separates previews and guide steps return fresh images', async t => {
   const cell = await start({ mode: 'desktop' }).cell
   t.after(() => cell.close())
   const result = await cell.run(`
@@ -171,11 +171,19 @@ test('switching releases the drag and separates previews', async t => {
     var drag = desktop.dragHandle()
     await drag.start({x:1,y:2})
     await desktop.observe({display:2,overview:true})
+    await desktop.highlight({x:1,y:2,width:4,height:3})
   `, signal)
   assert.match(result.content[2].text, /display 2 of 3/)
   assert.match(result.content[4].text, /preview only/)
   assert.equal(result.content[5].data, 'ZGVm')
   await assert.rejects(cell.run('await drag.end()', signal), /no longer active/)
+  await cell.guide({}, signal)
+  const target = { x: 15, y: 12 }
+  const clicked = await cell.guide({ target, text: 'Click' }, signal)
+  assert.equal(clicked.content.at(-1).type, 'image')
+  const timeout = await cell.guide({ target, waitFor: 'confirm' }, signal)
+  assert.match(timeout.content[0].text, /timed out/)
+  await assert.rejects(cell.run('await desktop.press("Tab")', signal), /read-only/)
 })
 
 test('a rejected observation emits no partial caption and blocks input until the next observation', async t => {

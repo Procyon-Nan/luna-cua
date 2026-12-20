@@ -1,4 +1,5 @@
 //! Low-level hooks run only while this process owns the desktop lease.
+use crate::guide::{self, Feedback};
 use lunacua_native::win::{action, input};
 use lunacua_native::{Error, Result};
 use std::{
@@ -12,12 +13,13 @@ use std::{
 };
 use windows::Win32::Foundation::{LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::{LibraryLoader::GetModuleHandleW, Threading::GetCurrentThreadId};
-use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
+use windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_F8};
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, GetCursorPos, GetMessageW, PeekMessageW, PostQuitMessage, PostThreadMessageW,
     SetWindowsHookExW, UnhookWindowsHookEx, HC_ACTION, KBDLLHOOKSTRUCT, KBDLLHOOKSTRUCT_FLAGS,
     LLKHF_INJECTED, LLKHF_LOWER_IL_INJECTED, LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE,
     WH_KEYBOARD_LL, WH_MOUSE_LL, WM_APP, WM_KEYDOWN, WM_MOUSEMOVE, WM_QUIT, WM_SYSKEYDOWN,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEWHEEL, WM_MOUSEHWHEEL,
 };
 
 const POINTER_SLOP: u32 = 6;
@@ -59,6 +61,9 @@ unsafe extern "system" fn keyboard(code: i32, message: WPARAM, data: LPARAM) -> 
             if key.vkCode == VK_ESCAPE.0 as u32 {
                 action::stop_observed_input();
                 unsafe { PostQuitMessage(130) };
+            } else if guide::active() {
+                let event = if key.vkCode == u32::from(VK_F8.0) { Feedback::Confirm } else { Feedback::Key };
+                if guide::feedback(event) { return LRESULT(1); }
             } else {
                 take_over();
             }
@@ -78,6 +83,14 @@ unsafe extern "system" fn mouse(code: i32, message: WPARAM, data: LPARAM) -> LRE
         let event = unsafe { &*(data.0 as *const MSLLHOOKSTRUCT) };
         if event.flags & LLMHF_INJECTED != 0 {
             ANCHOR.set(event.pt);
+        } else if guide::active() {
+            match message.0 as u32 {
+                WM_LBUTTONDOWN => { guide::feedback(Feedback::Down(event.pt.x, event.pt.y)); }
+                WM_LBUTTONUP => { guide::feedback(Feedback::Up(event.pt.x, event.pt.y)); }
+                WM_MOUSEWHEEL | WM_MOUSEHWHEEL => { guide::feedback(Feedback::Scroll); }
+                WM_MOUSEMOVE => {}
+                _ => action::invalidate_observations(),
+            }
         } else if message.0 as u32 != WM_MOUSEMOVE || input::dragging() {
             take_over();
         } else if moved(ANCHOR.get(), event.pt) || moving() {

@@ -121,6 +121,11 @@ fn independent_helpers_transfer_desktop_ownership() {
     b.ok("session.start");
     a.busy("turn.start");
     b.ok("desktop_cancel");
+    assert_eq!(b.ok("guide_start")["mode"], "guide");
+    for method in ["desktop_press_key", "desktop_paste", "click", "activate_window", "launch_app", "turn.start"] {
+        let denied = b.rpc(method);
+        assert_eq!(denied["error"]["data"]["kind"], "policy_denied", "{method}: {denied}");
+    }
     a.busy("turn.start");
     assert_eq!(b.ok("turn.end")["wasActive"], true);
     let resumed = a.request("turn.start", json!({"turnId": "next", "reloadPolicy": true}));

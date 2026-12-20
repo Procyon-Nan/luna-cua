@@ -13,6 +13,7 @@
 //! - UIA 线程：由 `Uia` 内部管理，主线程只做 `recv_timeout`。
 //! - 父进程监视线程：通知主线程停止接收动作并释放租约。
 
+mod guide;
 mod monitor;
 mod framing;
 mod protocol;
@@ -83,6 +84,7 @@ fn main() {
                 Ok(Some(bytes)) => serde_json::from_slice::<Value>(&bytes),
                 end => {
                     lunacua_native::win::action::stop_observed_input();
+                    guide::cancel_wait();
                     let _ = tx.send(Message::End(end.map(|_| ())));
                     break;
                 }
@@ -91,6 +93,7 @@ fn main() {
                 Some("shutdown" | "interrupt" | "turn.end" | "session.end" | "turn.start" | "session.start"
                     | "desktop_cancel" | "desktop_close")) {
                 epoch = lunacua_native::win::action::stop_observed_input();
+                guide::cancel_wait();
             }
             if tx.send(Message::Request(epoch, request)).is_err() { break; }
         }
