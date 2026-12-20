@@ -1,7 +1,6 @@
-//! 窗口截图：WGC 抓显示器 → D3D11 回读 → WIC 裁剪缩放 → JPEG。
+//! WGC 捕获显示器，D3D11 按区域回读，WIC 缩放并编码 JPEG。
 //!
 //! 回合内复用 D3D11 设备和显示器捕获对象，每次观察单独开启、关闭 WGC 会话。
-//! WIC 同步裁剪、缩放并编码 JPEG。
 //!
 //! 像素格式：WGC 桌面帧是 `B8G8R8A8UIntNormalized`，staging 纹理同格式，
 //! `GUID_WICPixelFormat32bppBGR` 直接接受，不需要换序。
@@ -15,21 +14,18 @@ use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Win32::Foundation::{GetLastError, HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, D3D11_BIND_FLAG,
+    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, D3D11_BOX,
     D3D11_CPU_ACCESS_READ, D3D11_CPU_ACCESS_WRITE, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ_WRITE, D3D11_SDK_VERSION,
     D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
-use windows::Win32::Graphics::Gdi::{
-    EnumDisplayMonitors, MonitorFromWindow, HDC, HMONITOR,
-    MONITOR_DEFAULTTONEAREST,
-};
+use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, HDC, HMONITOR};
 use windows::Win32::Graphics::Imaging::{
-    IWICBitmapClipper, IWICBitmapEncoder, IWICBitmapFrameEncode, IWICBitmapScaler,
+    IWICBitmapEncoder, IWICBitmapFrameEncode, IWICBitmapScaler,
     IWICBitmapSource, IWICFormatConverter, IWICImagingFactory,
     WICBitmapDitherTypeNone, WICBitmapEncoderNoCache, WICBitmapInterpolationModeFant,
-    WICBitmapPaletteTypeCustom, WICRect, CLSID_WICImagingFactory, GUID_ContainerFormatJpeg,
+    WICBitmapPaletteTypeCustom, CLSID_WICImagingFactory, GUID_ContainerFormatJpeg,
     GUID_WICPixelFormat24bppBGR, GUID_WICPixelFormat32bppBGR,
 };
 use windows::Win32::System::Com::StructuredStorage::{CreateStreamOnHGlobal, PROPBAG2};
@@ -119,25 +115,20 @@ impl Capturer {
         self.capture_rect(hwnd, bounds, max_width, CursorStyle::Hidden)
     }
 
-    /// 按物理屏幕坐标裁剪窗口。
-    pub fn capture_rect(&mut self, hwnd: HWND, area: Rect, max_width: u32, style: CursorStyle) -> Result<Shot> {
-        let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
-        let display = self.displays()?.into_iter().find(|(handle, _)| *handle == monitor)
-            .ok_or(Error::WindowBoundsChanged)?;
-        let bounds = display.1;
-        if area.x < bounds.x || area.y < bounds.y || area.right() > bounds.right() || area.bottom() > bounds.bottom() {
+    /// 按物理边界选择所有相交的显示器，窗口句柄不参与选屏。
+    pub fn capture_rect(&mut self, _hwnd: HWND, area: Rect, max_width: u32, style: CursorStyle) -> Result<Shot> {
+        let displays = self.displays()?;
+        let regions = window_regions(&displays, area)?;
+        let shot = self.capture_regions(&regions, max_width, style)?;
+        if self.displays()? != displays {
             return Err(Error::WindowBoundsChanged);
         }
-        let before = style.position()?;
-        self.with_pixels(display, style, |pixels, pitch| {
-            let marker = cursor_marker::stationary(before, style.position()?);
-            encode_shot(pixels, pitch, bounds, area, max_width, marker)
-        })
+        Ok(shot)
     }
 
     pub fn capture_desktop(&mut self, max_width: u32, style: CursorStyle) -> Result<Shot> {
-        let displays = self.displays()?;
-        self.capture_monitors(displays, max_width, style)
+        let regions: Vec<_> = self.displays()?.into_iter().map(Region::full).collect();
+        self.capture_regions(&regions, max_width, style)
     }
 
     /// 显示器编号从 1 开始，顺序与 display_layout 一致。
@@ -158,7 +149,8 @@ impl Capturer {
         } else {
             None
         };
-        Ok((self.capture_monitors(vec![selected], max_width, style)?, sheet))
+        let shot = self.capture_regions(&[Region::full(selected)], max_width, style)?;
+        Ok((shot, sheet))
     }
 
     fn displays(&mut self) -> Result<Vec<Display>> {
@@ -173,16 +165,28 @@ impl Capturer {
         self.device = None;
     }
 
-    fn capture_monitors(&mut self, monitors: Vec<Display>, max_width: u32, style: CursorStyle) -> Result<Shot> {
-        let before = style.position()?;
-        let bounds = monitors.iter().map(|(_, rect)| *rect).reduce(union)
+    fn capture_regions(
+        &mut self,
+        regions: &[Region],
+        max_width: u32,
+        style: CursorStyle,
+    ) -> Result<Shot> {
+        let bounds = regions.iter().map(|r| r.area).reduce(union)
             .ok_or(Error::Unsupported { feature: "desktop capture without visible displays" })?;
-        let encode_desktop = |pixels: &mut [u8], pitch| {
-            let marker = cursor_marker::stationary(before, style.position()?);
-            encode_shot(pixels, pitch, bounds, bounds, max_width, marker)
+        let before = style.position()?;
+        let encode_image = |pixels: &mut [u8], pitch| {
+            let marker = cursor_marker::stationary(before, style.position()?)
+                .filter(|&(x, y)| bounds.contains(x, y))
+                .map(|(x, y)| bounds.to_local(x, y));
+            let size = (bounds.width as u32, bounds.height as u32);
+            let (jpeg, width, height) = unsafe { encode(pixels, pitch, size, max_width, marker) }?;
+            Ok(Shot {
+                jpeg, width, height, origin_x: bounds.x, origin_y: bounds.y,
+                source_width: size.0, source_height: size.1,
+            })
         };
-        if let [display] = monitors.as_slice() {
-            return self.with_pixels(*display, style, encode_desktop);
+        if let [region] = regions {
+            return self.with_pixels(*region, style, encode_image);
         }
 
         // WIC 使用 u32 表示缓冲区长度，显示器之间的空隙保留为黑色。
@@ -193,18 +197,18 @@ impl Capturer {
             detail: format!("unable to allocate desktop bitmap ({len} bytes)"),
         })?;
         canvas.resize(len as usize, 0);
-        for display in monitors {
-            self.with_pixels(display, style, |pixels, pitch| {
-                place_display(&mut canvas, bounds, display.1, pixels, pitch);
+        for &region in regions {
+            self.with_pixels(region, style, |pixels, pitch| {
+                place_region(&mut canvas, bounds, region.area, pixels, pitch);
                 Ok(())
             })?;
         }
-        encode_desktop(&mut canvas, bounds.width as u32 * 4)
+        encode_image(&mut canvas, bounds.width as u32 * 4)
     }
 
     fn with_pixels<T>(
         &mut self,
-        display: Display,
+        region: Region,
         style: CursorStyle,
         use_pixels: impl FnOnce(&mut [u8], u32) -> Result<T>,
     ) -> Result<T> {
@@ -213,7 +217,7 @@ impl Capturer {
             Some(device) => device,
             None => CaptureDevice::new()?,
         };
-        let texture = device.grab(display, style == CursorStyle::System)?;
+        let texture = device.grab(region, style == CursorStyle::System)?;
         // SAFETY: Map/Unmap 严格配对，映射内存只在 Unmap 前使用。
         let result = unsafe {
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
@@ -231,7 +235,7 @@ impl Capturer {
                 })?;
 
             let pixels = std::slice::from_raw_parts_mut(
-                mapped.pData.cast::<u8>(), mapped.RowPitch as usize * display.1.height as usize,
+                mapped.pData.cast::<u8>(), mapped.RowPitch as usize * region.area.height as usize,
             );
             let result = use_pixels(pixels, mapped.RowPitch);
             device.context.Unmap(&texture, 0);
@@ -250,22 +254,56 @@ pub fn capture_display(index: usize, overview: bool, max_width: u32, style: Curs
     Capturer::new().capture_display(index, overview, max_width, style)
 }
 
-fn encode_shot(
-    pixels: &mut [u8],
-    pitch: u32,
-    bounds: Rect,
+#[derive(Clone, Copy)]
+struct Region {
+    display: Display,
+    /// 当前显示器内需要回读的部分，使用虚拟桌面的物理坐标。
     area: Rect,
-    max_width: u32,
-    marker: Option<(i32, i32)>,
-) -> Result<Shot> {
-    let size = (bounds.width as u32, bounds.height as u32);
-    let crop = Rect { x: area.x - bounds.x, y: area.y - bounds.y, ..area };
-    let marker = marker.map(|(x, y)| bounds.to_local(x, y));
-    let (jpeg, width, height) = unsafe { encode(pixels, pitch, size, crop, max_width, marker) }?;
-    Ok(Shot {
-        jpeg, width, height, origin_x: area.x, origin_y: area.y,
-        source_width: area.width as u32, source_height: area.height as u32,
-    })
+}
+
+impl Region {
+    fn full(display: Display) -> Self {
+        Self { display, area: display.1 }
+    }
+
+    fn source_box(self) -> D3D11_BOX {
+        let origin = self.display.1;
+        D3D11_BOX {
+            left: (self.area.x - origin.x) as u32,
+            top: (self.area.y - origin.y) as u32,
+            right: (self.area.right() - origin.x) as u32,
+            bottom: (self.area.bottom() - origin.y) as u32,
+            front: 0,
+            back: 1,
+        }
+    }
+}
+
+fn intersection(a: Rect, b: Rect) -> Option<Rect> {
+    let x = a.x.max(b.x);
+    let y = a.y.max(b.y);
+    let width = a.right().min(b.right()) - x;
+    let height = a.bottom().min(b.bottom()) - y;
+    let rect = Rect { x, y, width, height };
+    rect.is_valid().then_some(rect)
+}
+
+fn window_regions(displays: &[Display], window: Rect) -> Result<Vec<Region>> {
+    let mut regions: Vec<Region> = Vec::new();
+    let mut covered = 0i64;
+    for &display in displays {
+        let Some(area) = intersection(display.1, window) else { continue };
+        // 同一像素只能来自一块屏幕，重叠面积不能抵消屏幕间的空隙。
+        if regions.iter().any(|other| intersection(other.area, area).is_some()) {
+            return Err(Error::WindowBoundsChanged);
+        }
+        covered += i64::from(area.width) * i64::from(area.height);
+        regions.push(Region { display, area });
+    }
+    if regions.is_empty() || covered != i64::from(window.width) * i64::from(window.height) {
+        return Err(Error::WindowBoundsChanged);
+    }
+    Ok(regions)
 }
 
 pub fn display_layout() -> Result<Vec<Rect>> {
@@ -311,7 +349,7 @@ fn contact_sheet(capturer: &mut Capturer, monitors: Vec<Display>, selected: usiz
         let (tw, th) = ((sw as f32 * scale) as usize, (sh as f32 * scale) as usize);
         let left = i % cols * TILE.0 + (TILE.0 - tw) / 2;
         let top = i / cols * TILE.1 + (TILE.1 - th) / 2;
-        capturer.with_pixels(display, CursorStyle::Hidden, |pixels, pitch| {
+        capturer.with_pixels(Region::full(display), CursorStyle::Hidden, |pixels, pitch| {
             for y in 0..th {
                 for x in 0..tw {
                     let src = y * sh / th * pitch as usize + x * sw / tw * 4;
@@ -324,8 +362,7 @@ fn contact_sheet(capturer: &mut Capturer, monitors: Vec<Display>, selected: usiz
         let number = if i + 1 < selected { i + 1 } else { i + 2 };
         draw_number(&mut sheet[(top * w + left) * 4..], w, number);
     }
-    let rect = Rect { x: 0, y: 0, width: w as i32, height: h as i32 };
-    let (jpeg, _, _) = unsafe { encode(&mut sheet, w as u32 * 4, (w as u32, h as u32), rect, 0, None) }?;
+    let (jpeg, _, _) = unsafe { encode(&mut sheet, w as u32 * 4, (w as u32, h as u32), 0, None) }?;
     Ok(jpeg)
 }
 
@@ -352,10 +389,10 @@ fn union(a: Rect, b: Rect) -> Rect {
     Rect { x, y, width: a.right().max(b.right()) - x, height: a.bottom().max(b.bottom()) - y }
 }
 
-fn place_display(canvas: &mut [u8], bounds: Rect, monitor: Rect, pixels: &[u8], pitch: u32) {
+fn place_region(canvas: &mut [u8], bounds: Rect, area: Rect, pixels: &[u8], pitch: u32) {
     let stride = bounds.width as usize * 4;
-    let offset = (monitor.y - bounds.y) as usize * stride + (monitor.x - bounds.x) as usize * 4;
-    let bytes = monitor.width as usize * 4;
+    let offset = (area.y - bounds.y) as usize * stride + (area.x - bounds.x) as usize * 4;
+    let bytes = area.width as usize * 4;
     for (row, src) in pixels.chunks_exact(pitch as usize).enumerate() {
         let dst = offset + row * stride;
         canvas[dst..dst + bytes].copy_from_slice(&src[..bytes]);
@@ -427,9 +464,9 @@ impl CaptureDevice {
     }
 
     /// 每次重新开帧池，避免复用观察请求之前的画面。
-    fn grab(&mut self, display: Display, include_cursor: bool) -> Result<ID3D11Texture2D> {
-        let item = self.item(display)?;
-        let bounds = display.1;
+    fn grab(&mut self, region: Region, include_cursor: bool) -> Result<ID3D11Texture2D> {
+        let item = self.item(region.display)?;
+        let bounds = region.display.1;
         unsafe {
             let size = item.Size().map_err(|e| Error::HResult {
                 call: "GraphicsCaptureItem.Size",
@@ -499,6 +536,14 @@ impl CaptureDevice {
                 hr: e.code().0,
             })?;
 
+            self.copy_region(&source, region)
+        }
+    }
+
+    fn copy_region(&self, source: &ID3D11Texture2D, region: Region) -> Result<ID3D11Texture2D> {
+        let bounds = region.display.1;
+        // SAFETY: 交集以显示器左上角为原点，目标纹理与交集等大。
+        unsafe {
             let mut desc = D3D11_TEXTURE2D_DESC::default();
             source.GetDesc(&mut desc);
             if (desc.Width, desc.Height) != (bounds.width as u32, bounds.height as u32) {
@@ -506,8 +551,8 @@ impl CaptureDevice {
             }
 
             let staging_desc = D3D11_TEXTURE2D_DESC {
-                Width: desc.Width,
-                Height: desc.Height,
+                Width: region.area.width as u32,
+                Height: region.area.height as u32,
                 MipLevels: 1,
                 ArraySize: 1,
                 Format: desc.Format,
@@ -516,9 +561,8 @@ impl CaptureDevice {
                     Quality: 0,
                 },
                 Usage: D3D11_USAGE_STAGING,
-                BindFlags: D3D11_BIND_FLAG(0).0 as u32,
                 CPUAccessFlags: (D3D11_CPU_ACCESS_READ | D3D11_CPU_ACCESS_WRITE).0 as u32,
-                MiscFlags: 0,
+                ..Default::default()
             };
             let mut staging: Option<ID3D11Texture2D> = None;
             self.device
@@ -531,29 +575,24 @@ impl CaptureDevice {
                 call: "CreateTexture2D(staging)",
                 hr: 0,
             })?;
-            self.context
-                .CopySubresourceRegion(&staging, 0, 0, 0, 0, &source, 0, None);
+            let source_box = region.source_box();
+            self.context.CopySubresourceRegion(&staging, 0, 0, 0, 0, source, 0, Some(&source_box));
 
             Ok(staging)
         }
     }
 }
 
-/// 从整屏 BGRA 缓冲裁剪出窗口区域，缩放后编码为 JPEG。
-///
-/// 裁剪与缩放都交给 WIC：`IWICBitmapClipper` 产出窗口区域，
-/// `IWICBitmapScaler` 用 Fant 插值缩放（文字最清晰的一档），
-/// `IWICBitmapFrameEncode::WriteSource` 直接消费，CPU 侧只有一次 `Map`。
+/// 对已裁剪或合成的 BGRA 图像统一缩放并编码。
 unsafe fn encode(
     src: &mut [u8],
     pitch: u32,
-    screen: (u32, u32),
-    crop: Rect,
+    size: (u32, u32),
     max_width: u32,
     marker: Option<(i32, i32)>,
 ) -> Result<(Vec<u8>, u32, u32)> {
-    if let Some((x, y)) = marker.filter(|&(x, y)| crop.contains(x, y)) {
-        cursor_marker::paint(src, pitch, screen.0, screen.1, x, y);
+    if let Some((x, y)) = marker {
+        cursor_marker::paint(src, pitch, size.0, size.1, x, y);
     }
     let factory: IWICImagingFactory =
         CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).map_err(|e| {
@@ -565,8 +604,8 @@ unsafe fn encode(
 
     let bitmap = factory
         .CreateBitmapFromMemory(
-            screen.0,
-            screen.1,
+            size.0,
+            size.1,
             &GUID_WICPixelFormat32bppBGR,
             pitch,
             src,
@@ -576,31 +615,9 @@ unsafe fn encode(
             hr: e.code().0,
         })?;
 
-    let clipper: IWICBitmapClipper = factory.CreateBitmapClipper().map_err(|e| Error::HResult {
-        call: "WIC.CreateBitmapClipper",
-        hr: e.code().0,
-    })?;
-    let clip_rect = WICRect {
-        X: crop.x,
-        Y: crop.y,
-        Width: crop.width,
-        Height: crop.height,
-    };
-    clipper
-        .Initialize(&bitmap, &clip_rect)
-        .map_err(|e| Error::HResult {
-            call: "IWICBitmapClipper.Initialize",
-            hr: e.code().0,
-        })?;
-
-    let (out_w, out_h) = scaled_size(crop.width, crop.height, max_width);
-    let mut source: IWICBitmapSource = clipper.cast().map_err(
-        |e| Error::HResult {
-            call: "IWICBitmapClipper as IWICBitmapSource",
-            hr: e.code().0,
-        },
-    )?;
-    if (out_w, out_h) != (crop.width as u32, crop.height as u32) {
+    let (out_w, out_h) = scaled_size(size, max_width);
+    let mut source: IWICBitmapSource = bitmap.into();
+    if (out_w, out_h) != size {
         let scaler: IWICBitmapScaler = factory.CreateBitmapScaler().map_err(|e| Error::HResult {
             call: "WIC.CreateBitmapScaler",
             hr: e.code().0,
@@ -756,8 +773,7 @@ unsafe fn set_image_quality(
     let _ = bag.Write(1, &prop, &value);
 }
 
-fn scaled_size(width: i32, height: i32, max_width: u32) -> (u32, u32) {
-    let (w, h) = (width.max(1) as u32, height.max(1) as u32);
+fn scaled_size((w, h): (u32, u32), max_width: u32) -> (u32, u32) {
     if max_width == 0 || w <= max_width {
         return (w, h);
     }
@@ -769,9 +785,26 @@ fn scaled_size(width: i32, height: i32, max_width: u32) -> (u32, u32) {
 pub fn capture_supported() -> bool {
     GraphicsCaptureSession::IsSupported().unwrap_or(false)
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn window_crops_use_local_texture_coordinates_and_require_full_coverage() {
+        let left = Rect { x: -800, y: 100, width: 800, height: 600 };
+        let right = Rect { x: 0, y: 0, width: 1200, height: 900 };
+        let screens = [left, right].map(|rect| (HMONITOR::default(), rect));
+        let window = Rect { x: -50, y: 110, width: 80, height: 40 };
+        let regions = window_regions(&screens, window).unwrap();
+        let a = regions[0].source_box();
+        let b = regions[1].source_box();
+        assert_eq!((a.left, a.top, a.right, a.bottom), (750, 10, 800, 50));
+        assert_eq!((b.left, b.top, b.right, b.bottom), (0, 110, 30, 150));
+        for area in [Rect { y: 99, ..window }, Rect { x: -801, ..window }] {
+            assert!(matches!(window_regions(&screens, area), Err(Error::WindowBoundsChanged)));
+        }
+    }
 
     #[test]
     fn composite_respects_negative_origins_gaps_and_padded_gpu_rows() {
@@ -782,8 +815,8 @@ mod tests {
         let mut canvas = [0; 3 * 3 * 4];
         let left_bgra = [1u32, 2, 99, 3, 4, 99].map(u32::to_le_bytes).concat();
         let right_bgra = [5u32, 6].map(u32::to_le_bytes).concat();
-        place_display(&mut canvas, bounds, left, &left_bgra, 12);
-        place_display(&mut canvas, bounds, primary, &right_bgra, 4);
+        place_region(&mut canvas, bounds, left, &left_bgra, 12);
+        place_region(&mut canvas, bounds, primary, &right_bgra, 4);
         let actual: Vec<_> = canvas.chunks_exact(4)
             .map(|p| u32::from_le_bytes(p.try_into().unwrap())).collect();
         assert_eq!(actual, [1, 2, 0, 3, 4, 5, 0, 0, 6]);
