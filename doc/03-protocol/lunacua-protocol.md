@@ -200,7 +200,6 @@ JSON-RPC 2.0 三种：
     "zIndex": 0,
     "mediaType": "image/jpeg",
     "bytes": 32957,
-    "url": "data:image/jpeg;base64,...",
     "data": "...",                      // base64，不含 data: 前缀
     "originX": 397, "originY": 1,       // 裁剪区域在屏幕上的物理像素原点
     "width": 800, "height": 431,        // 编码后的像素尺寸
@@ -523,11 +522,12 @@ lunacua-helper [--parent-pid <pid>]
 
 宿主写入的请求帧上限为 8 MiB，helper 返回的响应帧上限为 64 MiB。长度按载荷字节数计算，超限时传输层拒绝该帧。具体检查见 [Rust 帧读写](../../crates/lunacua-helper/src/framing.rs)和 [TypeScript 传输层](../../packages/core/src/transport.ts)。
 
+窗口截图和系统音频的 RPC 响应只传一份 Base64 `data`。直接使用 `Transport` 或标准输入输出协议时，按 `mediaType` 和 `data` 拼接 Data URL。SDK 的 `Session.observe()` 和 `Session.stopAudioRecording()` 分别补全 `screenshots[].url` 和 `dataUrl`。桌面截图沿用原有的 `data` 字段。
+
 ## 【未决】
 
 1. `event.dispatch` 里的 `point` 是屏幕坐标还是窗口相对坐标？倾向屏幕坐标（展示层直接用），但需要确认多显示器场景。
-2. 截图是否一并发送 bytes，还是只给 data URL？考虑 base64 开销（增大 33%）。
-3. 是否需要 `observation.diff`？当前调用方可读取完整观察；评估增量协议前需测量大树的传输与解析成本。
+2. 是否需要 `observation.diff`？当前调用方可读取完整观察；评估增量协议前需测量大树的传输与解析成本。
 
 ## Windows 桌面图标与启动器
 

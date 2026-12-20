@@ -6,7 +6,7 @@
  * - 一帧一条 JSON，无跨帧状态
  * - 半帧留在缓冲等更多数据
  *
- * 这一层只负责字节；消息语义在 `client.ts`。
+ * 媒体字段由 Session 根据方法的返回类型补全。
  */
 
 import type { ChildProcess } from 'node:child_process'
@@ -56,7 +56,9 @@ interface PendingRequest {
 export class Transport extends EventEmitter {
   private readonly child: ChildProcess
   private readonly exited: Promise<void>
-  private buffer: Buffer = Buffer.alloc(0)
+  private readonly header = Buffer.alloc(4)
+  private incoming = this.header
+  private filled = 0
   private nextId = 1
   private readonly pending = new Map<number, PendingRequest>()
   private interrupted = false
@@ -210,24 +212,26 @@ export class Transport extends EventEmitter {
   }
 
   private onData(chunk: Buffer): void {
-    if (this.closed) return
-    this.buffer = this.buffer.length === 0 ? chunk : Buffer.concat([this.buffer, chunk])
+    let offset = 0
+    while (!this.closed && offset < chunk.length) {
+      const target = this.incoming
+      const count = chunk.copy(target, this.filled, offset)
+      this.filled += count
+      offset += count
+      if (this.filled < target.length) return
+      this.filled = 0
 
-    for (;;) {
-      if (this.buffer.length < 4) return
-      const length = this.buffer.readUInt32LE(0)
-      if (length > MAX_READ_FRAME) {
-        this.fail(
-          new Error(`incoming frame is ${length} bytes, over the ${MAX_READ_FRAME} limit`),
-        )
-        return
+      if (target === this.header) {
+        const length = target.readUInt32LE()
+        if (!length || length > MAX_READ_FRAME) {
+          this.fail(new Error('invalid helper frame length: ' + length))
+          return
+        }
+        this.incoming = Buffer.allocUnsafe(length)
+      } else {
+        this.incoming = this.header
+        this.onFrame(target)
       }
-      if (this.buffer.length < 4 + length) return
-
-      const payload = this.buffer.subarray(4, 4 + length)
-      this.buffer = this.buffer.subarray(4 + length)
-      this.onFrame(payload)
-      if (this.closed) return
     }
   }
 
@@ -292,6 +296,7 @@ export class Transport extends EventEmitter {
   private shutdown(error: Error, normal = false): void {
     if (this.closed) return
     this.closed = true
+    this.incoming = this.header
     for (const [id, entry] of this.pending) {
       clearTimeout(entry.timer)
       entry.reject(error)

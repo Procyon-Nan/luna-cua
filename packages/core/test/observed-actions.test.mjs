@@ -12,6 +12,14 @@ async function start(t, env) {
 
 const refused = error => error instanceof ActionFailure && error.dispatched === 'not_sent'
 
+test('Session builds media URLs from a single payload across pipe chunks', async t => {
+  const { session, window } = await start(t)
+  const audio = await session.stopAudioRecording()
+  assert.equal(audio.dataUrl, 'data:audio/wav;base64,' + Buffer.alloc(128 * 1024, 42).toString('base64'))
+  const [shot] = (await window.observe()).observation.screenshots
+  assert.equal(shot.url, 'data:image/png;base64,Y3Vh')
+})
+
 test('a helper without handoff support must not receive a launch click', async t => {
   const { window } = await start(t, { FIXTURE_OLD_ACTIONS:'1' })
   const view = await window.observe({ tree:true })

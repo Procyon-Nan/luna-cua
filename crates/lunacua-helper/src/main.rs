@@ -163,7 +163,12 @@ fn main() {
         let params = request.get("params").cloned().unwrap_or(Value::Null);
 
         let response = match server.dispatch(&method, &params) {
-            Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
+            Ok(result) => {
+                // 直接移入结果，避免 json! 再复制整段截图或录音。
+                let mut response = json!({ "jsonrpc": "2.0", "id": id });
+                response["result"] = result;
+                response
+            }
             Err(e) => {
                 let mut data = json!({ "kind": error_kind(&e) });
                 // 观察绑定动作的投递后错误必须保留不确定状态。

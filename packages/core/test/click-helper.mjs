@@ -180,6 +180,8 @@ for await (const chunk of process.stdin) {
         foreground = params.windowId
         body = { result: {} }
       }
+    } else if (method === 'stop_audio_recording') {
+      body = { result: { mediaType: 'audio/wav', data: Buffer.alloc(128 * 1024, 42).toString('base64') } }
     } else if (method === 'list_windows') {
       body = { result:snapshot() }
     } else if (method === 'observe' && params.includeScreenshot && params.windowId !== foreground) {

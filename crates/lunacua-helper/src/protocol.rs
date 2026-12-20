@@ -13,7 +13,7 @@ use lunacua_native::error::{Error, Result};
 use lunacua_native::win::action::{self, Dispatched};
 use lunacua_native::win::apps;
 use lunacua_native::win::audio;
-use lunacua_native::win::capture::{Capturer, CursorStyle};
+use lunacua_native::win::capture::{Capturer, CursorStyle, Shot};
 use lunacua_native::win::cursor_manager::CursorManager;
 use lunacua_native::win::desktop::{self, Shots};
 use lunacua_native::win::input;
@@ -866,23 +866,10 @@ impl Server {
             }
             match captured {
                 Ok(shot) => {
-                    // origin 是裁剪区域的屏幕物理坐标，width/height 是编码后图像的像素尺寸。
                     let screenshot_id = format!("shot-{}", observation.0);
-                    let data = base64(&shot.jpeg);
-                    payload["screenshots"] = json!([{
-                        "id": screenshot_id,
-                        "zIndex": 0,
-                        "mediaType": "image/jpeg",
-                        "url": format!("data:image/jpeg;base64,{data}"),
-                        "bytes": shot.jpeg.len(),
-                        "originX": shot.origin_x,
-                        "originY": shot.origin_y,
-                        "width": shot.width,
-                        "height": shot.height,
-                        "sourceWidth": shot.source_width,
-                        "sourceHeight": shot.source_height,
-                        "data": data,
-                    }]);
+                    let mut image = screenshot_json(&screenshot_id, &shot);
+                    image["zIndex"] = json!(0);
+                    payload["screenshots"] = Value::Array(vec![image]);
                     self.registry.record_screenshot(observation, RecordedScreenshot {
                         id: screenshot_id, source: info.bounds, width: shot.width, height: shot.height,
                     });
@@ -1213,15 +1200,12 @@ impl Server {
         let wav = recorder.stop();
         // WAV 只有 44 字节头部时，录制期间未收到音频帧。
         let sample_bytes = wav.len().saturating_sub(44);
-        Ok(json!({
+        Ok(media_payload(json!({
             "mediaType": "audio/wav",
-            "bytes": wav.len(),
             "elapsedMs": elapsed_ms,
             "silent": sample_bytes == 0,
-            "dataUrl": format!("data:audio/wav;base64,{}", base64(&wav)),
-            "data": base64(&wav),
             "filepath": Value::Null,
-        }))
+        }), &wav))
     }
 
     // ---------------------------------------------------------------- desktop input
@@ -1591,25 +1575,14 @@ impl Server {
             width: shot.source_width as i32,
             height: shot.source_height as i32,
         }, shot.width, shot.height);
-        let mut result = json!({
-            "id": id,
-            "mediaType": "image/jpeg",
-            "bytes": shot.jpeg.len(),
-            "originX": shot.origin_x,
-            "originY": shot.origin_y,
-            "sourceWidth": shot.source_width,
-            "sourceHeight": shot.source_height,
-            "width": shot.width,
-            "height": shot.height,
-            "data": base64(&shot.jpeg),
-        });
+        let mut result = screenshot_json(&id, &shot);
         if drag_released { result["dragReleased"] = json!(true); }
         if count > 1 {
             result["display"] = display;
             result["displayCount"] = json!(count);
         }
         if let Some(sheet) = sheet {
-            result["overview"] = json!({ "mediaType": "image/jpeg", "bytes": sheet.len(), "data": base64(&sheet) });
+            result["overview"] = media_payload(json!({ "mediaType": "image/jpeg" }), &sheet);
         }
         Ok(result)
     }
@@ -1937,8 +1910,26 @@ fn filter_tree(tree: &str, needle: &str) -> String {
         .join("\n")
 }
 
-/// Base64 编码。只用于截图 payload。
-pub fn base64(bytes: &[u8]) -> String {
+fn screenshot_json(id: &str, shot: &Shot) -> Value {
+    media_payload(json!({
+        "id": id,
+        "mediaType": "image/jpeg",
+        "originX": shot.origin_x,
+        "originY": shot.origin_y,
+        "sourceWidth": shot.source_width,
+        "sourceHeight": shot.source_height,
+        "width": shot.width,
+        "height": shot.height,
+    }), &shot.jpeg)
+}
+
+fn media_payload(mut fields: Value, bytes: &[u8]) -> Value {
+    fields["bytes"] = Value::from(bytes.len());
+    fields["data"] = Value::String(base64(bytes));
+    fields
+}
+
+fn base64(bytes: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {

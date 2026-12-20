@@ -50,6 +50,10 @@ import type {
 export type SessionOptions = TransportOptions
 export type ApproveAction = (request: ApprovalRequest, method: string, target: string) => Promise<void>
 
+function mediaUrl({ mediaType, data }: Pick<Screenshot, 'mediaType' | 'data'>) {
+  return 'data:' + mediaType + ';base64,' + data
+}
+
 type WindowList = { windows: WindowSummary[]; foregroundId?: string | null; foregroundExecutable?: string | null }
 type AppCatalog = WindowList & { apps: (AppSummary & { windowIds: string[] })[] }
 
@@ -308,7 +312,9 @@ export class Session {
   // ---------------------------------------------------------------- observe
 
   async observe(params: ObserveParams): Promise<Observation> {
-    return this.request<Observation>('observe', params)
+    const observation = await this.request<Observation>('observe', params)
+    for (const shot of observation.screenshots ?? []) shot.url = mediaUrl(shot)
+    return observation
   }
 
   async waitForStable(params: WaitParams): Promise<Stability> {
@@ -379,7 +385,8 @@ export class Session {
 
   /** 停止录制并返回 WAV。没有进行中的录制时报 `-32602`。 */
   async stopAudioRecording(): Promise<Audio> {
-    return this.request<Audio>('stop_audio_recording')
+    const audio = await this.request<Omit<Audio, 'dataUrl'>>('stop_audio_recording')
+    return { ...audio, dataUrl: mediaUrl(audio) }
   }
 
   // ---------------------------------------------------------------- desktop
