@@ -7,7 +7,7 @@
 use std::time::Instant;
 
 use windows::Win32::Foundation::{HWND, POINT};
-use windows::Win32::UI::WindowsAndMessaging::{WindowFromPoint, GetAncestor, GA_ROOT};
+use windows::Win32::UI::WindowsAndMessaging::WindowFromPoint;
 
 use crate::error::{Error, Result};
 use crate::win::input::{self, MouseButton};
@@ -16,7 +16,7 @@ use crate::win::process;
 use crate::win::registry::{ElementEntry, ObservationId, Registry};
 use crate::win::tree::ScrollDirection;
 use crate::win::uia::Uia;
-use crate::win::window::{self, Rect, WindowId};
+use crate::win::window::{self, root_of, Rect, WindowId};
 
 /// 输入实际走的通道。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -218,12 +218,6 @@ pub fn ensure_foreground(hwnd: HWND) -> Result<()> {
     Ok(())
 }
 
-fn root_of(hwnd: HWND) -> HWND {
-    // SAFETY: 纯查询。
-    let root = unsafe { GetAncestor(hwnd, GA_ROOT) };
-    if root.is_invalid() { hwnd } else { root }
-}
-
 /// 激活目标窗口，确认完整性级别允许输入。
 ///
 /// 返回的 `warning` 在「目标原本不在前台」时非空——这是模型应该知道的副作用：
@@ -370,18 +364,14 @@ fn window_key(spec: &str) -> Result<keys::Keystroke> {
 
 fn check_keyboard(target: &Target, uia: &mut Uia, expected: &crate::win::tree::KeyboardFocus,
     key: Option<windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY>) -> Result<()> {
-    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL, VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN};
-    use windows::Win32::UI::WindowsAndMessaging::{GetGUIThreadInfo, GUITHREADINFO};
     window::input_desktop_state()?;
     input::ensure_input_allowed(target.window.pid)?;
     ensure_foreground(target.hwnd)?;
     if uia.keyboard_focus(target.hwnd)?.as_ref() != Some(expected) { return Err(Error::KeyboardFocusChanged); }
     // UIA runs out of process. Recheck native focus/modifiers immediately before SendInput.
-    let mut gui = GUITHREADINFO { cbSize: std::mem::size_of::<GUITHREADINFO>() as u32, ..Default::default() };
-    if unsafe { GetGUIThreadInfo(0, &mut gui) }.is_err() || gui.hwndFocus.is_invalid() || root_of(gui.hwndFocus) != target.hwnd
-        || gui.flags.0 & 0x1e != 0  // menu, popup, system-menu, or move/size loop
-        || [VK_CONTROL, VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN].into_iter().chain(key)
-            .any(|vk| unsafe { GetAsyncKeyState(i32::from(vk.0)) } < 0) { return Err(Error::KeyboardFocusChanged); }
+    if root_of(input::keyboard_focus(key, false)?) != target.hwnd {
+        return Err(Error::KeyboardFocusChanged);
+    }
     ensure_foreground(target.hwnd)
 }
 

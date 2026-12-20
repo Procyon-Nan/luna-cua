@@ -91,6 +91,19 @@ fn settle(result: Result<()>) -> Result<Dispatched> {
         })
 }
 
+fn check_point(x: i32, y: i32) -> Result<()> {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTONULL};
+    use windows::Win32::UI::WindowsAndMessaging::WindowFromPoint;
+    let point = POINT { x, y };
+    if unsafe { MonitorFromPoint(point, MONITOR_DEFAULTTONULL) }.is_invalid() {
+        return Err(Error::InvalidParams { detail: format!("({x}, {y}) is outside all displays") });
+    }
+    let window = unsafe { WindowFromPoint(point) };
+    if window.is_invalid() { return Err(Error::ObservationInvalidated { reason: "no window at target" }); }
+    input::ensure_input_allowed(super::process::pid_of_window(window))
+}
+
 /// 在屏幕坐标处点击。
 pub fn click(
     x: i32,
@@ -106,12 +119,17 @@ pub fn click(
     if button == MouseButton::Right && count > 1 {
         return Err(Error::Unsupported { feature: "right double click is not supported" });
     }
+    check_point(x, y)?;
     settle(input::click_at(x, y, button, count))
 }
 
 /// 把指针移到屏幕坐标处。
 pub fn move_pointer(x: i32, y: i32) -> Result<Dispatched> {
-    settle(input::move_pointer(x, y))
+    if let Err(e) = check_point(x, y) {
+        input::release_buttons()?;
+        return Err(e);
+    }
+    input::move_pointer(x, y).map(|()| Dispatched::Sent)
 }
 
 /// 在屏幕坐标处滚轮。`vertical` / `horizontal` 单位是 `SendInput` 的滚轮单位，
@@ -122,6 +140,7 @@ pub fn scroll(
     vertical: i32,
     horizontal: i32,
 ) -> Result<Dispatched> {
+    check_point(x, y)?;
     settle(input::scroll_at(x, y, vertical, horizontal))
 }
 
@@ -131,7 +150,8 @@ pub fn mouse_down(
     y: i32,
     button: MouseButton,
 ) -> Result<Dispatched> {
-    settle(input::mouse_down(x, y, button))
+    check_point(x, y)?;
+    input::mouse_down(x, y, button).map(|()| Dispatched::Sent)
 }
 
 /// 在当前指针位置释放鼠标键。
@@ -156,6 +176,7 @@ pub fn drag(
     let record = shots.require(shot)?;
     for &(x, y) in path {
         record.physical_point(x, y)?;
+        check_point(x, y)?;
     }
     let (start, rest) = path.split_first().expect("length checked");
     input::mouse_down(start.0, start.1, button)?;
@@ -173,12 +194,12 @@ pub fn press_key(key: &str) -> Result<Dispatched> {
 
 /// 在桌面上逐字输入文本。
 pub fn type_text(text: &str) -> Result<Dispatched> {
-    settle(input::type_text(text))
+    input::type_text(text).map(|()| Dispatched::Sent)
 }
 
 /// 通过剪贴板粘贴文本。长文本可一次性送入焦点控件。
 pub fn paste(text: &str) -> Result<Dispatched> {
-    settle(input::paste_text(text))
+    input::paste_text(text).map(|()| Dispatched::Sent)
 }
 
 #[cfg(test)]

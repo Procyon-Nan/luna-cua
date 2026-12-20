@@ -3,7 +3,7 @@
 //! SendInput 按当前前台和焦点派发。窗口动作调用方负责确认目标；请求包含的 INPUT 结构使用系统绑定定义的大小。
 //! Unicode 输入按字符分批发送，代理对的两个 UTF-16 码元属于同一批次。
 
-use windows::Win32::Foundation::{CloseHandle, HWND};
+use windows::Win32::Foundation::{CloseHandle, HWND, POINT};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable,
     OpenClipboard, SetClipboardData,
@@ -17,7 +17,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     MOUSEINPUT, VIRTUAL_KEY, VK_ESCAPE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, SetForegroundWindow,
+    GetCursorPos, GetForegroundWindow, GetGUIThreadInfo, GUITHREADINFO, SetForegroundWindow,
 };
 
 use crate::error::{Error, Result};
@@ -345,7 +345,8 @@ pub fn move_pointer(screen_x: i32, screen_y: i32) -> Result<()> {
     // Preserve the intermediate points of freehand strokes in the application's message queue.
     let flags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK
         | windows::Win32::UI::Input::KeyboardAndMouse::MOUSEEVENTF_MOVE_NOCOALESCE;
-    send(&[mouse_input(flags, nx, ny, 0)])
+    send(&[mouse_input(flags, nx, ny, 0)])?;
+    check_position(screen_x, screen_y)
 }
 
 /// 把指针移到屏幕坐标处并按下某个键，不抬起。
@@ -365,7 +366,17 @@ fn move_with_button(screen_x: i32, screen_y: i32, button_flag: windows::Win32::U
     send(&[
         mouse_input(move_flags, nx, ny, 0),
         mouse_input(button_flag, 0, 0, 0),
-    ])
+    ])?;
+    check_position(screen_x, screen_y)
+}
+
+fn check_position(x: i32, y: i32) -> Result<()> {
+    let mut point = POINT::default();
+    if unsafe { GetCursorPos(&mut point) }.is_ok() && (point.x, point.y) == (x, y) {
+        return Ok(());
+    }
+    release_buttons()?;
+    Err(Error::InputOutcomeUnknown { detail: format!("cursor did not reach ({x}, {y}); observe again") })
 }
 
 /// 在当前指针位置抬起某个键。
@@ -377,9 +388,7 @@ pub fn mouse_up(button: MouseButton) -> Result<()> {
 
 /// 从 `from` 拖到 `to`。
 ///
-/// 分三步发送：移动+按下 → 移动到终点 → 抬起。中间不插入 sleep，
-/// 让系统自己按时间戳排序。需要中间帧的场合（例如画布绘制）由调用方
-/// 拆成多次 `drag_step`。
+/// 一次派发起点、按下、终点和抬起，随后核对终点。
 pub fn drag(from: (i32, i32), to: (i32, i32), button: MouseButton) -> Result<()> {
     let move_flags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
     let (fx, fy) = to_absolute(from.0, from.1);
@@ -390,7 +399,8 @@ pub fn drag(from: (i32, i32), to: (i32, i32), button: MouseButton) -> Result<()>
         mouse_input(move_flags, tx, ty, 0),
         mouse_input(button.up_flag(), 0, 0, 0),
     ];
-    send(&inputs)
+    send(&inputs)?;
+    check_position(to.0, to.1)
 }
 
 /// 在屏幕坐标处滚轮。
@@ -446,11 +456,12 @@ pub(super) const TYPE_CHAR_GAP_MS: u64 = 30;
 
 /// 每个 Unicode 字符单独投递；两个 UTF-16 代理码元属于同一批次。
 pub fn type_text_with_gap(text: &str, gap_ms: u64) -> Result<()> {
+    let target = keyboard_target(None)?;
     for (index, ch) in text.chars().enumerate() {
         if index > 0 && gap_ms > 0 {
             std::thread::sleep(std::time::Duration::from_millis(gap_ms));
         }
-        if let Err(err) = send_character(ch) {
+        if let Err(err) = check_focus(target).and_then(|()| send_character(ch)) {
             if index == 0 { return Err(err); }
             return Err(Error::InputOutcomeUnknown { detail: format!("{index} characters dispatched before {err}") });
         }
@@ -522,7 +533,35 @@ pub fn chord(modifiers: &[VIRTUAL_KEY], key: VIRTUAL_KEY) -> Result<()> {
 
 /// 按下并释放一个按名字指定的键。名字解析见 `keys::parse_key`。
 pub fn press_key(spec: &str) -> Result<()> {
-    crate::win::keys::parse_chord(spec)?.press()
+    let stroke = crate::win::keys::parse_chord(spec)?;
+    keyboard_target(Some(stroke.key))?;
+    stroke.press()
+}
+
+/// Keep menu navigation available to desktop shortcuts. Text and window actions require normal focus.
+pub(super) fn keyboard_focus(key: Option<VIRTUAL_KEY>, allow_menu: bool) -> Result<HWND> {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL, VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN};
+    let mut gui = GUITHREADINFO { cbSize: size_of::<GUITHREADINFO>() as u32, ..Default::default() };
+    if unsafe { GetGUIThreadInfo(0, &mut gui) }.is_err() || gui.hwndFocus.is_invalid()
+        || (!allow_menu && gui.flags.0 & 0x1e != 0)
+        || super::window::root_of(gui.hwndFocus) != foreground_window()
+        || [VK_CONTROL, VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN].into_iter().chain(key)
+            .any(|vk| unsafe { GetAsyncKeyState(i32::from(vk.0)) } < 0) {
+        return Err(Error::KeyboardFocusChanged);
+    }
+    Ok(gui.hwndFocus)
+}
+
+fn keyboard_target(key: Option<VIRTUAL_KEY>) -> Result<HWND> {
+    super::window::input_desktop_state()?;
+    let target = keyboard_focus(key, key.is_some())?;
+    ensure_input_allowed(super::process::pid_of_window(target))?;
+    Ok(target)
+}
+
+fn check_focus(target: HWND) -> Result<()> {
+    if keyboard_focus(None, false)? != target { return Err(Error::KeyboardFocusChanged); }
+    Ok(())
 }
 
 /// 发送物理 Escape。用于中断当前回合。
@@ -655,7 +694,11 @@ pub fn read_clipboard_text() -> Result<String> {
 /// 长文本用这个通道比逐字 `SendInput` 快一个数量级，且不会因事件队列
 /// 溢出丢字符。
 pub fn paste_text(text: &str) -> Result<()> {
+    let target = keyboard_target(None)?;
     set_clipboard_text(text)?;
+    check_focus(target).map_err(|e| Error::InputOutcomeUnknown {
+        detail: format!("clipboard updated, Ctrl+V not sent: {e}"),
+    })?;
     chord(
         &[windows::Win32::UI::Input::KeyboardAndMouse::VK_CONTROL],
         windows::Win32::UI::Input::KeyboardAndMouse::VK_V,

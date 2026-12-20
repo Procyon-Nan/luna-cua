@@ -288,7 +288,8 @@ export class DesktopCell {
       if (method === 'desktopObserve' || method === 'observe') await this.waitForObservation(signal)
       checkInterruption()
       check()
-      const keyboard = method === 'type' || method === 'press'
+      const keyboard = method === 'type' || method === 'press' ||
+        (method === 'desktopInput' && (ref === 'type' || ref === 'paste' || ref === 'press'))
       try {
         if (method === 'show') { print(ref); return null }
         if (this.desktop) {

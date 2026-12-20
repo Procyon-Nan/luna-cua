@@ -319,7 +319,7 @@ JSON-RPC 2.0 三种：
 3. **旧 SDK 的嵌套 `point` 仍使用物理桌面坐标**。`point` 和 `desktop_drag.path` 可附 `screenshotId` 引用最近 8 张中的一张，省略时使用最新截图；平铺坐标不能混用 `point` 或 `screenshotId`。
 4. **`clickCount` 限 1..3**，右键不支持多击。
 
-截图提供输入像素的原点、尺寸和坐标范围。helper 按引用截图的几何信息换算位置。
+桌面指针操作会检查落点是否属于真实显示器以及命中进程的输入权限。普通点击仍一次派发，独立移动和拖动会核对实际指针位置。桌面键盘输入检查原生焦点、目标进程权限和已按下的修饰键。逐字输入过程中及写入剪贴板后重新确认焦点。部分输入失败时，`input_outcome_unknown` 携带 `possibly_sent` 和已发送前缀的说明。
 
 `drag_handle()` 在 Sky 里不带对应方法——客户端 JS 用 `desktop_mouse_down` →
 `desktop_move` → `desktop_mouse_up` 自己拼一个状态机。这里相同：`ComputerUseService`
