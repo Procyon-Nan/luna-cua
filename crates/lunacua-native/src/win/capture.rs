@@ -1,6 +1,6 @@
 //! 窗口截图：WGC 抓显示器 → D3D11 回读 → WIC 裁剪缩放 → JPEG。
 //!
-//! 按显示器缓存 WGC 会话，窗口观察时裁剪到目标矩形。
+//! 回合内复用 D3D11 设备和显示器捕获对象，每次观察单独开启、关闭 WGC 会话。
 //! WIC 同步裁剪、缩放并编码 JPEG。
 //!
 //! 像素格式：WGC 桌面帧是 `B8G8R8A8UIntNormalized`，staging 纹理同格式，
@@ -22,7 +22,7 @@ use windows::Win32::Graphics::Direct3D11::{
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::Graphics::Gdi::{
-    EnumDisplayMonitors, GetMonitorInfoW, MonitorFromWindow, HDC, HMONITOR, MONITORINFO,
+    EnumDisplayMonitors, MonitorFromWindow, HDC, HMONITOR,
     MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::Graphics::Imaging::{
@@ -64,25 +64,23 @@ impl CursorStyle {
 /// WIC 的 ImageQuality 范围为 0.0 至 1.0。
 const JPEG_QUALITY: f32 = 0.8;
 
-/// 一帧回读后的 CPU 位图。
-struct Frame {
-    texture: ID3D11Texture2D,
-    width: u32,
-    height: u32,
+type Display = (HMONITOR, Rect);
+
+struct CaptureDevice {
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    winrt_device: IDirect3DDevice,
+    items: Vec<(Display, GraphicsCaptureItem)>,
 }
 
 struct CaptureSession {
-    monitor: isize,
-    include_cursor: bool,
     frame_pool: Direct3D11CaptureFramePool,
     session: GraphicsCaptureSession,
-    device: ID3D11Device,
-    context: ID3D11DeviceContext,
 }
 
 impl Drop for CaptureSession {
     fn drop(&mut self) {
-        // 显式关闭：帧池晚于会话关闭会在部分驱动上留下一次访问违例。
+        // 先停止采集，再关闭帧池。
         let _ = self.session.Close();
         let _ = self.frame_pool.Close();
     }
@@ -102,14 +100,15 @@ pub struct Shot {
     pub height: u32,
 }
 
-/// 截图器。按显示器缓存 WGC 会话。
+/// 由当前回合持有，首次截图时创建设备。
+#[derive(Default)]
 pub struct Capturer {
-    session: Option<CaptureSession>,
+    device: Option<CaptureDevice>,
 }
 
 impl Capturer {
     pub fn new() -> Self {
-        Capturer { session: None }
+        Self::default()
     }
 
     /// 抓取窗口区域，返回 JPEG 与几何。
@@ -120,142 +119,169 @@ impl Capturer {
         self.capture_rect(hwnd, bounds, max_width, CursorStyle::Hidden)
     }
 
-    /// 抓取一块屏幕区域（物理像素，屏幕坐标）。
-    ///
-    /// 窗口截图与整桌面截图走同一条路径：WGC 只有显示器级捕获，任何「区域
-    /// 截图」都是先抓显示器再裁剪。
-    pub fn capture_rect(&mut self, hwnd_for_monitor: HWND, area: Rect, max_width: u32, cursor_style: CursorStyle) -> Result<Shot> {
-        let include_cursor = cursor_style == CursorStyle::System;
-        // SAFETY: 纯查询。
-        let monitor = unsafe { MonitorFromWindow(hwnd_for_monitor, MONITOR_DEFAULTTONEAREST) };
-        if monitor.0.is_null() {
-            return Err(Error::Win32 {
-                call: "MonitorFromWindow",
-                code: 0,
-            });
-        }
-
-        if self.session.as_ref().is_none_or(|s| s.monitor != monitor.0 as isize || s.include_cursor != include_cursor) {
-            self.session = Some(CaptureSession::new(monitor, include_cursor)?);
-        }
-
-        let session = self.session.as_mut().expect("session just ensured");
-        let before = cursor_style.position()?;
-        let frame = session.grab()?;
-        let marker = cursor_marker::stationary(before, cursor_style.position()?);
-
-        let (origin_x, origin_y) = monitor_origin(monitor)?;
-        let crop = Rect {
-            x: area.x - origin_x,
-            y: area.y - origin_y,
-            width: area.width,
-            height: area.height,
-        };
-        if crop.x < 0
-            || crop.y < 0
-            || crop.x + crop.width > frame.width as i32
-            || crop.y + crop.height > frame.height as i32
-        {
-            // 窗口跨显示器或显示器配置刚变化。丢弃会话，下次重建。
-            self.invalidate();
+    /// 按物理屏幕坐标裁剪窗口。
+    pub fn capture_rect(&mut self, hwnd: HWND, area: Rect, max_width: u32, style: CursorStyle) -> Result<Shot> {
+        let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+        let display = self.displays()?.into_iter().find(|(handle, _)| *handle == monitor)
+            .ok_or(Error::WindowBoundsChanged)?;
+        let bounds = display.1;
+        if area.x < bounds.x || area.y < bounds.y || area.right() > bounds.right() || area.bottom() > bounds.bottom() {
             return Err(Error::WindowBoundsChanged);
         }
-
-        let (jpeg, width, height) = session.with_pixels(&frame, |pixels, pitch| unsafe {
-            encode(pixels, pitch, (frame.width, frame.height), crop, max_width,
-                marker.map(|(x, y)| (x - origin_x, y - origin_y)))
-        })?;
-        Ok(Shot {
-            jpeg,
-            origin_x: area.x,
-            origin_y: area.y,
-            source_width: crop.width as u32,
-            source_height: crop.height as u32,
-            width,
-            height,
+        let before = style.position()?;
+        self.with_pixels(display, style, |pixels, pitch| {
+            let marker = cursor_marker::stationary(before, style.position()?);
+            encode_shot(pixels, pitch, bounds, area, max_width, marker)
         })
     }
 
-    /// 丢弃缓存的会话（显示器配置变化、设备丢失、抓取范围越界）。
+    pub fn capture_desktop(&mut self, max_width: u32, style: CursorStyle) -> Result<Shot> {
+        let displays = self.displays()?;
+        self.capture_monitors(displays, max_width, style)
+    }
+
+    /// 显示器编号从 1 开始，顺序与 display_layout 一致。
+    pub fn capture_display(
+        &mut self,
+        index: usize,
+        overview: bool,
+        max_width: u32,
+        style: CursorStyle,
+    ) -> Result<(Shot, Option<Vec<u8>>)> {
+        let mut monitors = self.displays()?;
+        if !(1..=monitors.len()).contains(&index) {
+            return Err(Error::InvalidParams { detail: format!("unknown display {index}") });
+        }
+        let selected = monitors.remove(index - 1);
+        let sheet = if overview && !monitors.is_empty() {
+            Some(contact_sheet(self, monitors, index)?)
+        } else {
+            None
+        };
+        Ok((self.capture_monitors(vec![selected], max_width, style)?, sheet))
+    }
+
+    fn displays(&mut self) -> Result<Vec<Display>> {
+        let displays = displays()?;
+        if let Some(device) = &mut self.device {
+            device.items.retain(|(key, _)| displays.contains(key));
+        }
+        Ok(displays)
+    }
+
     pub fn invalidate(&mut self) {
-        self.session = None;
+        self.device = None;
     }
-}
 
-/// Capture every visible monitor into one image in virtual-screen pixel coordinates.
-pub fn capture_desktop(max_width: u32, cursor_style: CursorStyle) -> Result<Shot> {
-    capture_monitors(displays()?, max_width, cursor_style)
-}
+    fn capture_monitors(&mut self, monitors: Vec<Display>, max_width: u32, style: CursorStyle) -> Result<Shot> {
+        let before = style.position()?;
+        let bounds = monitors.iter().map(|(_, rect)| *rect).reduce(union)
+            .ok_or(Error::Unsupported { feature: "desktop capture without visible displays" })?;
+        let encode_desktop = |pixels: &mut [u8], pitch| {
+            let marker = cursor_marker::stationary(before, style.position()?);
+            encode_shot(pixels, pitch, bounds, bounds, max_width, marker)
+        };
+        if let [display] = monitors.as_slice() {
+            return self.with_pixels(*display, style, encode_desktop);
+        }
 
-/// Display numbers are one-based and follow display_layout's physical ordering.
-pub fn capture_display(index: usize, overview: bool, max_width: u32, style: CursorStyle) -> Result<(Shot, Option<Vec<u8>>)> {
-    let mut monitors = displays()?;
-    if !(1..=monitors.len()).contains(&index) {
-        return Err(Error::InvalidParams { detail: format!("unknown display {index}") });
-    }
-    let selected = monitors.remove(index - 1);
-    let sheet = if overview && !monitors.is_empty() { Some(contact_sheet(monitors, index)?) } else { None };
-    Ok((capture_monitors(vec![selected], max_width, style)?, sheet))
-}
-
-fn capture_monitors(monitors: Vec<(HMONITOR, Rect)>, max_width: u32, cursor_style: CursorStyle) -> Result<Shot> {
-    let include_cursor = cursor_style == CursorStyle::System;
-    let before = cursor_style.position()?;
-    let bounds = monitors.iter().map(|(_, rect)| *rect).reduce(union)
-        .ok_or(Error::Unsupported { feature: "desktop capture without visible displays" })?;
-    let full = Rect { x: 0, y: 0, width: bounds.width, height: bounds.height };
-    let dimensions = (full.width as u32, full.height as u32);
-    let mut canvas = Vec::new();
-    if monitors.len() > 1 {
-        // WIC accepts a u32 buffer length. Empty spaces between displays remain black.
-        let len = dimensions.0.checked_mul(dimensions.1).and_then(|n| n.checked_mul(4))
+        // WIC 使用 u32 表示缓冲区长度，显示器之间的空隙保留为黑色。
+        let len = (bounds.width as u32).checked_mul(bounds.height as u32).and_then(|n| n.checked_mul(4))
             .ok_or(Error::Unsupported { feature: "desktop exceeds WIC bitmap size" })?;
+        let mut canvas = Vec::new();
         canvas.try_reserve_exact(len as usize).map_err(|_| Error::Internal {
             detail: format!("unable to allocate desktop bitmap ({len} bytes)"),
         })?;
         canvas.resize(len as usize, 0);
-    }
-    let encode_desktop = |pixels: &mut [u8], pitch| {
-        let marker = cursor_marker::stationary(before, cursor_style.position()?)
-            .map(|(x, y)| (x - bounds.x, y - bounds.y));
-        let (jpeg, width, height) = unsafe { encode(pixels, pitch, dimensions, full, max_width, marker) }?;
-        Ok(Shot {
-            jpeg, width, height, origin_x: bounds.x, origin_y: bounds.y,
-            source_width: dimensions.0, source_height: dimensions.1,
-        })
-    };
-    for (monitor, rect) in monitors {
-        // A fresh WGC session yields a frame after the action that requested this capture.
-        let mut session = CaptureSession::new(monitor, include_cursor)?;
-        let frame = session.grab()?;
-        if frame.width != rect.width as u32 || frame.height != rect.height as u32 {
-            return Err(Error::WindowBoundsChanged);
+        for display in monitors {
+            self.with_pixels(display, style, |pixels, pitch| {
+                place_display(&mut canvas, bounds, display.1, pixels, pitch);
+                Ok(())
+            })?;
         }
-        if canvas.is_empty() {
-            return session.with_pixels(&frame, encode_desktop);
-        }
-        session.with_pixels(&frame, |pixels, pitch| {
-            place_display(&mut canvas, bounds, rect, pixels, pitch);
-            Ok(())
-        })?;
+        encode_desktop(&mut canvas, bounds.width as u32 * 4)
     }
-    encode_desktop(&mut canvas, dimensions.0 * 4)
+
+    fn with_pixels<T>(
+        &mut self,
+        display: Display,
+        style: CursorStyle,
+        use_pixels: impl FnOnce(&mut [u8], u32) -> Result<T>,
+    ) -> Result<T> {
+        // 抓取或映射失败时丢弃设备及其捕获对象，下一次观察重新创建。
+        let mut device = match self.device.take() {
+            Some(device) => device,
+            None => CaptureDevice::new()?,
+        };
+        let texture = device.grab(display, style == CursorStyle::System)?;
+        // SAFETY: Map/Unmap 严格配对，映射内存只在 Unmap 前使用。
+        let result = unsafe {
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            device.context
+                .Map(
+                    &texture,
+                    0,
+                    D3D11_MAP_READ_WRITE,
+                    0,
+                    Some(&mut mapped),
+                )
+                .map_err(|e| Error::HResult {
+                    call: "ID3D11DeviceContext.Map",
+                    hr: e.code().0,
+                })?;
+
+            let pixels = std::slice::from_raw_parts_mut(
+                mapped.pData.cast::<u8>(), mapped.RowPitch as usize * display.1.height as usize,
+            );
+            let result = use_pixels(pixels, mapped.RowPitch);
+            device.context.Unmap(&texture, 0);
+            result
+        };
+        self.device = Some(device);
+        result
+    }
+}
+
+pub fn capture_desktop(max_width: u32, style: CursorStyle) -> Result<Shot> {
+    Capturer::new().capture_desktop(max_width, style)
+}
+
+pub fn capture_display(index: usize, overview: bool, max_width: u32, style: CursorStyle) -> Result<(Shot, Option<Vec<u8>>)> {
+    Capturer::new().capture_display(index, overview, max_width, style)
+}
+
+fn encode_shot(
+    pixels: &mut [u8],
+    pitch: u32,
+    bounds: Rect,
+    area: Rect,
+    max_width: u32,
+    marker: Option<(i32, i32)>,
+) -> Result<Shot> {
+    let size = (bounds.width as u32, bounds.height as u32);
+    let crop = Rect { x: area.x - bounds.x, y: area.y - bounds.y, ..area };
+    let marker = marker.map(|(x, y)| bounds.to_local(x, y));
+    let (jpeg, width, height) = unsafe { encode(pixels, pitch, size, crop, max_width, marker) }?;
+    Ok(Shot {
+        jpeg, width, height, origin_x: area.x, origin_y: area.y,
+        source_width: area.width as u32, source_height: area.height as u32,
+    })
 }
 
 pub fn display_layout() -> Result<Vec<Rect>> {
     Ok(displays()?.into_iter().map(|(_, bounds)| bounds).collect())
 }
 
-fn displays() -> Result<Vec<(HMONITOR, Rect)>> {
+fn displays() -> Result<Vec<Display>> {
     unsafe extern "system" fn collect(monitor: HMONITOR, _: HDC, area: *mut RECT, arg: LPARAM) -> BOOL {
         let r = unsafe { *area };
-        let displays = unsafe { &mut *(arg.0 as *mut Vec<(HMONITOR, Rect)>) };
+        let displays = unsafe { &mut *(arg.0 as *mut Vec<Display>) };
         displays.push((monitor, Rect {
             x: r.left, y: r.top, width: r.right - r.left, height: r.bottom - r.top,
         }));
         BOOL(1)
     }
-    let mut monitors: Vec<(HMONITOR, Rect)> = Vec::new();
+    let mut monitors: Vec<Display> = Vec::new();
     // With no DC and no clip, the callback rectangles are in virtual-screen coordinates.
     if !unsafe { EnumDisplayMonitors(None, None, Some(collect), LPARAM(&mut monitors as *mut _ as isize)) }.as_bool() {
         return Err(Error::Win32 { call: "EnumDisplayMonitors", code: unsafe { GetLastError().0 } });
@@ -273,21 +299,19 @@ pub fn pointer_display(layout: &[Rect]) -> Result<usize> {
 }
 
 // Sample directly from each mapped BGRA frame. Only the small sheet is held in memory.
-fn contact_sheet(monitors: Vec<(HMONITOR, Rect)>, selected: usize) -> Result<Vec<u8>> {
+fn contact_sheet(capturer: &mut Capturer, monitors: Vec<Display>, selected: usize) -> Result<Vec<u8>> {
     const TILE: (usize, usize) = (320, 200);
     let cols = monitors.len().min(3);
     let w = TILE.0 * cols;
     let h = TILE.1 * monitors.len().div_ceil(cols);
     let mut sheet = vec![24u8; w * h * 4];
-    for (i, (monitor, _)) in monitors.into_iter().enumerate() {
-        let mut session = CaptureSession::new(monitor, false)?;
-        let frame = session.grab()?;
-        let (sw, sh) = (frame.width as usize, frame.height as usize);
+    for (i, display) in monitors.into_iter().enumerate() {
+        let (sw, sh) = (display.1.width as usize, display.1.height as usize);
         let scale = (312.0 / sw as f32).min(192.0 / sh as f32);
         let (tw, th) = ((sw as f32 * scale) as usize, (sh as f32 * scale) as usize);
         let left = i % cols * TILE.0 + (TILE.0 - tw) / 2;
         let top = i / cols * TILE.1 + (TILE.1 - th) / 2;
-        session.with_pixels(&frame, |pixels, pitch| {
+        capturer.with_pixels(display, CursorStyle::Hidden, |pixels, pitch| {
             for y in 0..th {
                 for x in 0..tw {
                     let src = y * sh / th * pitch as usize + x * sw / tw * 4;
@@ -338,14 +362,8 @@ fn place_display(canvas: &mut [u8], bounds: Rect, monitor: Rect, pixels: &[u8], 
     }
 }
 
-impl Default for Capturer {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl CaptureSession {
-    fn new(monitor: HMONITOR, include_cursor: bool) -> Result<Self> {
+impl CaptureDevice {
+    fn new() -> Result<Self> {
         // SAFETY: 全部是 COM/WinRT 调用；接口由 RAII 管理。
         // 截图线程使用 MTA：WGC 的自由线程帧池与 D3D 设备都不需要 STA 消息泵。
         unsafe {
@@ -384,26 +402,42 @@ impl CaptureSession {
                 hr: e.code().0,
             })?;
 
-            let interop: IGraphicsCaptureItemInterop =
-                windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
-                    .map_err(|e| Error::HResult {
-                        call: "GraphicsCaptureItem interop factory",
-                        hr: e.code().0,
-                    })?;
-            let item: GraphicsCaptureItem =
-                interop
-                    .CreateForMonitor(monitor)
-                    .map_err(|e| Error::HResult {
-                        call: "CreateForMonitor",
-                        hr: e.code().0,
-                    })?;
+            let context = device.GetImmediateContext().map_err(|e| Error::HResult {
+                call: "GetImmediateContext",
+                hr: e.code().0,
+            })?;
+
+            Ok(Self { device, context, winrt_device, items: Vec::new() })
+        }
+    }
+
+    fn item(&mut self, display: Display) -> Result<GraphicsCaptureItem> {
+        if let Some((_, item)) = self.items.iter().find(|(key, _)| *key == display) {
+            return Ok(item.clone());
+        }
+        let interop = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()
+            .map_err(|e| Error::HResult {
+                call: "GraphicsCaptureItem interop factory",
+                hr: e.code().0,
+            })?;
+        let item: GraphicsCaptureItem = unsafe { interop.CreateForMonitor(display.0) }
+            .map_err(|e| Error::HResult { call: "CreateForMonitor", hr: e.code().0 })?;
+        self.items.push((display, item.clone()));
+        Ok(item)
+    }
+
+    /// 每次重新开帧池，避免复用观察请求之前的画面。
+    fn grab(&mut self, display: Display, include_cursor: bool) -> Result<ID3D11Texture2D> {
+        let item = self.item(display)?;
+        let bounds = display.1;
+        unsafe {
             let size = item.Size().map_err(|e| Error::HResult {
                 call: "GraphicsCaptureItem.Size",
                 hr: e.code().0,
             })?;
 
             let frame_pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
-                &winrt_device,
+                &self.winrt_device,
                 DirectXPixelFormat::B8G8R8A8UIntNormalized,
                 2,
                 size,
@@ -418,41 +452,22 @@ impl CaptureSession {
                     call: "CreateCaptureSession",
                     hr: e.code().0,
                 })?;
-            session.SetIsCursorCaptureEnabled(include_cursor).map_err(|e| Error::HResult {
+            let capture = CaptureSession { frame_pool, session };
+            capture.session.SetIsCursorCaptureEnabled(include_cursor).map_err(|e| Error::HResult {
                 call: "SetIsCursorCaptureEnabled",
                 hr: e.code().0,
             })?;
             // 边框开关在 Windows 11 才可用，失败无害。
-            let _ = session.SetIsBorderRequired(false);
-            session.StartCapture().map_err(|e| Error::HResult {
+            let _ = capture.session.SetIsBorderRequired(false);
+            capture.session.StartCapture().map_err(|e| Error::HResult {
                 call: "StartCapture",
                 hr: e.code().0,
             })?;
 
-            let context = device.GetImmediateContext().map_err(|e| Error::HResult {
-                call: "GetImmediateContext",
-                hr: e.code().0,
-            })?;
-
-            Ok(CaptureSession {
-                monitor: monitor.0 as isize,
-                include_cursor,
-                frame_pool,
-                session,
-                device,
-                context,
-            })
-        }
-    }
-
-    /// 取一帧，拷进可回读的 staging 纹理。
-    fn grab(&mut self) -> Result<Frame> {
-        // SAFETY: COM 调用；纹理尺寸从 desc 读出后即为有效值。
-        unsafe {
             // 等待帧池提供下一帧；最多检查 50 次，每次间隔 4 ms。
             let mut frame = None;
             for _ in 0..50 {
-                if let Ok(f) = self.frame_pool.TryGetNextFrame() {
+                if let Ok(f) = capture.frame_pool.TryGetNextFrame() {
                     frame = Some(f);
                     break;
                 }
@@ -463,6 +478,13 @@ impl CaptureSession {
                 ms: 200,
             })?;
 
+            let content = frame.ContentSize().map_err(|e| Error::HResult {
+                call: "Direct3D11CaptureFrame.ContentSize",
+                hr: e.code().0,
+            })?;
+            if (content.Width, content.Height) != (bounds.width, bounds.height) {
+                return Err(Error::WindowBoundsChanged);
+            }
             let surface = frame.Surface().map_err(|e| Error::HResult {
                 call: "Direct3D11CaptureFrame.Surface",
                 hr: e.code().0,
@@ -479,6 +501,9 @@ impl CaptureSession {
 
             let mut desc = D3D11_TEXTURE2D_DESC::default();
             source.GetDesc(&mut desc);
+            if (desc.Width, desc.Height) != (bounds.width as u32, bounds.height as u32) {
+                return Err(Error::WindowBoundsChanged);
+            }
 
             let staging_desc = D3D11_TEXTURE2D_DESC {
                 Width: desc.Width,
@@ -509,38 +534,7 @@ impl CaptureSession {
             self.context
                 .CopySubresourceRegion(&staging, 0, 0, 0, 0, &source, 0, None);
 
-            Ok(Frame {
-                texture: staging,
-                width: desc.Width,
-                height: desc.Height,
-            })
-        }
-    }
-
-    /// Borrow the staging texture only while it is mapped. RowPitch may include padding.
-    fn with_pixels<T>(&mut self, frame: &Frame, use_pixels: impl FnOnce(&mut [u8], u32) -> Result<T>) -> Result<T> {
-        // SAFETY: Map/Unmap 严格配对，映射内存只在 Unmap 前使用。
-        unsafe {
-            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-            self.context
-                .Map(
-                    &frame.texture,
-                    0,
-                    D3D11_MAP_READ_WRITE,
-                    0,
-                    Some(&mut mapped),
-                )
-                .map_err(|e| Error::HResult {
-                    call: "ID3D11DeviceContext.Map",
-                    hr: e.code().0,
-                })?;
-
-            let pixels = std::slice::from_raw_parts_mut(
-                mapped.pData.cast::<u8>(), mapped.RowPitch as usize * frame.height as usize,
-            );
-            let result = use_pixels(pixels, mapped.RowPitch);
-            self.context.Unmap(&frame.texture, 0);
-            result
+            Ok(staging)
         }
     }
 }
@@ -769,22 +763,6 @@ fn scaled_size(width: i32, height: i32, max_width: u32) -> (u32, u32) {
     }
     let scale = max_width as f64 / w as f64;
     (max_width, ((h as f64 * scale).round() as u32).max(1))
-}
-
-/// 显示器左上角在虚拟桌面里的坐标。
-fn monitor_origin(monitor: HMONITOR) -> Result<(i32, i32)> {
-    let mut info = MONITORINFO {
-        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-        ..Default::default()
-    };
-    // SAFETY: cbSize 已按结构体实际大小填写。
-    if !unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
-        return Err(Error::Win32 {
-            call: "GetMonitorInfoW",
-            code: unsafe { windows::Win32::Foundation::GetLastError().0 },
-        });
-    }
-    Ok((info.rcMonitor.left, info.rcMonitor.top))
 }
 
 /// 供上层检查：当前系统是否支持 WGC。

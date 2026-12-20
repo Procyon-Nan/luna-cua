@@ -137,6 +137,7 @@ pub struct Server {
     cursor: Option<CursorManager>,
     /// 覆盖层进程。不可用时保持 `None`，所有展示调用退化为空操作。
     overlay: Option<Overlay>,
+    capturer: Capturer,
     /// 桌面截图注册表。桌面级坐标动作必须引用其中的一张。
     shots: Shots,
     desktop_context: Option<DesktopContext>,
@@ -180,6 +181,7 @@ impl Server {
             recorder: None,
             cursor: None,
             overlay: None,
+            capturer: Capturer::new(),
             shots: Shots::default(),
             desktop_context: None,
             guard: Guard::load()?,
@@ -349,8 +351,7 @@ impl Server {
     fn interrupted(&mut self, dispatched: &'static str) -> Result<Value> {
         self.observed_revision = None;
         self.registry.clear();
-        self.shots.clear();
-        self.desktop_context = None;
+        self.clear_capture();
         self.challenge = None;
         self.overlay = None;
         input::release_buttons()?;
@@ -523,8 +524,7 @@ impl Server {
         self.guard.clear_approvals();
         let released = input::release_buttons();
         self.registry.clear();
-        self.shots.clear();
-        self.desktop_context = None;
+        self.clear_capture();
         self.recorder = None;
         self.overlay = None;
         self.cursor = None;
@@ -854,9 +854,9 @@ impl Server {
         });
 
         if let Some(options) = capture {
-            // 每次读取新会话的帧；离开捕获调用即释放桌面捕获资源。
+            // 采集前后都核对前台窗口与几何。
             action::ensure_foreground(hwnd)?;
-            let captured = Capturer::new().capture_rect(
+            let captured = self.capturer.capture_rect(
                 hwnd, info.bounds, options.max_width.unwrap_or(DEFAULT_CAPTURE_WIDTH), options.cursor_style,
             );
             action::ensure_foreground(hwnd)?;
@@ -1347,11 +1347,16 @@ impl Server {
         Ok(json!({ "ok": true }))
     }
 
+    fn clear_capture(&mut self) {
+        self.shots.clear();
+        self.desktop_context = None;
+        self.capturer.invalidate();
+    }
+
     /// Closing the desktop client leaves the window client in the same leased turn.
     fn desktop_close(&mut self) -> Result<Value> {
         input::release_buttons()?;
-        self.shots.clear();
-        self.desktop_context = None;
+        self.clear_capture();
         Ok(json!({ "ok": true, "stopped": false }))
     }
 
@@ -1552,8 +1557,8 @@ impl Server {
         }
         let width = options.max_width.unwrap_or(0);
         let (shot, sheet) = match context.display {
-            Some(index) => capture::capture_display(index, overview, width, options.cursor_style)?,
-            None => (capture::capture_desktop(width, options.cursor_style)?, None),
+            Some(index) => self.capturer.capture_display(index, overview, width, options.cursor_style)?,
+            None => (self.capturer.capture_desktop(width, options.cursor_style)?, None),
         };
         // The JSON-RPC envelope and geometry need less than 1 KiB. Report an
         // oversized image as an RPC error rather than breaking the transport.
