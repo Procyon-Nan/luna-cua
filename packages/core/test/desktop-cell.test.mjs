@@ -66,7 +66,8 @@ test('failed cleanup, missing policy isolation and timeouts retire the process',
     const runtime = sharedHelper(t, { [reason]: '1' })
     const cell = await DesktopCell.open({ helper: runtime, mode: 'desktop' }, reason, signal)
     if (reason === 'FIXTURE_STALL_MOVE') {
-      await assert.rejects(cell.run('await desktop.observe(); await desktop.drag([{x:1,y:1},{x:5,y:4}])', signal), /timed out[\s\S]*possibly_sent/)
+      await cell.run('await desktop.observe()', signal)
+      await assert.rejects(cell.run('await desktop.drag([{x:1,y:1},{x:5,y:4}])', signal), /timed out[\s\S]*possibly_sent/)
       assert.ok(cell.isClosed)
     }
     if (reason === 'FIXTURE_END_FAILS') await assert.rejects(cell.close(), /cleanup failed/)
@@ -166,16 +167,16 @@ test('observations wait only for the remaining interval after the latest input, 
 test('switching releases the drag, separates previews and guide steps return fresh images', async t => {
   const cell = await start({ mode: 'desktop' }).cell
   t.after(() => cell.close())
+  await cell.run('await desktop.observe()', signal)
   const result = await cell.run(`
-    await desktop.observe()
     var drag = desktop.dragHandle()
     await drag.start({x:1,y:2})
     await desktop.observe({display:2,overview:true})
     await desktop.highlight({x:1,y:2,width:4,height:3})
   `, signal)
-  assert.match(result.content[2].text, /display 2 of 3/)
-  assert.match(result.content[4].text, /preview only/)
-  assert.equal(result.content[5].data, 'ZGVm')
+  assert.match(result.content[0].text, /display 2 of 3/)
+  assert.match(result.content[2].text, /preview only/)
+  assert.equal(result.content[3].data, 'ZGVm')
   await assert.rejects(cell.run('await drag.end()', signal), /no longer active/)
   await cell.guide({}, signal)
   const target = { x: 15, y: 12 }
@@ -237,8 +238,8 @@ test('desktop inputs reach the helper with screenshot pixels, wheel units and Un
   const cell = await opening
   t.after(() => cell.close())
   const run = code => cell.run(code, signal)
+  await run('await desktop.observe()')
   await run(`
-    await desktop.observe()
     await desktop.press('Win+r'); await desktop.type('mspaint')
     await desktop.press('Enter'); await desktop.paste('爱心 ♥')
     await desktop.move({x:12,y:4}); await desktop.scroll({x:25,y:10,deltaY:-240,deltaX:120})
@@ -284,7 +285,8 @@ test('a timed-out desktop input cancels once and the same cell session can obser
   const cell = await DesktopCell.start(session, {mode:'desktop'}, 'timeout', signal)
   t.after(() => cell.close())
   const run = code => cell.run(code, signal)
-  await assert.rejects(run('await desktop.observe(); await desktop.drag([{x:1,y:1},{x:2,y:2}])'), /timed out/)
+  await run('await desktop.observe()')
+  await assert.rejects(run('await desktop.drag([{x:1,y:1},{x:2,y:2}])'), /timed out/)
   await run('await desktop.observe(); await desktop.press("Enter")')
   assert.deepEqual((await ledger(session)).map(([m])=>m), ['desktop_mouse_down','desktop_move','desktop_cancel','desktop_press_key'])
 })
@@ -294,7 +296,8 @@ test('an uncertain click cancels held input without locking the keyboard or repl
   const cell = await opening
   t.after(() => cell.close())
   const click = 'await desktop.doubleClick({x:25,y:10})'
-  await assert.rejects(cell.run('await desktop.observe(); ' + click, signal), /possibly_sent/)
+  await cell.run('await desktop.observe()', signal)
+  await assert.rejects(cell.run(click, signal), /possibly_sent/)
   await cell.run('await desktop.press("Shift")', signal)
   assert.deepEqual((await ledger(session)).map(([method]) => method), ['desktop_cancel','desktop_press_key'])
 })
@@ -317,7 +320,8 @@ test('a failed drag releases the held pointer and the handle cannot send a later
   const cell = await opening
   t.after(() => cell.close())
   const run = code => cell.run(code, signal)
-  await run('await desktop.observe(); var pen=desktop.dragHandle(); await pen.start({x:9,y:9})')
+  await run('await desktop.observe()')
+  await run('var pen=desktop.dragHandle(); await pen.start({x:9,y:9})')
   await assert.rejects(run('await pen.moveTo({x:18,y:13})'), /display changed/)
   await assert.rejects(run('await pen.moveTo({x:19,y:13})'))
   const methods = (await ledger(session)).map(([m]) => m)
@@ -330,8 +334,8 @@ test('caught JS errors release their drag, while a rejected second handle leaves
   const { cell: opening, session } = start({mode:'desktop'})
   const cell = await opening
   t.after(() => cell.close())
+  await cell.run('await desktop.observe()', signal)
   await cell.run(`
-    await desktop.observe()
     var p = {x:2,y:3}, bad = {x:1n,y:3}, h = desktop.dragHandle()
     await h.start(p)
     try { await desktop.dragHandle().start(p) } catch {}
@@ -534,6 +538,35 @@ test('a new cell preserves the helper approval policy by default', async t => {
   t.after(() => cell.close())
   assert.equal((await session.getPolicy()).policy.defaultAppAccess, 'approve')
   await assert.rejects(cell.run('var [,mail]=await computer.windows(); await mail.activate()', signal), /approval/i)
+})
+
+test('a screenshot pauses new clicks and drags even if the script catches the interruption', async t => {
+  const { cell: opening, session } = start({ mode: 'desktop' })
+  const cell = await opening
+  t.after(() => cell.close())
+  for (const action of ['click({x:1,y:2})', 'doubleClick({x:1,y:2})', 'drag([{x:1,y:2},{x:2,y:3}])']) {
+    const result = await cell.run(`await desktop.observe(); try { await desktop.${action} } catch {} await desktop.press("Enter")`, signal)
+    assert.equal(result.interrupted, true)
+    assert.equal(result.content.filter(b => b.type === 'image').length, 1)
+    assert.match(result.content.at(-1).text, /not_sent/)
+  }
+  assert.deepEqual(await ledger(session), [])
+  await assert.rejects(cell.run('await desktop.observe(); throw Error("failed")', signal), /Screenshot not delivered/)
+  await assert.rejects(cell.run('await desktop.click({x:1,y:2})', signal), /read-only/)
+})
+
+test('a failed target refresh retains partial receipts and requires read-only recovery', async t => {
+  const cell = await start({ mode: 'desktop' }, {
+    FIXTURE_INTERRUPT_METHOD: 'desktop_click', FIXTURE_INTERRUPT_KIND: 'observation_invalidated', FIXTURE_FAILED_REFRESH: '1',
+  }).cell
+  t.after(() => cell.close())
+  const run = code => cell.run(code, signal)
+  await run('await desktop.observe()')
+  await assert.rejects(run('await desktop.press("Tab"); await desktop.click({x:25,y:10})'),
+    /press: sent[\s\S]*click: not_sent[\s\S]*capture failed/)
+  await assert.rejects(run('await desktop.press("Enter")'), /read-only/)
+  await run('await desktop.observe()')
+  assert.equal((await run('await desktop.press("Tab")')).sentClickOrKey, true)
 })
 
 test('pointer interruption survives guest catch and requires a separate successful observation', async t => {

@@ -180,7 +180,7 @@ impl Error {
             Error::UserInput { takeover: true, .. } => "User took control of the desktop. Stop this turn and wait for the user to request continuation.".into(),
             Error::UserInput { takeover: false, .. } => "Pointer moved. Wait until it stops and observe again before acting.".into(),
             Error::ObservationInvalidated { reason } => {
-                format!("observation is no longer valid: {reason}; observe the window again before retrying")
+                format!("observation is no longer valid: {reason}")
             }
             Error::InputOutcomeUnknown { detail } => format!(
                 "input was dispatched but its outcome is unknown: {detail}; \

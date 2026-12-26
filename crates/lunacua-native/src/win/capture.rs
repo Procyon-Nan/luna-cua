@@ -94,6 +94,54 @@ pub struct Shot {
     /// 编码后的像素尺寸（缩放后）。
     pub width: u32,
     pub height: u32,
+    /// 仅桌面主图保留缩放、标注和 JPEG 编码前的亮度。
+    pub desktop: Option<DesktopFrame>,
+}
+
+pub struct DesktopFrame {
+    bounds: Rect,
+    luma: Vec<u8>,
+    cursor: CursorStyle,
+}
+
+fn luma(pixel: &[u8]) -> u8 {
+    ((pixel[0] as u16 + 2 * pixel[1] as u16 + pixel[2] as u16) / 4) as u8
+}
+
+impl DesktopFrame {
+    /// 按行跳过 D3D 的对齐填充。每个物理像素保留一个亮度字节。
+    pub fn new(bounds: Rect, pixels: &[u8], pitch: u32, cursor: CursorStyle) -> Self {
+        let width = bounds.width as usize;
+        let mut values = Vec::with_capacity(width * bounds.height as usize);
+        for row in pixels.chunks_exact(pitch as usize) {
+            values.extend(row[..width * 4].chunks_exact(4).map(luma));
+        }
+        Self { bounds, luma: values, cursor }
+    }
+
+    /// 横向覆盖目标及相邻文字，纵向避开相邻行。坐标均为物理屏幕像素。
+    pub fn target_area(&self, x: i32, y: i32, display: Rect) -> Option<Rect> {
+        let strip = Rect { x: x - 96, y: y - 16, width: 192, height: 32 };
+        intersection(intersection(strip, display)?, self.bounds)
+    }
+
+    pub fn changed(&self, area: Rect, pixels: &[u8], pitch: u32) -> bool {
+        let (x, y) = self.bounds.to_local(area.x, area.y);
+        let width = area.width as usize;
+        let mut changes = 0;
+        for (i, row) in pixels.chunks(pitch as usize).take(area.height as usize).enumerate() {
+            let start = (y as usize + i) * self.bounds.width as usize + x as usize;
+            let before = &self.luma[start..start + width];
+            for (old, new) in before.iter().zip(row.chunks_exact(4)) {
+                // 忽略轻微变色和少量像素变化，如闪烁的插入符。
+                if old.abs_diff(luma(new)) > 48 {
+                    changes += 1;
+                    if changes >= 80 { return true; }
+                }
+            }
+        }
+        false
+    }
 }
 
 /// 由当前回合持有，首次截图时创建设备。
@@ -119,7 +167,7 @@ impl Capturer {
     pub fn capture_rect(&mut self, _hwnd: HWND, area: Rect, max_width: u32, style: CursorStyle) -> Result<Shot> {
         let displays = self.displays()?;
         let regions = window_regions(&displays, area)?;
-        let shot = self.capture_regions(&regions, max_width, style)?;
+        let shot = self.capture_regions(&regions, max_width, style, false)?;
         if self.displays()? != displays {
             return Err(Error::WindowBoundsChanged);
         }
@@ -128,7 +176,7 @@ impl Capturer {
 
     pub fn capture_desktop(&mut self, max_width: u32, style: CursorStyle) -> Result<Shot> {
         let regions: Vec<_> = self.displays()?.into_iter().map(Region::full).collect();
-        self.capture_regions(&regions, max_width, style)
+        self.capture_regions(&regions, max_width, style, true)
     }
 
     /// 显示器编号从 1 开始，顺序与 display_layout 一致。
@@ -149,8 +197,21 @@ impl Capturer {
         } else {
             None
         };
-        let shot = self.capture_regions(&[Region::full(selected)], max_width, style)?;
+        let shot = self.capture_regions(&[Region::full(selected)], max_width, style, true)?;
         Ok((shot, sheet))
+    }
+
+    pub fn check_target(&mut self, frame: &DesktopFrame, x: i32, y: i32) -> Result<()> {
+        let display = self.displays()?.into_iter().find(|(_, r)| r.contains(x, y))
+            .ok_or(Error::ObservationInvalidated { reason: "no display at target" })?;
+        let area = frame.target_area(x, y, display.1)
+            .ok_or(Error::ObservationInvalidated { reason: "target outside observed display" })?;
+        self.with_pixels(Region { display, area }, frame.cursor, |pixels, pitch| {
+            if frame.changed(area, pixels, pitch) {
+                return Err(Error::ObservationInvalidated { reason: "desktop target changed" });
+            }
+            Ok(())
+        })
     }
 
     fn displays(&mut self) -> Result<Vec<Display>> {
@@ -170,18 +231,20 @@ impl Capturer {
         regions: &[Region],
         max_width: u32,
         style: CursorStyle,
+        desktop: bool,
     ) -> Result<Shot> {
         let bounds = regions.iter().map(|r| r.area).reduce(union)
             .ok_or(Error::Unsupported { feature: "desktop capture without visible displays" })?;
         let before = style.position()?;
         let encode_image = |pixels: &mut [u8], pitch| {
+            let desktop = desktop.then(|| DesktopFrame::new(bounds, pixels, pitch, style));
             let marker = cursor_marker::stationary(before, style.position()?)
                 .filter(|&(x, y)| bounds.contains(x, y))
                 .map(|(x, y)| bounds.to_local(x, y));
             let size = (bounds.width as u32, bounds.height as u32);
             let (jpeg, width, height) = unsafe { encode(pixels, pitch, size, max_width, marker) }?;
             Ok(Shot {
-                jpeg, width, height, origin_x: bounds.x, origin_y: bounds.y,
+                jpeg, width, height, desktop, origin_x: bounds.x, origin_y: bounds.y,
                 source_width: size.0, source_height: size.1,
             })
         };
@@ -789,6 +852,26 @@ pub fn capture_supported() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn target_check_uses_screen_coordinates_and_skips_pitch_padding() {
+        let display = Rect { x: -300, y: 20, width: 300, height: 100 };
+        let mut image = vec![255; 1280 * 100];
+        for row in image.chunks_mut(1280) { row[1200..].fill(0); }
+        let frame = DesktopFrame::new(display, &image, 1280, CursorStyle::Hidden);
+        let area = frame.target_area(-2, 60, display).unwrap();
+        assert_eq!(area, Rect { x: -98, y: 44, width: 98, height: 32 });
+        let mut patch = vec![0; 512 * 32];
+        for row in patch.chunks_mut(512) {
+            row[..98 * 4].fill(255);
+            row[40..44].fill(0); // 一列插入符
+        }
+        assert!(!frame.changed(area, &patch, 512));
+        for row in patch.chunks_mut(512).take(12) {
+            row[..12 * 4].fill(0);
+        }
+        assert!(frame.changed(area, &patch, 512));
+    }
 
     #[test]
     fn window_crops_use_local_texture_coordinates_and_require_full_coverage() {

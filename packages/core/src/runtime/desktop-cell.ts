@@ -13,7 +13,13 @@ const OBSERVATION_DELAY_MS = 100
 export type CellBlock =
   | { type: 'text'; text: string }
   | { type: 'image'; mediaType: string; data: string }
-export interface CellResult { content: CellBlock[] }
+export interface CellResult {
+  content: CellBlock[]
+  /** A click or key press was dispatched. The host can prompt for verification. */
+  sentClickOrKey?: true
+  /** The remaining actions were skipped. Inspect the new image in a fresh model response. */
+  interrupted?: true
+}
 
 export interface DesktopCellOptions {
   mode?: ComputerMode
@@ -345,15 +351,22 @@ export class DesktopCell {
     if (this.isClosed) throw new Error('desktop cell is closed')
     const recovering = !!this.interruption
     let observed = false
-    // This latch outlives guest try/catch. Only a later, read-only cell can recover.
+    // The latch outlives guest try/catch. Only the host can refresh after the script stops.
     let interrupted: Error | undefined
     const checkInterruption = () => {
       if (this.interruption === 'user_takeover') throw new Error('User took control. Stop and wait for an explicit request to continue.')
       if (interrupted) throw interrupted
     }
     checkInterruption()
-    const content: CellBlock[] = []
+    const result: CellResult = { content: [] }
+    const { content } = result
     const receipts: string[] = []
+    const stopForImage = (message: string): never => {
+      result.interrupted = true
+      interrupted = new Error(message + ' Remaining operations skipped. Inspect the screenshot before continuing.')
+      receipts.push(interrupted.message)
+      throw interrupted
+    }
     let lastReceipt = '', repetitions = 0
     const recordAction = (dispatched: Dispatched, message: string) => {
       // A lost acknowledgement can still mean the UI changed.
@@ -413,8 +426,13 @@ export class DesktopCell {
           if (method !== 'desktopInput' || typeof ref !== 'string') throw new Error('invalid desktop operation')
           if (!this.writes) throw new Error('desktop writes are disabled')
           if (this.foreground === null) throw new Error('foreground changed; this turn can only read back')
+          const click = ref === 'click' || ref === 'doubleClick'
+          if (observed && (click || ref === 'start')) {
+            stopForImage('desktop ' + ref + ': not_sent. This screenshot has not reached the model yet.')
+          }
           inputInFlight = 'desktop ' + ref
           await this.desktop.input(ref, arg, typeof owner === 'string' ? owner : undefined)
+          if (click || ref === 'press') result.sentClickOrKey = true
           recordAction('sent', inputInFlight + ': sent')
           return null
         }
@@ -487,6 +505,7 @@ export class DesktopCell {
         this.launchedExecutable = undefined
         inputInFlight = method
         const receipt = await applyViewAction(view, method, arg)
+        if (receipt.dispatched === 'sent' && (method === 'click' || method === 'press')) result.sentClickOrKey = true
         if (method === 'click') this.afterClick(receipt)
         else if (receipt.foregroundChanged || (keyboard && receipt.dispatched === 'possibly_sent')) this.foreground = null
         recordAction(receipt.dispatched, method + ': ' + describeReceipt(receipt))
@@ -504,7 +523,11 @@ export class DesktopCell {
             const sent = data.dispatched ?? 'possibly_sent'
             recordAction(sent, inputInFlight + ': ' + sent)
           }
-          interrupted = new Error(String(error) + ' Remaining operations skipped. Check prior effects before repeating any action.')
+          const message = error instanceof Error ? error.message : String(error)
+          if (method === 'desktopInput' && data.kind === 'observation_invalidated' && data.dispatched === 'not_sent') {
+            stopForImage(message)
+          }
+          interrupted = new Error(message + ' Remaining operations skipped. Check prior effects before repeating any action.')
           throw interrupted
         }
         if (data?.kind === 'foreground_changed' || data?.kind === 'keyboard_focus_changed' ||
@@ -528,12 +551,29 @@ export class DesktopCell {
       else await this.desktop?.cancelDrag()
       // Preserve completed dispatch evidence even when a later line of JS fails.
       if (inputInFlight) recordAction('possibly_sent', inputInFlight + ': possibly_sent; observe before further input')
-      if (!receipts.length) throw error
-      throw new Error(String(error) + '\n' + receipts.join('\n'), { cause: error })
+      if (!result.interrupted || this.isClosed || this.interruption === 'user_takeover') {
+        // A failed cell discards its images. The helper already advanced to the last one.
+        if (this.desktop && observed && !this.interruption) {
+          this.interruption = 'observation_invalidated'
+          receipts.push('Screenshot not delivered. Observe again in a separate call.')
+        }
+        if (!receipts.length) throw error
+        throw new Error(String(error) + '\n' + receipts.join('\n'), { cause: error })
+      }
+      if (this.interruption === 'observation_invalidated') {
+        interrupted = undefined
+        try {
+          await invoke('desktopObserve', [])
+          checkInterruption()
+          this.interruption = undefined
+        } catch (cause) {
+          throw new Error([...receipts, String(cause)].join('\n'), { cause })
+        }
+      }
     }
     if (receipts.length) content.push({ type: 'text', text: receipts.join('\n') })
     if (!content.length) content.push({ type: 'text', text: 'Cell completed.' })
-    return { content }
+    return result
   }
 
   close({ discardHelper = false } = {}): Promise<void> {

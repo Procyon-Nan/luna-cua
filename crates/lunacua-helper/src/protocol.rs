@@ -13,7 +13,7 @@ use lunacua_native::error::{Error, Result};
 use lunacua_native::win::action::{self, Dispatched};
 use lunacua_native::win::apps;
 use lunacua_native::win::audio;
-use lunacua_native::win::capture::{Capturer, CursorStyle, Shot};
+use lunacua_native::win::capture::{Capturer, CursorStyle, DesktopFrame, Shot};
 use lunacua_native::win::cursor_manager::CursorManager;
 use lunacua_native::win::desktop::{self, Shots};
 use lunacua_native::win::input;
@@ -105,6 +105,7 @@ struct DesktopContext {
     display: Option<usize>,
     foreground: Option<WindowId>,
     displays: Vec<Rect>,
+    frame: Option<DesktopFrame>,
 }
 
 impl DesktopContext {
@@ -113,6 +114,7 @@ impl DesktopContext {
             display: None,
             foreground: WindowId::from_hwnd(input::foreground_window()),
             displays: lunacua_native::win::capture::display_layout()?,
+            frame: None,
         })
     }
 
@@ -1205,8 +1207,19 @@ impl Server {
 
     // ---------------------------------------------------------------- desktop input
 
-    fn desktop_click(&mut self, params: &Value) -> Result<Value> {
+    fn desktop_target(&mut self, params: &Value) -> Result<(i32, i32)> {
         let (x, y) = desktop_point(&self.shots, params)?;
+        // 平铺坐标绑定最新主图，旧协议的物理 point 可引用历史截图。
+        if params.get("point").is_none() {
+            let frame = self.desktop_context.as_ref().and_then(|c| c.frame.as_ref())
+                .ok_or(Error::ObservationInvalidated { reason: "missing desktop frame" })?;
+            self.capturer.check_target(frame, x, y)?;
+        }
+        Ok((x, y))
+    }
+
+    fn desktop_click(&mut self, params: &Value) -> Result<Value> {
+        let (x, y) = self.desktop_target(params)?;
         let button = parse_button(params)?;
         let count = click_count(params)?;
         let dispatched = desktop::click(x, y, button, count)?;
@@ -1272,7 +1285,7 @@ impl Server {
 
     /// 在 `{x, y}` 处按下鼠标键并保持。与 `desktop_mouse_up` 配对。
     fn desktop_mouse_down(&mut self, params: &Value) -> Result<Value> {
-        let (x, y) = desktop_point(&self.shots, params)?;
+        let (x, y) = self.desktop_target(params)?;
         let button = parse_button(params)?;
         let dispatched = desktop::mouse_down(x, y, button)?;
         self.move_overlay_cursor(x, y, true);
@@ -1568,7 +1581,6 @@ impl Server {
         context.validate(false)?;
         let display = context.display.map_or(json!("all"), |number| json!(number));
         let count = context.displays.len();
-        self.desktop_context = Some(context);
         let id = self.shots.record(Rect {
             x: shot.origin_x,
             y: shot.origin_y,
@@ -1576,6 +1588,8 @@ impl Server {
             height: shot.source_height as i32,
         }, shot.width, shot.height);
         let mut result = screenshot_json(&id, &shot);
+        context.frame = shot.desktop;
+        self.desktop_context = Some(context);
         if drag_released { result["dragReleased"] = json!(true); }
         if count > 1 {
             result["display"] = display;

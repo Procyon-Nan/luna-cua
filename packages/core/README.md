@@ -56,7 +56,7 @@ try {
 }
 ```
 
-`run` 返回 `{ content }`：文本块为 `{ type: 'text', text }`，图像块为 `{ type: 'image', mediaType, data }`，其中 `data` 是不带前缀的 base64 数据。宿主可将图像发送到界面或编码为模型 API 所需的消息格式。
+`run` 返回 `CellResult`。其中 `content` 包含文本块 `{ type: 'text', text }` 和图像块 `{ type: 'image', mediaType, data }`，`data` 是不带前缀的 base64 数据。宿主可将图像发送到界面或编码为模型 API 所需的消息格式。
 
 ### 窗口模式
 
@@ -97,6 +97,12 @@ if (target) {
 | 刷新其他屏幕概览 | `await desktop.observe({ overview: true })` |
 
 切换屏幕会释放拖动、作废旧截图，保留鼠标位置和键盘焦点。显示器布局变化后重新观察。SDK 的 `session.captureDesktop()` 接受相同选项，缩略图数据位于 `overview`，没有截图 ID。
+
+将确定的连续操作放在 `desktop.observe()` 前。脚本内观察后再点击、双击或开始拖动时，运行时保留已截的图并停止后续操作。已经开始的拖动可继续移动和释放。宿主交付桌面截图后应跳过同一模型回复的后续操作，让模型看过新图再决定下一步。
+
+点击、双击和开始拖动前，原生执行器还会将落点附近的当前画面与最近一次桌面观察比较。明显变化时停止操作并附上新图。两种停止情况都返回 `CellResult.interrupted` 和 `not_sent` 回执。脚本出错丢失截图或回图失败后需单独观察。
+
+`CellResult.sentClickOrKey` 表示脚本已派发点击或按键。操作是否完成需要从应用界面确认。填写或选择后先观察并核对目标与内容，再另行提交。用户限定一次的提交已派发或派发结果未知时，只读核对结果。
 
 | 操作 | 调用 |
 |---|---|
