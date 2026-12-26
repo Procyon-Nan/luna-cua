@@ -112,6 +112,7 @@ Windows 构建作业执行类型检查、SDK 和 Rust 测试，再安装两个 t
 
 ## 更多资料
 
+- [使用 ChatLuna 的 DeepSeek 路由评估电脑操作](eval/README.md)
 - [窗口操作与双窗口测试夹具](doc/05-operations/fixtures/README.md)
 - [协议说明](doc/03-protocol/lunacua-protocol.md)
 - [平台验收矩阵](doc/05-operations/computer-use-acceptance.md)

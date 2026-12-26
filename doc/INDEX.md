@@ -54,6 +54,7 @@
 | [milestones.md](05-operations/milestones.md) | 早期 Windows 实施计划与阶段验收条件 |
 | [risks.md](05-operations/risks.md) | 平台限制、触发条件与验证方式 |
 | [implementation-status.md](05-operations/implementation-status.md) | 实现状态：构建产物、端到端验证记录、模块清单、与 Sky 的差异 |
+| [DeepSeek 桌面评估](../eval/README.md) | 隔离评估入口、场景、判定规则与结果文件 |
 | [Windows 本机测试与项目审查记录](05-operations/2026-11-22-cua-findings.md) | 画图回合、已复现故障、源码发现及各项验收条件 |
 | [ChatLuna 工具结果转存交接](05-operations/2026-11-24-chatluna-tool-spill-handoff.md) | 图片超限后只剩文本的复现与宿主验收条件 |
 | [Windows helper 与 Sky 对照验收](05-operations/2026-11-25-helper-sky-verification.md) | 原始坐标、截图光标和 Alt 组合键的本机验证 |

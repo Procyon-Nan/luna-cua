@@ -22,7 +22,7 @@
   const expected = new Map([['LF-317', 20908], ['LF-204', 8640], ['LF-106', 1735]]);
   const records = [];
   const verdict = document.querySelector('#verdict');
-  for (const ticket of expected.keys()) {
+  function addInvoice(ticket) {
     const row = document.querySelector('tbody').insertRow();
     const name = document.createElement('th');
     name.scope = 'row';
@@ -47,7 +47,9 @@
       document.querySelector('#ledger').append(entry);
       verdict.textContent = '';
     });
+    return row;
   }
+  for (const ticket of expected.keys()) addInvoice(ticket);
   document.querySelector('#check').addEventListener('click', () => {
     const faults = [];
     for (const [ticket, cents] of expected) {

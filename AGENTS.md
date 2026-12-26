@@ -47,6 +47,7 @@ luna-cua/
 │   │   ├── scripts/             # 发布前清理编译输出并复制许可证
 │   │   └── test/                # SDK 和脚本运行时测试、协议夹具
 │   └── win32-x64/               # Windows 平台包；scripts/prepack.mjs 构建并收集可执行文件
+├── eval/                        # 隔离桌面场景、DeepSeek 基线评估和结果汇总
 ├── scripts/                     # 版本更新、CI 构建与发布、安装和交互式桌面验收
 ├── tools/re/                    # PE 文件与反汇编研究工具
 ├── doc/
@@ -72,4 +73,5 @@ luna-cua/
 | [README.md](README.md) | 项目介绍、使用说明与开发说明 |
 | [CHANGELOG.md](CHANGELOG.md) | 各版本的变更记录 |
 | [packages/core/README.md](packages/core/README.md) | SDK 接口、运行时配置与操作示例 |
+| [eval/README.md](eval/README.md) | 隔离场景、模型评估与判定口径 |
 | [doc/INDEX.md](doc/INDEX.md) | 设计、协议和验收资料 |
