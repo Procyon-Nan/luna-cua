@@ -133,8 +133,8 @@ impl Error {
             Error::WindowNotFound { id } => {
                 format!("window id {id} was not found; discover the window again")
             }
-            Error::ForegroundChanged => "foreground changed; stop desktop input for this turn".into(),
-            Error::KeyboardFocusChanged => "keyboard focus, selection or key state changed; stop desktop input for this turn".into(),
+            Error::ForegroundChanged => "foreground changed".into(),
+            Error::KeyboardFocusChanged => "keyboard focus, selection or key state changed".into(),
             Error::WindowMinimized { id } => format!(
                 "window {id} is minimized; call activate_window to restore it, then observe again"
             ),

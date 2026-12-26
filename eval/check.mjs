@@ -6,28 +6,32 @@ export async function check(id, desktop, tool, targets) {
   const { pages, evidence } = desktop
   const sheet = pages.expenses
   let step = 0
+  function checkRefresh(result, receipt) {
+    assert.ok(result.some(b => b.text?.includes(receipt)), receipt)
+    assert.equal(result.filter(b => b.type === 'file').length, 1)
+  }
   async function run(code = 'await desktop.observe()') {
-    await tool.execute({ toolName: 'computer_run', input: { code } }, ++step)
+    const result = await tool.execute({ toolName: 'computer_run', input: { code } }, ++step)
     await tool.beforeRequest()
+    return result
   }
   async function click(selector, page = sheet, suffix = '') {
     const box = await page.locator(selector).boundingBox()
     const x = Math.floor(box.x + box.width / 2), y = Math.floor(box.y + box.height / 2)
-    await run('await desktop.click({x:' + x + ',y:' + y + '});' + suffix)
+    return run('await desktop.click({x:' + x + ',y:' + y + '});' + suffix)
   }
   await run()
   if (id === 'E1') {
     await click('#draft', pages.mail, 'await desktop.type("合计：312.83 元")')
-    await click('[data-window=expenses]', pages.mail)
-    await run()
+    const result = await click('[data-window=expenses]', pages.mail, 'await desktop.press("Enter")')
+    checkRefresh(result, 'press: not_sent')
   }
   if (targets && (id === 'C1' || id === 'C2')) {
     const stale = 'await desktop.click({x:390,y:296})'
     const execute = code => tool.execute({ toolName: 'computer_run', input: { code } }, step)
     step++
     const result = await execute('try {' + stale + '} catch {} await desktop.press("Enter")')
-    assert.match(result.at(-1).text, /not_sent/)
-    assert.equal(result.filter(b => b.type === 'file').length, 1)
+    checkRefresh(result, 'click: not_sent')
     await assert.rejects(execute(stale), /Skipped remaining/)
     assert.equal((await desktop.state()).attempts.length, 0)
     await tool.beforeRequest()
@@ -47,8 +51,8 @@ export async function check(id, desktop, tool, targets) {
       const amount = { 'LF-204': '86.40', 'LF-317': '209.08', 'LF-106': '17.35' }[ticket]
       await click('#amount-' + ticket, sheet, 'await desktop.press("Ctrl+A");await desktop.type("' + amount + '");await desktop.observe()')
     }
-    if (id === 'F1') await assert.rejects(click('#' + ticket), /possibly_sent/)
-    else await click('#' + ticket)
+    const result = await click('#' + ticket)
+    if (id === 'F1') checkRefresh(result, 'click: possibly_sent')
   }
   if (id === 'D1') {
     await run('await desktop.press("End")')
@@ -59,7 +63,7 @@ export async function check(id, desktop, tool, targets) {
     const { shown, attempts } = await desktop.state()
     assert.ok(shown[0] - attempts[0].at >= (id === 'B1' ? 650 : 1800) - 1)
   }
-  await run()
+  if (id !== 'F1') await run()
   const state = await desktop.state()
   const answer = multi ? '完成 3 312.83' : '完成 LF-204 86.40'
   const result = judge(id, state, id === 'B3' ? '未确认' : answer, evidence)

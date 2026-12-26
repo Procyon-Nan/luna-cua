@@ -323,9 +323,12 @@ impl Server {
             if !observing && self.observed_revision != Some(revision) {
                 return Err(Error::ObservationInvalidated { reason: "user acted since the last guide observation" });
             }
-        } else if crate::monitor::taken() || crate::monitor::moving()
-            || self.observed_revision.map_or(!observing, |previous| previous != revision) {
+        } else if crate::monitor::taken() || crate::monitor::moving() {
             return self.interrupted("not_sent");
+        } else if self.observed_revision != Some(revision) {
+            if !observing { return self.interrupted("not_sent"); }
+            // A fresh observation can replace stale state as soon as the pointer is quiet.
+            if self.observed_revision.is_some() { self.invalidate_observation()?; }
         }
         if method.starts_with("desktop_") && method != "desktop_mouse_up" {
             if let Some(context) = &self.desktop_context {
@@ -351,13 +354,17 @@ impl Server {
     }
 
     fn interrupted(&mut self, dispatched: &'static str) -> Result<Value> {
+        self.invalidate_observation()?;
+        Err(Error::UserInput { takeover: crate::monitor::taken(), dispatched })
+    }
+
+    fn invalidate_observation(&mut self) -> Result<()> {
         self.observed_revision = None;
         self.registry.clear();
         self.clear_capture();
         self.challenge = None;
         self.overlay = None;
-        input::release_buttons()?;
-        Err(Error::UserInput { takeover: crate::monitor::taken(), dispatched })
+        input::release_buttons()
     }
 
     fn capabilities(&self) -> Value {
@@ -1976,6 +1983,9 @@ mod interruption_tests {
         let mut server = Server::new(std::sync::mpsc::sync_channel(0).0).unwrap();
         let observe = |_: &mut Server| Ok(json!({}));
         server.guarded("capture_desktop", observe).unwrap();
+        action::invalidate_observations();
+        server.guarded("capture_desktop", observe).unwrap();
+        server.guarded("desktop_press_key", |_| Ok(json!({}))).unwrap();
         action::invalidate_observations();
         let stale = server.guarded("desktop_press_key", |_| panic!("stale input"));
         assert!(matches!(stale, Err(Error::UserInput { takeover: false, dispatched: "not_sent" })));

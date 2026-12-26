@@ -42,8 +42,9 @@ for await (const chunk of process.stdin) {
     if (method === process.env.FIXTURE_INTERRUPT_METHOD) {
       delete process.env.FIXTURE_INTERRUPT_METHOD
       const kind = process.env.FIXTURE_INTERRUPT_KIND
-      const stale = kind === 'observation_invalidated'
-      write({ id, error: { code: stale ? -32001 : -32014, message: kind, data: { kind, dispatched: stale ? 'not_sent' : 'possibly_sent' } } })
+      const code = { pointer_moved: -32014, user_takeover: -32014, input_outcome_unknown: -32009 }[kind] ?? -32001
+      const dispatched = code === -32001 ? 'not_sent' : 'possibly_sent'
+      write({ id, error: { code, message: kind, data: { kind, dispatched } } })
       continue
     }
     if (process.env.FIXTURE_CURSOR_STYLE && (method === 'capture_desktop' || method === 'observe') &&

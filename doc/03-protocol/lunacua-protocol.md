@@ -328,6 +328,8 @@ JSON-RPC 2.0 三种：
 
 桌面指针操作会检查落点是否属于真实显示器以及命中进程的输入权限。普通点击仍一次派发，独立移动和拖动会核对实际指针位置。桌面键盘输入检查原生焦点、目标进程权限和已按下的修饰键。逐字输入过程中及写入剪贴板后重新确认焦点。部分输入失败时，`input_outcome_unknown` 携带 `possibly_sent` 和已发送前缀的说明。
 
+桌面模式下，`DesktopCell` 遇到输入前的 `foreground_changed`、`keyboard_focus_changed`、`observation_invalidated` 或输入结果 `possibly_sent` 时跳过剩余脚本，保留回执并请求新图。截图成功后，模型可在下一次回复中按新图继续。截图失败时先单独观察。指针停稳后，原生执行器会在首次观察时清除失效记录并接受新图，观察期间再次发生的用户输入仍会中断本次观察。
+
 `drag_handle()` 在 Sky 里不带对应方法——客户端 JS 用 `desktop_mouse_down` →
 `desktop_move` → `desktop_mouse_up` 自己拼一个状态机。这里相同：`ComputerUseService`
 上的 `dragHandle()` 走这三个原语，helper 不保存句柄状态。

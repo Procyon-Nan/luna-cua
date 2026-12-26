@@ -252,8 +252,13 @@ export class DesktopCell {
     }
   }
 
-  private foregroundForInput() {
+  private assertWritable() {
     if (!this.writes) throw new Error('desktop writes are disabled')
+    if (this.interruption) throw new Error('This call is read-only. Observe first and inspect the result before sending input.')
+  }
+
+  private foregroundForInput() {
+    this.assertWritable()
     if (typeof this.foreground !== 'string') throw new Error('foreground changed, unavailable, or input stopped; this turn can only read back')
     return this.foreground
   }
@@ -349,7 +354,6 @@ export class DesktopCell {
   async run(code: string, signal: AbortSignal): Promise<CellResult> {
     if (this.guiding) throw new Error('Guide mode is read-only for the rest of this turn')
     if (this.isClosed) throw new Error('desktop cell is closed')
-    const recovering = !!this.interruption
     let observed = false
     // The latch outlives guest try/catch. Only the host can refresh after the script stops.
     let interrupted: Error | undefined
@@ -363,7 +367,7 @@ export class DesktopCell {
     const receipts: string[] = []
     const stopForImage = (message: string): never => {
       result.interrupted = true
-      interrupted = new Error(message + ' Remaining operations skipped. Inspect the screenshot before continuing.')
+      interrupted = new Error(message + '\nRemaining operations skipped.')
       receipts.push(interrupted.message)
       throw interrupted
     }
@@ -392,14 +396,12 @@ export class DesktopCell {
       // Shutdown already releases held input. Preserve the original failure from the drag.
       if (method === 'cancelDrag' && !this.session.alive) return null
       checkInterruption()
-      if (recovering && !['desktopObserve', 'windows', 'apps', 'observe', 'show', 'showView', 'cancelDrag'].includes(method)) {
-        throw new Error('This recovery call is read-only. Observe first and inspect the result in a new model response.')
+      if (method === 'desktopObserve' || method === 'observe') {
+        await this.waitForObservation(signal)
+        checkInterruption()
       }
-      if (method === 'desktopObserve' || method === 'observe') await this.waitForObservation(signal)
-      checkInterruption()
       check()
-      const keyboard = method === 'type' || method === 'press' ||
-        (method === 'desktopInput' && (ref === 'type' || ref === 'paste' || ref === 'press'))
+      const keyboard = method === 'type' || method === 'press'
       try {
         if (method === 'show') { print(ref); return null }
         if (method === 'clearAnnotations') return this.session.clearAnnotations()
@@ -424,12 +426,11 @@ export class DesktopCell {
             return size
           }
           if (method !== 'desktopInput' || typeof ref !== 'string') throw new Error('invalid desktop operation')
-          if (!this.writes) throw new Error('desktop writes are disabled')
-          if (this.foreground === null) throw new Error('foreground changed; this turn can only read back')
           const click = ref === 'click' || ref === 'doubleClick'
-          if (observed && (click || ref === 'start')) {
+          if (observed && (this.interruption || click || ref === 'start')) {
             stopForImage('desktop ' + ref + ': not_sent. This screenshot has not reached the model yet.')
           }
+          this.assertWritable()
           inputInFlight = 'desktop ' + ref
           await this.desktop.input(ref, arg, typeof owner === 'string' ? owner : undefined)
           if (click || ref === 'press') result.sentClickOrKey = true
@@ -452,7 +453,7 @@ export class DesktopCell {
         }
         if (method === 'launch') {
           if (typeof ref !== 'string' || !this.apps.has(ref)) throw new Error('application expired; enumerate again')
-          if (!this.writes) throw new Error('desktop writes are disabled')
+          this.assertWritable()
           // A catalog launch can create the first foreground window on an empty desktop.
           if (this.foreground === null) throw new Error('foreground changed; this turn can only read back')
           inputInFlight = 'launch'
@@ -485,7 +486,7 @@ export class DesktopCell {
           const view = await w.observe(viewOptions(arg, this.cursorStyle))
           check()
           for (const shot of view.observation.screenshots ?? []) image(shot)
-          if (recovering && !view.observation.screenshots?.length) print(view.observation.tree)
+          if (this.interruption && !view.observation.screenshots?.length) print(view.observation.tree)
           observed = true
           for (const [id, old] of this.views) if (old.observation.window.windowId === w.windowId) this.views.delete(id)
           if (this.views.size >= 4) this.views.delete(this.views.keys().next().value!)
@@ -513,26 +514,33 @@ export class DesktopCell {
       } catch (error) {
         if (method === 'desktopObserve' || (method === 'desktopInput' && owner === undefined)) await this.desktop?.cancelDrag()
         const data = (error as { data?: { kind?: string; dispatched?: Dispatched } } | null)?.data
-        if (error instanceof ActionFailure) {
-          recordAction(error.dispatched, (inputInFlight ?? method) + ': ' + error.dispatched)
-        }
-        if (data?.kind === 'pointer_moved' || data?.kind === 'user_takeover' || (this.desktop && data?.kind === 'observation_invalidated')) {
+        const failure = error instanceof ActionFailure ? error : undefined
+        if (failure) recordAction(failure.dispatched, (inputInFlight ?? method) + ': ' + failure.dispatched)
+        const message = error instanceof Error ? error.message : String(error)
+        if (data?.kind === 'pointer_moved' || data?.kind === 'user_takeover') {
           if (this.interruption !== 'user_takeover') this.interruption = data.kind
           this.views.clear()
-          if (inputInFlight && !(error instanceof ActionFailure)) {
+          if (inputInFlight && !failure) {
             const sent = data.dispatched ?? 'possibly_sent'
             recordAction(sent, inputInFlight + ': ' + sent)
-          }
-          const message = error instanceof Error ? error.message : String(error)
-          if (method === 'desktopInput' && data.kind === 'observation_invalidated' && data.dispatched === 'not_sent') {
-            stopForImage(message)
           }
           interrupted = new Error(message + ' Remaining operations skipped. Check prior effects before repeating any action.')
           throw interrupted
         }
-        if (data?.kind === 'foreground_changed' || data?.kind === 'keyboard_focus_changed' ||
-            ((keyboard || method === 'click' || method === 'launch') &&
-              error instanceof ActionFailure && error.dispatched === 'possibly_sent')) {
+        const focusChanged = data?.kind === 'foreground_changed' || data?.kind === 'keyboard_focus_changed'
+        const uncertain = failure?.dispatched === 'possibly_sent'
+        if (this.desktop) {
+          if (this.interruption === 'user_takeover' || this.isClosed) throw error
+          if (!focusChanged && !uncertain && data?.kind !== 'observation_invalidated') throw error
+          this.interruption = 'observation_invalidated'
+          if (method === 'desktopInput') {
+            observed = false
+            stopForImage(message)
+          }
+          interrupted = new Error(message + '\nObserve again before acting.')
+          throw interrupted
+        }
+        if (focusChanged || (uncertain && (keyboard || method === 'click' || method === 'launch'))) {
           if (method === 'observe' && this.windows.get(ref as string)?.windowId !== this.foreground) {
             throw new Error('cannot capture a background window; request its tree or activate it first', { cause: error })
           }
@@ -545,7 +553,6 @@ export class DesktopCell {
     try {
       await this.kernel.run(code, invoke, signal)
       checkInterruption()
-      if (recovering && observed) this.interruption = undefined
     } catch (error) {
       if (this.kernel.isClosed) await this.session.dispose()
       else await this.desktop?.cancelDrag()
@@ -560,17 +567,18 @@ export class DesktopCell {
         if (!receipts.length) throw error
         throw new Error(String(error) + '\n' + receipts.join('\n'), { cause: error })
       }
-      if (this.interruption === 'observation_invalidated') {
+      if (!observed) {
         interrupted = undefined
         try {
           await invoke('desktopObserve', [])
           checkInterruption()
-          this.interruption = undefined
         } catch (cause) {
           throw new Error([...receipts, String(cause)].join('\n'), { cause })
         }
       }
+      receipts.push('Inspect the screenshot before continuing.')
     }
+    if (observed) this.interruption = undefined
     if (receipts.length) content.push({ type: 'text', text: receipts.join('\n') })
     if (!content.length) content.push({ type: 'text', text: 'Cell completed.' })
     return result

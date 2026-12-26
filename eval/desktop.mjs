@@ -54,6 +54,11 @@ export async function desktop(context, id, dir, trace, compare) {
 
   async function act(kind, args, dispatch) {
     const page = active
+    if (latest && latest.page !== page && kind !== 'up' && !dragPage) {
+      throw Object.assign(new Error('foreground changed'), {
+        data: { kind: 'foreground_changed', dispatched: 'not_sent' },
+      })
+    }
     const { x, y } = args
     if ('x' in args && !(Number.isInteger(x) && x >= 0 && x < viewport.width &&
         Number.isInteger(y) && y >= 0 && y < viewport.height)) {
@@ -61,7 +66,7 @@ export async function desktop(context, id, dir, trace, compare) {
     }
     if (compare && (kind === 'click' || kind === 'down')) {
       const at = Date.now()
-      const changed = compare(latest, await capture(), x, y)
+      const changed = compare(latest.data, await capture(), x, y)
       trace.push({ type: 'target', x, y, at, changed, ms: Date.now() - at })
       if (changed) {
         throw Object.assign(new Error('observation is no longer valid: desktop target changed'), {
@@ -111,7 +116,7 @@ export async function desktop(context, id, dir, trace, compare) {
       const frame = { index, ...await active.evaluate(snapshot) }
       const start = Date.now()
       const data = await capture()
-      latest = data
+      latest = { page: active, data }
       const file = index + '.jpg'
       trace.push({ type: 'capture', index, file, at: start, ms: Date.now() - start, bytes: data.length,
         hash: createHash('sha256').update(data).digest('hex'),

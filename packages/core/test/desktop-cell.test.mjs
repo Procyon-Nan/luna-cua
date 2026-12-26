@@ -152,8 +152,7 @@ test('observations wait only for the remaining interval after the latest input, 
   now += 150
   await run('await desktop.observe()')
   assert.deepEqual(waits, [65])
-  await assert.rejects(run('await desktop.doubleClick({x:25,y:10})'), /possibly_sent/)
-  await run('await desktop.observe()')
+  await run('await desktop.doubleClick({x:25,y:10})')
   assert.deepEqual(waits, [65, 100])
 
   const window = await start().cell
@@ -286,8 +285,9 @@ test('a timed-out desktop input cancels once and the same cell session can obser
   t.after(() => cell.close())
   const run = code => cell.run(code, signal)
   await run('await desktop.observe()')
-  await assert.rejects(run('await desktop.drag([{x:1,y:1},{x:2,y:2}])'), /timed out/)
-  await run('await desktop.observe(); await desktop.press("Enter")')
+  const result = await run('await desktop.drag([{x:1,y:1},{x:2,y:2}])')
+  assert.match(result.content.at(-1).text, /moveTo: possibly_sent[\s\S]*timed out/)
+  await run('await desktop.press("Enter")')
   assert.deepEqual((await ledger(session)).map(([m])=>m), ['desktop_mouse_down','desktop_move','desktop_cancel','desktop_press_key'])
 })
 
@@ -297,7 +297,10 @@ test('an uncertain click cancels held input without locking the keyboard or repl
   t.after(() => cell.close())
   const click = 'await desktop.doubleClick({x:25,y:10})'
   await cell.run('await desktop.observe()', signal)
-  await assert.rejects(cell.run(click, signal), /possibly_sent/)
+  const result = await cell.run(click + '; await desktop.press("Enter")', signal)
+  assert.equal(result.interrupted, true)
+  assert.equal(result.content.filter(b => b.type === 'image').length, 1)
+  assert.match(result.content.at(-1).text, /doubleClick: possibly_sent/)
   await cell.run('await desktop.press("Shift")', signal)
   assert.deepEqual((await ledger(session)).map(([method]) => method), ['desktop_cancel','desktop_press_key'])
 })
@@ -555,6 +558,26 @@ test('a screenshot pauses new clicks and drags even if the script catches the in
   await assert.rejects(cell.run('await desktop.click({x:1,y:2})', signal), /read-only/)
 })
 
+test('desktop focus changes and uncertain typing stop the script and return a fresh image', async t => {
+  for (const kind of ['foreground_changed', 'keyboard_focus_changed', 'input_outcome_unknown']) {
+    const { cell: opening, session } = start({ mode: 'desktop' }, {
+      FIXTURE_INTERRUPT_METHOD: 'desktop_type_text', FIXTURE_INTERRUPT_KIND: kind,
+    })
+    const cell = await opening
+    t.after(() => cell.close())
+    const run = code => cell.run(code, signal)
+    await run('await desktop.observe()')
+    const result = await run('await desktop.press("Win"); try { await desktop.type("paint") } catch {} await desktop.press("Enter")')
+    assert.equal(result.content.filter(b => b.type === 'image').length, 1)
+    const status = kind === 'input_outcome_unknown' ? 'possibly_sent' : 'not_sent'
+    assert.ok(result.content.at(-1).text.includes('press: sent\ndesktop type: ' + status))
+    await run('await desktop.type("new")')
+    assert.deepEqual((await ledger(session)).filter(([m]) => m !== 'desktop_cancel'), [
+      ['desktop_press_key', { key: 'Win' }], ['desktop_type_text', { text: 'new' }],
+    ])
+  }
+})
+
 test('a failed target refresh retains partial receipts and requires read-only recovery', async t => {
   const cell = await start({ mode: 'desktop' }, {
     FIXTURE_INTERRUPT_METHOD: 'desktop_click', FIXTURE_INTERRUPT_KIND: 'observation_invalidated', FIXTURE_FAILED_REFRESH: '1',
@@ -562,8 +585,11 @@ test('a failed target refresh retains partial receipts and requires read-only re
   t.after(() => cell.close())
   const run = code => cell.run(code, signal)
   await run('await desktop.observe()')
-  await assert.rejects(run('await desktop.press("Tab"); await desktop.click({x:25,y:10})'),
-    /press: sent[\s\S]*click: not_sent[\s\S]*capture failed/)
+  await assert.rejects(run('await desktop.press("Tab"); await desktop.click({x:25,y:10})'), error => {
+    assert.match(error.message, /press: sent[\s\S]*click: not_sent[\s\S]*capture failed/)
+    assert.doesNotMatch(error.message, /Inspect the screenshot/)
+    return true
+  })
   await assert.rejects(run('await desktop.press("Enter")'), /read-only/)
   await run('await desktop.observe()')
   assert.equal((await run('await desktop.press("Tab")')).sentClickOrKey, true)
@@ -582,10 +608,10 @@ test('pointer interruption survives guest catch and requires a separate successf
     try { await desktop.observe(); await desktop.press('Enter') } catch {}
   `), /pointer_moved[\s\S]*press: sent[\s\S]*type: possibly_sent/)
   assert.equal(cell.inputInterruption, 'pointer_moved')
-  await assert.rejects(run("await desktop.observe(); await desktop.press('Enter')"), /read-only/)
-  assert.equal(cell.inputInterruption, 'pointer_moved')
-  const result = await run('await desktop.observe()')
-  assert.equal(result.content.at(-1).type, 'image')
+  await assert.rejects(run("await desktop.press('Enter')"), /read-only/)
+  const result = await run("await desktop.observe(); await desktop.press('Enter')")
+  assert.equal(result.content.filter(b => b.type === 'image').length, 1)
+  assert.match(result.content.at(-1).text, /press: not_sent/)
   assert.equal(cell.inputInterruption, undefined)
   await run("await desktop.press('Tab')")
 })
