@@ -1,30 +1,33 @@
 # CHANGELOG
 
-## 2026-12-26 version:0.2.1
+## 2026-12-26 version:0.3.0
 
-- pending: 在 eval/ 增加 12 个隔离桌面场景，使用 ChatLuna 的 DeepSeek 路由和 LivingFairy 工具建立基线并对照评估。复用原生目标比较逻辑，分别记录写入、读回、模型回复和资源开销，补充独立桌面上的真实应用验证结果。
-- pending: 桌面点击和开始拖动前核对落点附近的像素，目标变化时停止操作并回传新图。同一脚本先截图再点击时直接返回已有截图，脚本出错丢失截图后需重新观察。
-- pending: 脚本结果标记已派发的点击和按键，方便宿主提醒模型确认实际效果。
-- pending: 按窗口与各个显示器的交集回读并合成一张截图，保持点击和标注的坐标一致。窗口超出可见屏幕或跨越显示空隙时拒绝截图。
-- pending: 窗口、桌面及缩略图在回合内复用 D3D11 设备和显示器捕获对象，每次观察重新采集并关闭 WGC 会话和帧池。
-- pending: 修正静音包导致的录音时长偏差，按帧截断到录制上限。执行器读写帧失败时释放资源，以非零状态退出并保留错误原因。
-- pending: 窗口截图和系统音频在管道中只传一份 Base64，由 `Session` 补全 Data URL。接收端按帧长分配缓冲区，分片直接写入对应位置。
-- pending: 为桌面及窗口脚本提供标注，增加只读引导、绘制回执、用户操作等待和操作后重新观察。
-- pending: 首次观察默认选择指针所在屏幕，附带其他屏幕的编号概览，支持按编号切屏和查看完整虚拟桌面。
-- pending: 桌面输入复用目标进程权限及焦点检查，逐字输入时核对原生焦点，独立移动和拖动后核对指针位置。
-- pending: Windows 执行器按租约监控用户键鼠介入，校验观察版本、显示器布局及前台窗口，保留中断回执。运行时要求指针移动后独立观察，用户接管后停止当前回合。
-- pending: 针对 Codex App `26.1215.5372.0` 更新 CUA 分析与 API 文档：`@oai/sky@0.8.8`（macOS 回合结束请求、native pipe 按需启动、`pushIterable.d.ts`）、`@oai/cua@0.2.10`、`@oai/cua-repl@0.1.9`（`windows_desktop` 指令与浏览器文档拆分）、`@oai/browser-desktop@0.1.1`（`captchaGuidance` 能力、`browsingIssue` 与文档更新）、插件 `26.1215.41732` 与 Rust/Swift helper 0.8.8 哈希/布局核对。
-- pending: 新增 Skydive Windows 客户端分析报告，记录 MSIX Application 入口与 `openai-skydive-taskbar.exe` 别名、`--open-skydive` 宿主路由、命名管道设置协议、Swift + WinUI 3 结构、`SkydiveRTC.dll` WebRTC 导出、屏幕/音频/输入管线、命令 DSL、SQLite/DPAPI 持久化与安全权限。
-- pending: 新增 `DesktopHelper`，支持在回合之间复用原生执行器。复用前重新加载本机策略，按回合管理监听器和桌面资源，清理失败、超时或通信异常时丢弃进程。
-- pending: 新增 `DesktopEnvironment` 供宿主在同一 Agent 的多个回合间复用 QuickJS 变量和函数，隔离各回合的本机会话、应用、窗口、观察和拖动句柄。
-- pending: 桌面和窗口脚本在观察前补足最近一次操作后的 100 毫秒刷新间隔，跨调用复用计时，保持连续输入和拖动速度。
-- pending: 桌面脚本改用 `desktop.observe()` 自动输出尺寸和截图，移除 `get_screenshot()`、`nodeRepl.emitImage()`、临时文件和图片跨线程传输。统一点击、滚动、键盘输入及拖动接口，原有脚本需按 SDK 文档迁移。
-- pending: 以当前 Codex App `26.1212.4238.0` 的 `@oai/sky@0.8.6`、`@oai/cua@0.2.9`、`@oai/browser-desktop@0.1.1` 及 Rust/Swift helper 二进制为准，重写通用 CU 包架构、API、浏览器、helper、操作协议、覆盖层与传输协议分析文档，删除基于旧版 `0.7.17` 的 `sky-*` 文档并更新全部引用。
-- pending: 记录当前 JS 包、宿主主进程 bundle 与 `node_repl.exe` 内嵌内核的源码还原位置、`nodeRepl` 基础与信任扩展接口及内嵌消息类型。
-- pending: 按原工程目录结构重建 Rust/Swift helper 可读等价源码树（`tmp/codex-cu/reconstructed-src/rust-helper` 32 个源文件、`swift-helper` 26 个源文件），附 RVA/字符串证据索引与未决点标注。
-- pending: 记录 Skydive macOS 客户端的包结构、宿主集成、WebRTC 双工协议、命令 DSL、安全与持久化分析报告。
-- pending: 回合空闲超时测试改用向前推进的时间点验证五分钟边界，修复 Windows CI 中倒减单调时钟导致的下溢。
-- pending: 自动发布时向 npm 传入本地 tarball 的绝对路径，避免相对路径被解析为 GitHub 仓库名。
+- 3872eb5: 在 eval/ 增加 12 个隔离桌面场景，使用 ChatLuna 的 DeepSeek 路由和 LivingFairy 工具建立基线并对照评估。复用原生目标比较逻辑，分别记录写入、读回、模型回复和资源开销，补充独立桌面上的真实应用验证结果。
+- e0ed1d6: 桌面点击和开始拖动前核对落点附近的像素，目标变化时停止操作并回传新图。同一脚本先截图再点击时直接返回已有截图，脚本出错丢失截图后需重新观察。
+- e0ed1d6: 脚本结果标记已派发的点击和按键，方便宿主提醒模型确认实际效果。
+- 5bedccd: 按窗口与各个显示器的交集回读并合成一张截图，保持点击和标注的坐标一致。窗口超出可见屏幕或跨越显示空隙时拒绝截图。
+- 0474170: 窗口、桌面及缩略图在回合内复用 D3D11 设备和显示器捕获对象，每次观察重新采集并关闭 WGC 会话和帧池。
+- 5fefbd6: 修正静音包导致的录音时长偏差，按帧截断到录制上限。执行器读写帧失败时释放资源，以非零状态退出并保留错误原因。
+- 430eb0f: 窗口截图和系统音频在管道中只传一份 Base64，由 `Session` 补全 Data URL。接收端按帧长分配缓冲区，分片直接写入对应位置。
+- 39c8e7d: 为桌面及窗口脚本提供标注，增加只读引导、绘制回执、用户操作等待和操作后重新观察。
+- b74fc54: 首次观察默认选择指针所在屏幕，附带其他屏幕的编号概览，支持按编号切屏和查看完整虚拟桌面。
+- 80d82f1: 桌面输入复用目标进程权限及焦点检查，逐字输入时核对原生焦点，独立移动和拖动后核对指针位置。
+- 02338b4: Windows 执行器按租约监控用户键鼠介入，校验观察版本、显示器布局及前台窗口，保留中断回执。运行时要求指针移动后独立观察，用户接管后停止当前回合。
+- 5c4f318: 新增 `DesktopHelper`，支持在回合之间复用原生执行器。复用前重新加载本机策略，按回合管理监听器和桌面资源，清理失败、超时或通信异常时丢弃进程。
+- 15f73ea: 针对 Codex App `26.1215.5372.0` 更新 CUA 分析与 API 文档：`@oai/sky@0.8.8`（macOS 回合结束请求、native pipe 按需启动、`pushIterable.d.ts`）、`@oai/cua@0.2.10`、`@oai/cua-repl@0.1.9`（`windows_desktop` 指令与浏览器文档拆分）、`@oai/browser-desktop@0.1.1`（`captchaGuidance` 能力、`browsingIssue` 与文档更新）、插件 `26.1215.41732` 与 Rust/Swift helper 0.8.8 哈希/布局核对。
+- 15f73ea: 新增 Skydive Windows 客户端分析报告，记录 MSIX Application 入口与 `openai-skydive-taskbar.exe` 别名、`--open-skydive` 宿主路由、命名管道设置协议、Swift + WinUI 3 结构、`SkydiveRTC.dll` WebRTC 导出、屏幕/音频/输入管线、命令 DSL、SQLite/DPAPI 持久化与安全权限。
+- 2c71ae0: 新增 `DesktopEnvironment` 供宿主在同一 Agent 的多个回合间复用 QuickJS 变量和函数，隔离各回合的本机会话、应用、窗口、观察和拖动句柄。
+- 2127ed9: 桌面和窗口脚本在观察前补足最近一次操作后的 100 毫秒刷新间隔，跨调用复用计时，保持连续输入和拖动速度。
+- 205eed2: 桌面脚本改用 `desktop.observe()` 自动输出尺寸和截图，移除 `get_screenshot()`、`nodeRepl.emitImage()`、临时文件和图片跨线程传输。统一点击、滚动、键盘输入及拖动接口，原有脚本需按 SDK 文档迁移。
+- 779ee5f: 以当前 Codex App `26.1212.4238.0` 的 `@oai/sky@0.8.6`、`@oai/cua@0.2.9`、`@oai/browser-desktop@0.1.1` 及 Rust/Swift helper 二进制为准，重写通用 CU 包架构、API、浏览器、helper、操作协议、覆盖层与传输协议分析文档，删除基于旧版 `0.7.17` 的 `sky-*` 文档并更新全部引用。
+- 779ee5f: 记录当前 JS 包、宿主主进程 bundle 与 `node_repl.exe` 内嵌内核的源码还原位置、`nodeRepl` 基础与信任扩展接口及内嵌消息类型。
+- 779ee5f: 按原工程目录结构重建 Rust/Swift helper 可读等价源码树（`tmp/codex-cu/reconstructed-src/rust-helper` 32 个源文件、`swift-helper` 26 个源文件），附 RVA/字符串证据索引与未决点标注。
+- 779ee5f: 记录 Skydive macOS 客户端的包结构、宿主集成、WebRTC 双工协议、命令 DSL、安全与持久化分析报告。
+- 1c47604: 回合空闲超时测试改用向前推进的时间点验证五分钟边界，修复 Windows CI 中倒减单调时钟导致的下溢。
+
+## 2026-11-28 version:0.2.1
+
+- 33c106c: 自动发布时向 npm 传入本地 tarball 的绝对路径，避免相对路径被解析为 GitHub 仓库名。
 
 ## 2026-11-28 version:0.2.0
 
