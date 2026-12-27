@@ -200,6 +200,8 @@ full_desktop_timing_v1
 full_desktop_timing_v2
 ```
 
+全桌面 `desktop_get_screenshot` 的等待条件、帧时间戳筛选及上述时序能力的核对记录见 [Windows 全桌面截图时序](codex-cua-desktop-timing.md)。
+
 ## 三、Windows 3 参数与类型
 
 ### 1. 参数 CodingKeys（全集）
