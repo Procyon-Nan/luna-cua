@@ -5,10 +5,11 @@ import { ActionFailure, Session } from '../session.js'
 import type { Annotation, AnnotationSource, GuideRequest, CursorStyle, DesktopScreenshot, Dispatched, DispatchEvent, Observation, Receipt } from '../types.js'
 import type { DesktopWindow, ViewOptions, WindowView } from '../window.js'
 import { ComputerKernel, type ComputerMode } from './kernel.js'
-import { DesktopClient } from './desktop-client.js'
+import { DesktopClient, observationOptions } from './desktop-client.js'
 import { acquire, release, type DesktopHelper } from './desktop-helper.js'
 
 const OBSERVATION_DELAY_MS = 100
+const DESKTOP_DELAY_MS = 500
 
 export type CellBlock =
   | { type: 'text'; text: string }
@@ -153,6 +154,7 @@ export class DesktopCell {
   private readonly views = new Map<string, WindowView>()
   private apps = new Set<string>()
   private observeAfter = 0
+  private readonly stopped = new AbortController()
   private interruption?: 'pointer_moved' | 'user_takeover' | 'observation_invalidated'
 
   get inputInterruption() { return this.interruption }
@@ -206,7 +208,10 @@ export class DesktopCell {
           taken = true
           if (cell) cell.interruption = phase
         }
-        if (phase === 'expired' || phase === 'interrupted' || phase === 'user_takeover') onStop?.(phase)
+        if (phase === 'expired' || phase === 'interrupted' || phase === 'user_takeover') {
+          cell?.stopped.abort()
+          onStop?.(phase)
+        }
       }))
       const caps = await session.capabilities()
       if (!caps.desktopLease) throw new Error('script runtime requires desktopLease support')
@@ -244,11 +249,14 @@ export class DesktopCell {
 
   get isClosed() { return !!this.closing || this.kernel.isClosed || !this.session.alive }
 
-  private async waitForObservation(signal: AbortSignal) {
+  private async waitForObservation(signal: AbortSignal, delay = 0) {
+    const until = performance.now() + delay
     for (;;) {
-      const remaining = this.observeAfter - performance.now()
+      const remaining = Math.max(this.observeAfter, until) - performance.now()
       if (remaining <= 0) return
-      await timers.setTimeout(Math.ceil(remaining), undefined, { signal })
+      await timers.setTimeout(Math.ceil(remaining), undefined, {
+        signal: AbortSignal.any([signal, this.stopped.signal]),
+      })
     }
   }
 
@@ -374,7 +382,7 @@ export class DesktopCell {
     let lastReceipt = '', repetitions = 0
     const recordAction = (dispatched: Dispatched, message: string) => {
       // A lost acknowledgement can still mean the UI changed.
-      if (dispatched !== 'not_sent') this.observeAfter = performance.now() + OBSERVATION_DELAY_MS
+      if (dispatched !== 'not_sent') this.observeAfter = performance.now() + (this.desktop ? DESKTOP_DELAY_MS : OBSERVATION_DELAY_MS)
       if (lastReceipt === message) receipts[receipts.length - 1] = message + ' × ' + ++repetitions
       else { receipts.push(message); lastReceipt = message; repetitions = 1 }
     }
@@ -396,7 +404,7 @@ export class DesktopCell {
       // Shutdown already releases held input. Preserve the original failure from the drag.
       if (method === 'cancelDrag' && !this.session.alive) return null
       checkInterruption()
-      if (method === 'desktopObserve' || method === 'observe') {
+      if (method === 'observe') {
         await this.waitForObservation(signal)
         checkInterruption()
       }
@@ -418,10 +426,20 @@ export class DesktopCell {
           if (method === 'cancelDrag' && typeof ref === 'string') { await this.desktop.cancelOwnedDrag(ref); return null }
           if (method === 'desktopClose') { await this.desktop.close(); return null }
           if (method === 'desktopObserve') {
+            const { options, wait, untilChanged } = observationOptions(ref)
+            if (wait) this.kernel.allowWait(wait)
+            const deadline = performance.now() + wait
+            await this.waitForObservation(signal, untilChanged ? 0 : wait)
+            checkInterruption()
+            check()
+            // Only compare against a frame delivered to the model.
+            if (untilChanged && !observed && !this.interruption) {
+              options.waitForChange = Math.max(0, Math.ceil(deadline - performance.now()))
+            }
             const size = await this.desktop.observe(this.cursorStyle, shot => {
               check()
               image(shot, true)
-            }, ref)
+            }, options)
             observed = true
             return size
           }
@@ -586,6 +604,7 @@ export class DesktopCell {
 
   close({ discardHelper = false } = {}): Promise<void> {
     if (this.closing) return this.closing
+    this.stopped.abort()
     const { environment } = this
     const interrupted = this.kernel.isRunning
     if (environment) this.kernel.endTurn()

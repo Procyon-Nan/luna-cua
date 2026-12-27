@@ -36,6 +36,8 @@ try {
 
 `desktop.observe()` 首次返回鼠标所在屏幕的截图，多屏时还会附上其他屏幕的编号概览。`desktop.observe({ display: 2 })` 切换观察对象，`desktop.observe({ display: "all" })` 查看完整虚拟桌面。坐标始终取自最新主图。
 
+普通观察补足输入结束后的 500 毫秒刷新间隔。局部状态更新可用 `await desktop.observe({ delay: 1500 })` 延迟取图。等待启动页切换等大范围变化可用 `await desktop.observe({ waitForChange: 15000 })`，画面明显变化时提前回图，超时返回最新画面。
+
 同一回合内，窗口、桌面和缩略图截图共用 D3D11 设备，按显示器复用捕获对象。每次观察单独创建并关闭 WGC 会话和帧池，两次观察之间停止采集。回合结束时释放设备与捕获对象。
 
 脚本可用 `desktop.highlight()` 或 `view.highlight()` 标注目标。需要用户亲自操作时，宿主调用 `cell.guide({}, signal)` 进入只读引导。每步显示说明，等待用户交互，随后清除标注并重新截图。详细参数见 [脚本与引导接口](packages/core/README.md#桌面标注与用户引导)。

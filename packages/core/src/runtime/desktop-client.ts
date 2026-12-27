@@ -1,5 +1,5 @@
 import { ActionFailure, type Session } from '../session.js'
-import type { CursorStyle, DesktopReceipt, DesktopScreenshot, DisplayOptions, MouseButton } from '../types.js'
+import type { CursorStyle, DesktopCaptureParams, DesktopReceipt, DesktopScreenshot, MouseButton } from '../types.js'
 
 function args(value: unknown, method: string, allowed: string[]): Record<string, unknown> {
   if (!value || typeof value !== 'object' || Array.isArray(value) ||
@@ -20,6 +20,18 @@ function delta(value: unknown): number {
   return value
 }
 
+export function observationOptions(value: unknown = {}) {
+  const { delay, waitForChange, ...selection } = args(value, 'observe', ['display', 'overview', 'delay', 'waitForChange'])
+  const untilChanged = waitForChange !== undefined
+  if (untilChanged && delay !== undefined) throw new Error('Choose delay or waitForChange, not both')
+  const requested = untilChanged ? waitForChange : delay
+  const wait = requested === undefined ? 0 : requested
+  if (typeof wait !== 'number' || !Number.isInteger(wait) || wait < 0 || wait > 120_000) {
+    throw new Error('Observation wait must be an integer between 0 and 120000 ms')
+  }
+  return { options: selection as DesktopCaptureParams, wait, untilChanged }
+}
+
 export class DesktopClient {
   private dragOwner?: string
   private closed = false
@@ -34,11 +46,11 @@ export class DesktopClient {
     if (this.dragOwner === id) return this.cancelDrag()
   }
 
-  async observe(cursorStyle: CursorStyle, emit: (shot: DesktopScreenshot) => void, options: unknown = {}) {
+  async observe(cursorStyle: CursorStyle, emit: (shot: DesktopScreenshot) => void, options: DesktopCaptureParams) {
     this.assertOpen()
+    if (this.needsScreenshot) delete options.waitForChange
     this.needsScreenshot = true
-    const selection = args(options, 'observe', ['display', 'overview']) as DisplayOptions
-    const shot = await this.session.captureDesktop({ ...selection, cursorStyle }).catch(async error => {
+    const shot = await this.session.captureDesktop({ ...options, cursorStyle }).catch(async error => {
       if (error?.code === -32009) await this.cancelDrag(true)
       throw error
     })

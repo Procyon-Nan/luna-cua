@@ -4,7 +4,7 @@ import { Worker } from 'node:worker_threads'
 export type ComputerMode = 'window' | 'desktop'
 
 type Invoke = (method: string, args: unknown[]) => Promise<unknown>
-type Active = { invoke: Invoke; finish: (error?: Error) => void }
+type Active = { invoke: Invoke; finish: (error?: Error) => void; allowWait: (ms: number) => void }
 
 // Only the running cell can reach the host through its invoke callback.
 export class ComputerKernel {
@@ -28,6 +28,8 @@ export class ComputerKernel {
   }
 
   get isRunning(): boolean { return !!this.active }
+
+  allowWait(ms: number) { this.active?.allowWait(ms) }
 
   endTurn() {
     if (this.active) this.dispose()
@@ -69,15 +71,28 @@ export class ComputerKernel {
     if (Buffer.byteLength(code) > 64 * 1024) throw new Error('Code exceeds 64 KiB')
     return new Promise<void>((resolve, reject) => {
       const abort = () => this.close(new Error('Computer cell aborted', { cause: signal.reason }))
-      const timer = setTimeout(() => this.close(new Error('Computer cell timed out')), 30_000)
+      const timeout = () => this.close(new Error('Computer cell timed out'))
+      const started = performance.now()
+      let timer = setTimeout(timeout, 30_000)
+      let allowance = 0
       signal.addEventListener('abort', abort, { once: true })
-      this.active = { invoke, finish: error => {
-        clearTimeout(timer)
-        signal.removeEventListener('abort', abort)
-        this.active = undefined
-        if (error) reject(error)
-        else resolve()
-      } }
+      this.active = {
+        invoke,
+        allowWait(ms) {
+          // Bound the whole script even when it requests observations in a loop.
+          if (allowance === 120_000) return
+          allowance = Math.min(120_000, allowance + ms)
+          clearTimeout(timer)
+          timer = setTimeout(timeout, Math.max(0, started + 30_000 + allowance - performance.now()))
+        },
+        finish: error => {
+          clearTimeout(timer)
+          signal.removeEventListener('abort', abort)
+          this.active = undefined
+          if (error) reject(error)
+          else resolve()
+        },
+      }
       this.worker.ref()
       this.worker.postMessage(code)
     })

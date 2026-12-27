@@ -140,7 +140,9 @@ test('observations wait only for the remaining interval after the latest input, 
   const waits = []
   t.mock.method(performance, 'now', () => now)
   t.mock.method(timers, 'setTimeout', async ms => { waits.push(ms); now += ms })
-  const desktop = await start({ mode: 'desktop' }, { FIXTURE_PARTIAL_CLICK: '1' }).cell
+  const fixture = start({ mode: 'desktop' }, { FIXTURE_PARTIAL_CLICK: '1' })
+  const desktop = await fixture.cell
+  const capture = t.mock.method(fixture.session, 'captureDesktop')
   t.after(() => desktop.close())
   const run = code => desktop.run(code, signal)
   await run('await desktop.observe(); await desktop.press("Tab")')
@@ -149,18 +151,24 @@ test('observations wait only for the remaining interval after the latest input, 
   assert.deepEqual(waits, [])
   now += 35
   await run('await desktop.observe(); await desktop.observe(); await desktop.press("Tab")')
-  now += 150
+  now += 550
   await run('await desktop.observe()')
-  assert.deepEqual(waits, [65])
+  assert.deepEqual(waits, [465])
   await run('await desktop.doubleClick({x:25,y:10})')
-  assert.deepEqual(waits, [65, 100])
+  assert.deepEqual(waits, [465, 500])
+  await run('await desktop.press("Tab"); await desktop.observe({delay:2000})')
+  await run('await desktop.press("Tab"); await desktop.observe({delay:100})')
+  await run('await desktop.press("Tab"); await desktop.observe({waitForChange:15000})')
+  assert.equal(capture.mock.calls.at(-1).arguments[0].waitForChange, 14500)
+  assert.deepEqual(waits.splice(0), [465, 500, 2000, 500, 500])
+  await assert.rejects(run('await desktop.observe({delay:10,waitForChange:20})'), /Choose delay/)
 
   const window = await start().cell
   t.after(() => window.close())
   await window.run('var [w] = await computer.windows(); var v = await w.observe({tree:true})', signal)
   await assert.rejects(window.run('v.type(42)', signal), /not_sent/)
   await window.run('v = await w.observe({tree:true}); v.press("Tab"); await w.observe({tree:true,screenshot:false})', signal)
-  assert.deepEqual(waits, [65, 100, 100])
+  assert.deepEqual(waits, [100])
 })
 
 test('switching releases the drag, separates previews and guide steps return fresh images', async t => {

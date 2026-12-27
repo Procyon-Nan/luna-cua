@@ -34,7 +34,7 @@ Windows x64 的 helper 和覆盖层由同版本的 `@lunacua/win32-x64` 随 npm 
 
 正常执行 `await cell.close()` 时释放桌面，进程从释放完成开始计算空闲时间。后续回合重新读取管理员策略，再应用本次授权。旧执行器未声明 `isolatedTurns` 时按回合启动和退出。调用中断或清理失败时丢弃进程，宿主也可通过 `await cell.close({ discardHelper: true })` 明确要求退出。宿主卸载时调用 `await helper.dispose()`。
 
-在同一个 cell 内，`desktop.observe()` 和 `win.observe()` 会补足最近一次操作后的 100 毫秒刷新间隔。跨 `run()` 调用时只等待剩余时间。尚无输入时可直接观察，连续输入和拖动各点之间也不额外等待。操作结果为 `possibly_sent` 时同样留出刷新时间，`not_sent` 不重置计时。应用仍在加载时，根据返回的画面或控件树决定是否再次观察。
+在同一个 cell 内，`desktop.observe()` 补足最近一次操作后的 500 毫秒刷新间隔，窗口观察和 Guide 保留 100 毫秒间隔。跨 `run()` 调用时只等待剩余时间。尚无输入时可直接观察，连续输入和拖动各点之间也不额外等待。操作结果为 `possibly_sent` 时同样留出刷新时间，`not_sent` 不重置计时。应用仍在加载时，根据返回的画面或控件树决定是否再次观察。
 
 以下是由用户主动运行的一次性截图脚本：用户授权读取整个桌面，宿主通过 `acceptDefaultApproval` 传递此次授权，并用 `enableWrites: false` 禁用输入。脚本将截图写入当前目录的 `desktop.jpg`。
 
@@ -95,6 +95,12 @@ if (target) {
 | 指定屏幕 | `await desktop.observe({ display: 2 })`，编号按物理位置从左到右、同列从上到下 |
 | 所有屏幕 | `await desktop.observe({ display: 'all' })` |
 | 刷新其他屏幕概览 | `await desktop.observe({ overview: true })` |
+
+普通观察补足输入结束后的 500 毫秒刷新间隔。局部状态更新可用 `await desktop.observe({ delay: 1500 })` 延迟取图。等待启动页切换等大范围变化可用 `await desktop.observe({ waitForChange: 15000 })`，画面明显变化时提前回图，超时返回最新画面。
+
+执行器以同一回合上一次交付的主图为基准，每屏约每 250 毫秒抽样一次。首次观察、切屏和同一脚本已观察时跳过变化检测。小动画和局部文字变化通常不会触发提前返回，是否加载完成由模型查看结果后判断。
+
+`delay` 与 `waitForChange` 只能选一个，均接受 0 到 120000 的整数毫秒值，可与 `display`、`overview` 同用。延迟从调用时开始，与剩余刷新间隔取较大值。等待变化时，刷新间隔计入等待时间。单段脚本的 30 秒执行预算最多增加 120 秒显式等待时间。SDK 的 `session.captureDesktop()` 支持 `waitForChange`，这段等待额外计入 RPC 超时预算。`delay` 由脚本运行时处理。
 
 切换屏幕会释放拖动、作废旧截图，保留鼠标位置和键盘焦点。显示器布局变化后重新观察。SDK 的 `session.captureDesktop()` 接受相同选项，缩略图数据位于 `overview`，没有截图 ID。
 
