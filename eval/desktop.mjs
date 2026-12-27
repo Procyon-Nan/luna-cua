@@ -1,9 +1,23 @@
+import { execFileSync } from 'node:child_process'
 import { writeFile } from 'node:fs/promises'
 import { createHash } from 'node:crypto'
 import { join } from 'node:path'
 import { disturb, setup } from './scenarios.mjs'
 
 export const viewport = { width: 960, height: 720 }
+
+export function frameProbe(require) {
+  const { jpegjs } = require('playwright-core/lib/utilsBundle')
+  const build = execFileSync('cargo', ['build', '--locked', '--example', 'targetprobe', '--message-format=json'], {
+    cwd: import.meta.dirname, encoding: 'utf8',
+  })
+  const exe = build.trim().split('\n').map(line => JSON.parse(line)).find(e => e.executable && e.target.name === 'targetprobe').executable
+  return (before, after, ...point) => {
+    const input = Buffer.concat([before, after].map(image => jpegjs.decode(image).data))
+    const args = [viewport.width, viewport.height, ...point].map(String)
+    return JSON.parse(execFileSync(exe, args, { input, encoding: 'utf8' }))
+  }
+}
 
 function inputState() {
   const el = document.activeElement
@@ -30,7 +44,7 @@ function snapshot() {
   return { controls, visible, afterAttempt, scroll: scrollY }
 }
 
-export async function desktop(context, id, dir, trace, compare) {
+export async function desktop(context, id, dir, trace, compare, targets = true) {
   const pages = {}
   for (const name of id === 'E1' ? ['mail', 'expenses'] : ['expenses']) {
     const page = await context.newPage()
@@ -64,7 +78,7 @@ export async function desktop(context, id, dir, trace, compare) {
         Number.isInteger(y) && y >= 0 && y < viewport.height)) {
       throw Object.assign(new Error('Expected integer coordinates inside the screenshot'), { data: { dispatched: 'not_sent' } })
     }
-    if (compare && (kind === 'click' || kind === 'down')) {
+    if (targets && (kind === 'click' || kind === 'down')) {
       const at = Date.now()
       const changed = compare(latest.data, await capture(), x, y)
       trace.push({ type: 'target', x, y, at, changed, ms: Date.now() - at })
@@ -111,7 +125,18 @@ export async function desktop(context, id, dir, trace, compare) {
       dragPage = undefined
     },
     async desktopClose() { await this.desktopCancel() },
-    async captureDesktop() {
+    async captureDesktop({ waitForChange = 0 } = {}) {
+      if (waitForChange && latest) {
+        const start = Date.now()
+        let changed = false
+        while (Date.now() - start < waitForChange && this.alive) {
+          changed = compare(latest.data, await capture())
+          const remaining = start + waitForChange - Date.now()
+          if (changed || remaining <= 0) break
+          await new Promise(resolve => setTimeout(resolve, Math.min(250, remaining)))
+        }
+        trace.push({ type: 'wait', at: start, ms: Date.now() - start, changed })
+      }
       const index = frames.length + 1
       const frame = { index, ...await active.evaluate(snapshot) }
       const start = Date.now()

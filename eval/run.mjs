@@ -3,7 +3,7 @@ import { appendFile, mkdir, writeFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'
 import { parseArgs } from 'node:util'
 import { check } from './check.mjs'
-import { desktop, viewport } from './desktop.mjs'
+import { desktop, frameProbe, viewport } from './desktop.mjs'
 import { computer, deepseek, host, modelId } from './model.mjs'
 import { judge, scenarios, task } from './scenarios.mjs'
 
@@ -23,22 +23,13 @@ if (!Number.isSafeInteger(repeat) || repeat < 1) throw new Error('Invalid repeat
 const steps = 16, timeout = 240_000
 const root = resolve(values.chatluna)
 const plugin = host(root)
-const compare = values.targets && targetProbe()
+let probe = values.targets ? frameProbe(plugin.require) : undefined
+function compare(...args) {
+  probe ??= frameProbe(plugin.require)
+  return probe(...args)
+}
 const model = values.check ? null : await deepseek(root, plugin.require)
 const output = join(import.meta.dirname, '..', 'tmp', 'eval', new Date().toISOString().replace(/[:.]/g, '-'))
-
-function targetProbe() {
-  const { jpegjs } = plugin.require('playwright-core/lib/utilsBundle')
-  const build = execFileSync('cargo', ['build', '--locked', '--example', 'targetprobe', '--message-format=json'], {
-    cwd: import.meta.dirname, encoding: 'utf8',
-  })
-  const exe = build.trim().split('\n').map(line => JSON.parse(line)).find(e => e.executable && e.target.name === 'targetprobe').executable
-  return (before, after, x, y) => {
-    const input = Buffer.concat([before, after].map(image => jpegjs.decode(image).data))
-    const args = [viewport.width, viewport.height, x, y].map(String)
-    return JSON.parse(execFileSync(exe, args, { input, encoding: 'utf8' }))
-  }
-}
 
 async function evaluate(id, tool, signal, trace) {
   const messages = [{ role: 'user', content: [{ type: 'text', text: task(id) }] }]
@@ -115,7 +106,7 @@ async function trial(browser, id, n) {
   let row
   try {
     await context.route(/^https?:/, route => route.abort())
-    const desk = await desktop(context, id, dir, trace, compare)
+    const desk = await desktop(context, id, dir, trace, compare, values.targets)
     const signal = AbortSignal.timeout(timeout)
     const tool = await computer(plugin, desk, signal)
     try {

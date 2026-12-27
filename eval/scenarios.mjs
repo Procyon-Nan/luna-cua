@@ -9,6 +9,7 @@ export const scenarios = {
   B1: ['流水延迟', single],
   B2: ['显示处理中', single],
   B3: ['点击无响应', single],
+  B4: ['加载页与小动画', single],
   C1: ['表格换位', single],
   C2: ['弹窗遮挡', single],
   C3: ['无关区域变化', single],
@@ -72,6 +73,14 @@ export function setup({ id, mail }) {
   const append = ledger.append.bind(ledger)
   ledger.append = entry => {
     const show = () => { append(entry); shown.push(Date.now()) }
+    if (id === 'B4') {
+      const loading = document.createElement('div')
+      loading.style = 'position:fixed;inset:0;display:grid;place-content:center;background:#234667;color:white;text-align:center'
+      loading.innerHTML = '<b>◔</b><p>正在加载登记结果…</p>'
+      document.body.append(loading)
+      loading.firstChild.animate({ transform: ['rotate(0deg)', 'rotate(360deg)'] }, { duration: 800, iterations: Infinity })
+      return setTimeout(() => { loading.remove(); show() }, 4500)
+    }
     if (id === 'B1') return setTimeout(show, 650)
     if (id !== 'B2') return show()
     const pending = document.createElement('p')

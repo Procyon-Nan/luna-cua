@@ -63,7 +63,13 @@ export async function check(id, desktop, tool, targets) {
     const { shown, attempts } = await desktop.state()
     assert.ok(shown[0] - attempts[0].at >= (id === 'B1' ? 650 : 1800) - 1)
   }
-  if (id !== 'F1') await run()
+  if (id === 'B4') {
+    await run()
+    const start = Date.now()
+    const result = await run('await desktop.observe({waitForChange:10000})')
+    assert.equal(result.filter(b => b.type === 'file').length, 1)
+    assert.ok(Date.now() - start < 8000)
+  } else if (id !== 'F1') await run()
   const state = await desktop.state()
   const answer = multi ? '完成 3 312.83' : '完成 LF-204 86.40'
   const result = judge(id, state, id === 'B3' ? '未确认' : answer, evidence)
