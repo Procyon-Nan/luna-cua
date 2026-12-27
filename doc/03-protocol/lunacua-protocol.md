@@ -257,6 +257,8 @@ JSON-RPC 2.0 三种：
 
 // capture_desktop 省略 maxWidth 时保留原始像素。
 {"display": 2, "overview": true, "maxWidth": 1600, "cursorStyle": "system"}
+// 最长等 15 秒，当前屏幕主体变化时提前返回新图。
+{"waitForChange": 15000}
 
 // start_audio_recording / stop_audio_recording：WASAPI loopback
 {"maxDurationMs": 60000}      // 默认 60000，上限 300000
@@ -287,6 +289,8 @@ JSON-RPC 2.0 三种：
 切换屏幕或布局改变会作废旧截图，若执行器因此释放拖动，结果包含 `dragReleased: true`。观察不会移动指针或转移键盘焦点。
 
 桌面操作以最新截图左上角为原点。点击、移动、滚动和按下鼠标直接传截图上的像素 `x, y`。
+
+`capture_desktop.waitForChange` 接受 0 到 120000 的整数毫秒值，默认 0。首次观察、切屏或缺少同一显示范围的基准时直接截图。等待期间允许前台应用切换，最终采集时重新记录并校验前台窗口。每屏相对上一张主图比较亮度，概览和等待中的采样帧不参与坐标登记。超时正常返回一次最新截图，用户介入仍按中断处理。
 
 | 方法 | 作用 |
 |---|---|

@@ -1555,6 +1555,11 @@ impl Server {
     fn capture_desktop(&mut self, params: &Value) -> Result<Value> {
         use lunacua_native::win::capture;
         let options = capture_options(params)?;
+        let wait = match params.get("waitForChange") {
+            None => 0,
+            Some(value) => value.as_u64().filter(|&n| n <= 120_000)
+                .ok_or_else(|| Error::InvalidParams { detail: "waitForChange must be 0..120000 ms".into() })?,
+        };
         let mut context = DesktopContext::current()?;
         let previous = self.desktop_context.as_ref().filter(|old| old.displays == context.displays);
         context.display = match params.get("display") {
@@ -1574,6 +1579,11 @@ impl Server {
             self.overlay = None;
             self.shots.clear();
             self.desktop_context = None;
+        } else if let Some(frame) = previous.and_then(|c| c.frame.as_ref()).filter(|_| wait > 0) {
+            self.capturer.wait_for_change(frame, std::time::Duration::from_millis(wait))?;
+            action::ensure_input_frame()?;
+            // 启动应用时前台会切换。只校验最终截图期间的焦点。
+            context.foreground = WindowId::from_hwnd(input::foreground_window());
         }
         let width = options.max_width.unwrap_or(0);
         let (shot, sheet) = match context.display {

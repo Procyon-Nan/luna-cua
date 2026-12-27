@@ -145,11 +145,15 @@ export class Transport extends EventEmitter {
 
     return new Promise<T>((resolve, reject) => {
       const entry: PendingRequest = { resolve: resolve as (v: unknown) => void, reject }
-      const effective = timeoutMs ?? this.requestTimeoutMs ?? (
+      let effective = timeoutMs ?? this.requestTimeoutMs ?? (
         ['capture_desktop', 'desktop_type_text', 'desktop_paste', 'launch_app'].includes(method) ? 15_000 :
         method.startsWith('desktop_') ? 10_000 : 60_000
       )
       if (effective > 0) {
+        if (method === 'capture_desktop') {
+          const wait = (params as { waitForChange?: number } | null)?.waitForChange
+          if (typeof wait === 'number' && wait > 0 && wait <= 120_000) effective += wait
+        }
         entry.timer = setTimeout(() => {
           // 超时只结束本地等待；调用方须读回界面状态后再决定是否重试。
           this.pending.delete(id)

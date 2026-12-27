@@ -1,13 +1,16 @@
 //! WGC 捕获显示器，D3D11 按区域回读，WIC 缩放并编码 JPEG。
 //!
-//! 回合内复用 D3D11 设备和显示器捕获对象，每次观察单独开启、关闭 WGC 会话。
+//! 回合内复用 D3D11 设备和显示器捕获对象，等待变化时仅在本次请求内复用 WGC 会话。
 //!
 //! 像素格式：WGC 桌面帧是 `B8G8R8A8UIntNormalized`，staging 纹理同格式，
 //! `GUID_WICPixelFormat32bppBGR` 直接接受，不需要换序。
 
+use std::time::{Duration, Instant};
+
 use windows::core::{Interface, BOOL};
+use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 use windows::Graphics::Capture::{
-    Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
+    Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
 };
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
@@ -74,6 +77,40 @@ struct CaptureSession {
     session: GraphicsCaptureSession,
 }
 
+/// WGC SystemRelativeTime 与 QPC 使用同一时钟，单位为 100 ns。
+fn capture_time() -> Result<i64> {
+    let (mut ticks, mut frequency) = (0, 0);
+    unsafe {
+        QueryPerformanceFrequency(&mut frequency).map_err(|e| Error::HResult {
+            call: "QueryPerformanceFrequency", hr: e.code().0,
+        })?;
+        QueryPerformanceCounter(&mut ticks).map_err(|e| Error::HResult {
+            call: "QueryPerformanceCounter", hr: e.code().0,
+        })?;
+    }
+    Ok((i128::from(ticks) * 10_000_000 / i128::from(frequency)) as i64)
+}
+
+impl CaptureSession {
+    fn next_frame(&self, after: Option<i64>) -> Result<Option<Direct3D11CaptureFrame>> {
+        let frame = match self.frame_pool.TryGetNextFrame() {
+            Ok(frame) => frame,
+            // windows-rs 把成功返回的空接口转换为 Error::empty()。
+            Err(e) if e.code().is_ok() => return Ok(None),
+            Err(e) => return Err(Error::HResult {
+                call: "Direct3D11CaptureFramePool.TryGetNextFrame", hr: e.code().0,
+            }),
+        };
+        if let Some(start) = after {
+            let time = frame.SystemRelativeTime().map_err(|e| Error::HResult {
+                call: "Direct3D11CaptureFrame.SystemRelativeTime", hr: e.code().0,
+            })?;
+            if time.Duration <= start { return Ok(None); }
+        }
+        Ok(Some(frame))
+    }
+}
+
 impl Drop for CaptureSession {
     fn drop(&mut self) {
         // 先停止采集，再关闭帧池。
@@ -117,6 +154,29 @@ impl DesktopFrame {
             values.extend(row[..width * 4].chunks_exact(4).map(luma));
         }
         Self { bounds, luma: values, cursor }
+    }
+
+    /// 相对上次交付的主图抽样。每屏最多比较 160 × 90 个点，忽略零散变化。
+    pub fn substantially_changed(&self, area: Rect, pixels: &[u8], pitch: u32) -> bool {
+        let (left, top) = self.bounds.to_local(area.x, area.y);
+        let width = area.width as usize;
+        let height = area.height as usize;
+        let (cols, rows) = (width.min(160), height.min(90));
+        let threshold = (cols * rows * 3).div_ceil(100);
+        let mut changes = 0;
+        for j in 0..rows {
+            let y = (2 * j + 1) * height / (2 * rows);
+            let old = (top as usize + y) * self.bounds.width as usize + left as usize;
+            let row = &pixels[y * pitch as usize..];
+            for i in 0..cols {
+                let x = (2 * i + 1) * width / (2 * cols);
+                if self.luma[old + x].abs_diff(luma(&row[x * 4..])) > 32 {
+                    changes += 1;
+                    if changes >= threshold { return true; }
+                }
+            }
+        }
+        false
     }
 
     /// 横向覆盖目标及相邻文字，纵向避开相邻行。坐标均为物理屏幕像素。
@@ -206,11 +266,49 @@ impl Capturer {
             .ok_or(Error::ObservationInvalidated { reason: "no display at target" })?;
         let area = frame.target_area(x, y, display.1)
             .ok_or(Error::ObservationInvalidated { reason: "target outside observed display" })?;
-        self.with_pixels(Region { display, area }, frame.cursor, |pixels, pitch| {
+        self.with_pixels(Region { display, area }, frame.cursor, None, |pixels, pitch| {
             if frame.changed(area, pixels, pitch) {
                 return Err(Error::ObservationInvalidated { reason: "desktop target changed" });
             }
             Ok(())
+        })
+    }
+
+    /// 只在本次等待中保留采集会话。中间帧不编码，也不替换坐标所绑定的主图。
+    pub fn wait_for_change(&mut self, baseline: &DesktopFrame, timeout: Duration) -> Result<()> {
+        let deadline = Instant::now() + timeout;
+        let after = Some(capture_time()?);
+        let displays = self.displays()?;
+        self.with_device(|device| {
+            let mut sources = Vec::new();
+            for display in displays {
+                if intersection(baseline.bounds, display.1) == Some(display.1) {
+                    sources.push((Region::full(display), device.start(display, false)?));
+                }
+            }
+            let mut next = Instant::now();
+            loop {
+                super::action::ensure_input_frame()?;
+                let now = Instant::now();
+                if now >= deadline { return Ok(()); }
+                if now < next {
+                    std::thread::sleep((next.min(deadline) - now).min(Duration::from_millis(25)));
+                    continue;
+                }
+                let mut sampled = false;
+                for (region, source) in &sources {
+                    // 帧池容量为 2，跳过积压的旧帧。
+                    let Some(first) = source.next_frame(after)? else { continue };
+                    let frame = source.next_frame(after)?.unwrap_or(first);
+                    sampled = true;
+                    if device.read_frame(*region, &frame, |pixels, pitch| {
+                        Ok(baseline.substantially_changed(region.area, pixels, pitch))
+                    })? {
+                        return Ok(());
+                    }
+                }
+                next = now + Duration::from_millis(if sampled { 250 } else { 16 });
+            }
         })
     }
 
@@ -235,6 +333,7 @@ impl Capturer {
     ) -> Result<Shot> {
         let bounds = regions.iter().map(|r| r.area).reduce(union)
             .ok_or(Error::Unsupported { feature: "desktop capture without visible displays" })?;
+        let after = if desktop { Some(capture_time()?) } else { None };
         let before = style.position()?;
         let encode_image = |pixels: &mut [u8], pitch| {
             let desktop = desktop.then(|| DesktopFrame::new(bounds, pixels, pitch, style));
@@ -249,7 +348,7 @@ impl Capturer {
             })
         };
         if let [region] = regions {
-            return self.with_pixels(*region, style, encode_image);
+            return self.with_pixels(*region, style, after, encode_image);
         }
 
         // WIC 使用 u32 表示缓冲区长度，显示器之间的空隙保留为黑色。
@@ -261,7 +360,7 @@ impl Capturer {
         })?;
         canvas.resize(len as usize, 0);
         for &region in regions {
-            self.with_pixels(region, style, |pixels, pitch| {
+            self.with_pixels(region, style, after, |pixels, pitch| {
                 place_region(&mut canvas, bounds, region.area, pixels, pitch);
                 Ok(())
             })?;
@@ -269,43 +368,33 @@ impl Capturer {
         encode_image(&mut canvas, bounds.width as u32 * 4)
     }
 
-    fn with_pixels<T>(
-        &mut self,
-        region: Region,
-        style: CursorStyle,
-        use_pixels: impl FnOnce(&mut [u8], u32) -> Result<T>,
-    ) -> Result<T> {
-        // 抓取或映射失败时丢弃设备及其捕获对象，下一次观察重新创建。
+    fn with_device<T>(&mut self, run: impl FnOnce(&mut CaptureDevice) -> Result<T>) -> Result<T> {
         let mut device = match self.device.take() {
             Some(device) => device,
             None => CaptureDevice::new()?,
         };
-        let texture = device.grab(region, style == CursorStyle::System)?;
-        // SAFETY: Map/Unmap 严格配对，映射内存只在 Unmap 前使用。
-        let result = unsafe {
-            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-            device.context
-                .Map(
-                    &texture,
-                    0,
-                    D3D11_MAP_READ_WRITE,
-                    0,
-                    Some(&mut mapped),
-                )
-                .map_err(|e| Error::HResult {
-                    call: "ID3D11DeviceContext.Map",
-                    hr: e.code().0,
-                })?;
-
-            let pixels = std::slice::from_raw_parts_mut(
-                mapped.pData.cast::<u8>(), mapped.RowPitch as usize * region.area.height as usize,
-            );
-            let result = use_pixels(pixels, mapped.RowPitch);
-            device.context.Unmap(&texture, 0);
-            result
-        };
+        let result = run(&mut device)?;
         self.device = Some(device);
-        result
+        Ok(result)
+    }
+
+    fn with_pixels<T>(
+        &mut self,
+        region: Region,
+        style: CursorStyle,
+        after: Option<i64>,
+        use_pixels: impl FnOnce(&mut [u8], u32) -> Result<T>,
+    ) -> Result<T> {
+        self.with_device(|device| {
+            let capture = device.start(region.display, style == CursorStyle::System)?;
+            for _ in 0..50 {
+                if let Some(frame) = capture.next_frame(after)? {
+                    return device.read_frame(region, &frame, use_pixels);
+                }
+                std::thread::sleep(Duration::from_millis(4));
+            }
+            Err(Error::Timeout { op: "FrameArrived", ms: 200 })
+        })
     }
 }
 
@@ -412,7 +501,7 @@ fn contact_sheet(capturer: &mut Capturer, monitors: Vec<Display>, selected: usiz
         let (tw, th) = ((sw as f32 * scale) as usize, (sh as f32 * scale) as usize);
         let left = i % cols * TILE.0 + (TILE.0 - tw) / 2;
         let top = i / cols * TILE.1 + (TILE.1 - th) / 2;
-        capturer.with_pixels(Region::full(display), CursorStyle::Hidden, |pixels, pitch| {
+        capturer.with_pixels(Region::full(display), CursorStyle::Hidden, None, |pixels, pitch| {
             for y in 0..th {
                 for x in 0..tw {
                     let src = y * sh / th * pitch as usize + x * sw / tw * 4;
@@ -526,58 +615,48 @@ impl CaptureDevice {
         Ok(item)
     }
 
-    /// 每次重新开帧池，避免复用观察请求之前的画面。
-    fn grab(&mut self, region: Region, include_cursor: bool) -> Result<ID3D11Texture2D> {
-        let item = self.item(region.display)?;
-        let bounds = region.display.1;
-        unsafe {
-            let size = item.Size().map_err(|e| Error::HResult {
-                call: "GraphicsCaptureItem.Size",
-                hr: e.code().0,
-            })?;
-
-            let frame_pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
-                &self.winrt_device,
-                DirectXPixelFormat::B8G8R8A8UIntNormalized,
-                2,
-                size,
-            )
+    fn start(&mut self, display: Display, include_cursor: bool) -> Result<CaptureSession> {
+        let item = self.item(display)?;
+        let size = item.Size().map_err(|e| Error::HResult {
+            call: "GraphicsCaptureItem.Size",
+            hr: e.code().0,
+        })?;
+        let frame_pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
+            &self.winrt_device,
+            DirectXPixelFormat::B8G8R8A8UIntNormalized,
+            2,
+            size,
+        )
+        .map_err(|e| Error::HResult {
+            call: "CreateFreeThreaded",
+            hr: e.code().0,
+        })?;
+        let session = frame_pool
+            .CreateCaptureSession(&item)
             .map_err(|e| Error::HResult {
-                call: "CreateFreeThreaded",
+                call: "CreateCaptureSession",
                 hr: e.code().0,
             })?;
-            let session = frame_pool
-                .CreateCaptureSession(&item)
-                .map_err(|e| Error::HResult {
-                    call: "CreateCaptureSession",
-                    hr: e.code().0,
-                })?;
-            let capture = CaptureSession { frame_pool, session };
-            capture.session.SetIsCursorCaptureEnabled(include_cursor).map_err(|e| Error::HResult {
-                call: "SetIsCursorCaptureEnabled",
-                hr: e.code().0,
-            })?;
-            // 边框开关在 Windows 11 才可用，失败无害。
-            let _ = capture.session.SetIsBorderRequired(false);
-            capture.session.StartCapture().map_err(|e| Error::HResult {
-                call: "StartCapture",
-                hr: e.code().0,
-            })?;
+        let capture = CaptureSession { frame_pool, session };
+        capture.session.SetIsCursorCaptureEnabled(include_cursor).map_err(|e| Error::HResult {
+            call: "SetIsCursorCaptureEnabled",
+            hr: e.code().0,
+        })?;
+        // 边框开关在 Windows 11 才可用，失败无害。
+        let _ = capture.session.SetIsBorderRequired(false);
+        capture.session.StartCapture().map_err(|e| Error::HResult {
+            call: "StartCapture",
+            hr: e.code().0,
+        })?;
+        Ok(capture)
+    }
 
-            // 等待帧池提供下一帧；最多检查 50 次，每次间隔 4 ms。
-            let mut frame = None;
-            for _ in 0..50 {
-                if let Ok(f) = capture.frame_pool.TryGetNextFrame() {
-                    frame = Some(f);
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(4));
-            }
-            let frame = frame.ok_or(Error::Timeout {
-                op: "FrameArrived",
-                ms: 200,
-            })?;
-
+    fn read_frame<T>(
+        &self, region: Region, frame: &Direct3D11CaptureFrame,
+        use_pixels: impl FnOnce(&mut [u8], u32) -> Result<T>,
+    ) -> Result<T> {
+        let bounds = region.display.1;
+        let texture = unsafe {
             let content = frame.ContentSize().map_err(|e| Error::HResult {
                 call: "Direct3D11CaptureFrame.ContentSize",
                 hr: e.code().0,
@@ -599,8 +678,32 @@ impl CaptureDevice {
                 hr: e.code().0,
             })?;
 
-            self.copy_region(&source, region)
-        }
+            self.copy_region(&source, region)?
+        };
+        // SAFETY: Map/Unmap 严格配对，映射内存只在 Unmap 前使用。
+        let result = unsafe {
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            self.context
+                .Map(
+                    &texture,
+                    0,
+                    D3D11_MAP_READ_WRITE,
+                    0,
+                    Some(&mut mapped),
+                )
+                .map_err(|e| Error::HResult {
+                    call: "ID3D11DeviceContext.Map",
+                    hr: e.code().0,
+                })?;
+
+            let pixels = std::slice::from_raw_parts_mut(
+                mapped.pData.cast::<u8>(), mapped.RowPitch as usize * region.area.height as usize,
+            );
+            let result = use_pixels(pixels, mapped.RowPitch);
+            self.context.Unmap(&texture, 0);
+            result
+        };
+        result
     }
 
     fn copy_region(&self, source: &ID3D11Texture2D, region: Region) -> Result<ID3D11Texture2D> {
@@ -852,6 +955,19 @@ pub fn capture_supported() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn change_wait_ignores_small_motion_and_compares_to_the_original_display() {
+        let bounds = Rect { x: -160, y: 0, width: 320, height: 90 };
+        let right = Rect { x: 0, width: 160, ..bounds };
+        let frame = DesktopFrame::new(bounds, &vec![0; 320 * 90 * 4], 1280, CursorStyle::Hidden);
+        let mut pixels = vec![0; 672 * 90];
+        for row in pixels.chunks_exact_mut(672) { row[640..].fill(255); }
+        pixels[..672 * 2].fill(255);
+        assert!(!frame.substantially_changed(right, &pixels, 672));
+        pixels[672 * 2..672 * 4].fill(255);
+        assert!(frame.substantially_changed(right, &pixels, 672));
+    }
 
     #[test]
     fn target_check_uses_screen_coordinates_and_skips_pitch_padding() {

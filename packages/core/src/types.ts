@@ -393,6 +393,8 @@ export interface DesktopScreenshot extends Screenshot {
 }
 
 export interface DesktopCaptureParams extends DisplayOptions {
+  /** 等待当前显示范围相对上一张主图有明显变化。超时仍返回最新图。单位毫秒。 */
+  waitForChange?: number
   cursorStyle?: CursorStyle
   /** 截图的最大宽度，0 表示保持原尺寸。 */
   maxWidth?: number
