@@ -9,7 +9,7 @@ luna-cua 是 Node.js 的本机桌面自动化 SDK。它可以列出应用和窗�
 Windows x64 用户安装核心包时保留 npm 可选依赖，npm 会安装同版本的原生执行器：
 
 ```sh
-npm install --include=optional @lunacua/core@^0.2.0
+npm install --include=optional @lunacua/core@^0.4.0
 ```
 
 以下 ESM 示例在交互式 Windows 会话中列出已打开的窗口并释放执行器：
